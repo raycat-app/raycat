@@ -1,8 +1,8 @@
 GET /sub/capture-android HTTP/1.1
 Connection: close
-User-agent: Happ/4.12.0/Android/17950749872241759610
+User-agent: Happ/4.13.0/Android/17957588301671773547
 X-Device-Locale: en
-X-HWID: 75b336acb74ec913
+X-HWID: b6e4ad728c3eaf95
 X-Device-OS: Android
 X-Ver-OS: 14
 X-Device-model: sdk_gphone64_x86_64
