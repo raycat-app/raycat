@@ -1,12 +1,12 @@
 GET /sub/capture-windows HTTP/1.1
 Host: 127.0.0.1:18080
-User-Agent: Happ/4.8.8/Windows/2611251305604
-X-App-Version: 4.8.8
+User-Agent: Happ/4.8.11/Windows/2611261249604
+X-App-Version: 4.8.11
 X-Device-Locale: EN
 X-Device-Os: Windows
-X-Device-Model: runnervmbpeip_x86_64
-X-Hwid: bf2e8d59-8022-48d2-ae39-013cab298fef
-X-Ver-Os: 11_10.0.26100
+X-Device-Model: runnervmc55nt_arm64
+X-Hwid: 1d10f7c7-0a9d-4b67-a732-257bd444e180
+X-Ver-Os: 11_10.0.26200
 Connection: Keep-Alive
 Accept-Encoding: gzip, deflate
 Accept-Language: en-US,*
