@@ -1,12 +1,12 @@
 app = "happ"
 platform = "windows"
 arch = "arm64"
-release = "4.8.11"
+release = "4.8.14"
 url = "http://127.0.0.1:{PORT}/sub/capture-windows"
-# Часы захвата: before link: 2026-12-02T20:00:00.0054086Z.
-unix = 1_796_241_600
+# Часы захвата: before link: 2026-12-04T20:00:00.0066315Z.
+unix = 1_796_414_400
 machine_id = "0d0af05ee8fd4dc29275718f2ce4dff1"
-hwid = "1d10f7c7-0a9d-4b67-a732-257bd444e180"
-hostname = "runnervmc55nt"
+hwid = "504fdd0a-4903-4a82-9835-4083a9dcfe01"
+hostname = "runnervmxcptv"
 os_version = "11_10.0.26200"
 locale = "en"
