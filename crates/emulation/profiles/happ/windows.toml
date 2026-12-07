@@ -1,6 +1,6 @@
 app = "happ"
 platform = "windows"
-version = "4.8.14"
+version = "4.8.17"
 marker = "moscow-day-parity"
 user_agent = "Happ/{app_version}/{os}/{build}{marker}{tail}"
 
@@ -12,12 +12,12 @@ hwid = "windows-machine-guid"
 locale = "qt-windows"
 
 [builds.x64]
-build = "2612021045"
+build = "2612041652"
 tail = "07"
 cpu = "x86_64"
 
 [builds.arm64]
-build = "2612021054"
+build = "2612041644"
 tail = "07"
 cpu = "arm64"
 
