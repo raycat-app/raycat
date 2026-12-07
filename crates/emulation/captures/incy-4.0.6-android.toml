@@ -1,12 +1,12 @@
 app = "incy"
 platform = "android"
 arch = "x64"
-release = "android-v4.0.4"
+release = "android-v4.0.6"
 url = "http://127.0.0.1:{PORT}/sub/capture-android"
-# Часы захвата: Wed Dec  2 02:15:26 UTC 2026.
-unix = 1_796_177_726
+# Часы захвата: Mon Dec  7 19:10:31 UTC 2026.
+unix = 1_796_670_631
 machine_id = "0d0af05ee8fd4dc29275718f2ce4dff1"
-hwid = "BDA9AB5C-ADBF-61ED-525A-A23D250CEA60"
+hwid = "DD244C04-69AC-3BE7-8377-223F9CE1343E"
 model = "sdk_gphone64_x86_64"
 manufacturer = "Google"
 locale = "en_US"

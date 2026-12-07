@@ -1,6 +1,6 @@
 app = "incy"
 platform = "android"
-version = "4.0.4"
+version = "4.0.6"
 user_agent = "INCY/{app_version}/android Dalvik/2.1.0"
 
 [device]
@@ -12,7 +12,7 @@ hwid = "incy-uuid"
 locale = "android-region"
 
 [builds.any]
-build = "404"
+build = "406"
 
 [[headers]]
 name = "User-Agent"
