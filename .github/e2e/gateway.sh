@@ -31,7 +31,9 @@ holder=raycat-e2e-holder
 gw2=raycat-e2e-gw2
 gw3=raycat-e2e-gw3
 holder2=raycat-e2e-holder2
-site=http://site.e2e.test/
+# IPv4-литерал: у site есть IPv6-адрес для проверки IPv6, а BusyBox wget
+# сначала пробует AAAA и не откатывается на A после reject. DNS проверяется отдельно.
+site=http://11.40.0.10/
 canary=http://11.30.0.50/
 nodes_inet=(11.40.0.11 11.40.0.12)
 nodes_wan=(11.30.0.11 11.30.0.12)

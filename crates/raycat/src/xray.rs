@@ -407,14 +407,18 @@ mod tests {
         let bin = script(
             dir.path(),
             "xray",
-            "env > \"${0%/*}/env.txt\"\nexec sleep 30",
+            "env > \"${0%/*}/env.new\"\nmv \"${0%/*}/env.new\" \"${0%/*}/env.txt\"\nexec sleep 30",
         );
         let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
         process.start().unwrap();
 
         let path = dir.path().join("env.txt");
+        // Скрипт пишет env во временный файл и переименовывает его: иначе тест
+        // может прочитать пустой файл сразу после создания.
         for _ in 0..100 {
-            if path.exists() {
+            if let Ok(text) = fs::read_to_string(&path)
+                && text.contains("GOMEMLIMIT=1048576B")
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
