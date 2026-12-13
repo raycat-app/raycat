@@ -297,9 +297,16 @@ wait_for "сайт после перезапуска шлюза" 60 fetch "$site
 expect_via_node "$site" "${nodes_inet[@]}"
 
 echo "== без явного dns: шлюз отказывается стартовать"
+# Docker сам решает, писать ли в resolv.conf маркер ExtServers. Для проверки
+# детектора подкладываем воспроизводимый файл встроенного DNS без маркера.
+cat >"$scratch/leak-resolv.conf" <<'EOF'
+nameserver 127.0.0.11
+options ndots:0
+EOF
 set +e
 leak_output=$(timeout 30 docker run --rm --name raycat-e2e-leak --network raycat-e2e-wan --ip 11.30.0.4 \
-  --cap-add NET_ADMIN --volume "$here:/e2e:ro" --env RAYCAT_CONFIG=/e2e/gateway/config.toml \
+  --cap-add NET_ADMIN --volume "$here:/e2e:ro" --volume "$scratch/leak-resolv.conf:/etc/resolv.conf:ro" \
+  --env RAYCAT_CONFIG=/e2e/gateway/config.toml \
   "$image" daemon 2>&1)
 leak_code=$?
 set -e
