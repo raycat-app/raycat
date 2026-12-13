@@ -8,6 +8,12 @@ name: Выпуск stable
 # Если продвижение не принесло в stable свежий xray (код ещё не выдержал срок), после него
 # выпускается обновление xray vX.Y.(Z+1): тот же raycat, что в последней stable, и xray из .github/versions.toml.
 # Решение и сборка — в задачах xray-plan и xray (см. .github/release/xray-decide.sh).
+#
+# Публикация stable атомарна по порядку: сначала черновик выпуска со всеми файлами и проверкой
+# digest, затем продвижение образов и аттестации, затем публикация. Черновик, загрузка и
+# публикация идемпотентны (release.sh), поэтому повторный запуск продолжает с места сбоя.
+# Продвижение и публикация xray идут в защищённом окружении release: перед ними нужно одобрение
+# ревьюера. ignore_wait — только аварийный ручной путь с явной версией и тем же одобрением.
 
 on:
   schedule:
@@ -20,7 +26,7 @@ on:
         required: false
         default: ""
       ignore_wait:
-        description: Игнорировать срок выдержки
+        description: Аварийно игнорировать срок выдержки; только вместе с version и с одобрением окружения release
         type: boolean
         default: false
       dry_run:
@@ -61,9 +67,14 @@ jobs:
       - name: Проверка входов
         env:
           VERSION_INPUT: ${{ inputs.version }}
+          IGNORE_WAIT_INPUT: ${{ inputs.ignore_wait }}
         run: |
           if [ -n "$VERSION_INPUT" ] && ! [[ $VERSION_INPUT =~ ^v?[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
             echo "::error::Версия dev должна быть вида 0.2.0-dev.57"
+            exit 1
+          fi
+          if [ "$IGNORE_WAIT_INPUT" = true ] && [ -z "$VERSION_INPUT" ]; then
+            echo "::error::ignore_wait — аварийный ручной путь: укажите конкретную version"
             exit 1
           fi
       - name: Решение
@@ -86,6 +97,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.promote == 'true' }}
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
       packages: write
@@ -127,26 +139,11 @@ jobs:
             echo '```'
             cat notes.md
           } >>"$GITHUB_STEP_SUMMARY"
-      - name: Вход в GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: skopeo
-        run: command -v skopeo || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
-      - name: Образы
-        run: |
-          REGISTRY="ghcr.io/${REPOSITORY,,}" REPO="$REPOSITORY" DEV_VERSION="${DEV_TAG#v}" \
-            DRY_RUN="$DRY_RUN" bash .github/release/promote-images.sh
-      - name: Аттестация происхождения архивов
-        if: ${{ env.DRY_RUN != 'true' }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: stable/*.tar.gz
       # Тег выпуска ставит приложение с правом workflows: GITHUB_TOKEN этого права не
       # получает, и GitHub отказывает ему (HTTP 403), если файлы workflow в main уже не
       # такие, как в коммите выпуска. Пока приложение не настроено — GITHUB_TOKEN.
+      # Токен создаётся прямо перед первым обращением к выпуску, после проверок и заметок,
+      # поэтому не живёт лишнее время.
       - id: app
         if: ${{ env.DRY_RUN != 'true' && vars.RELEASE_APP_CLIENT_ID != '' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -155,13 +152,38 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_KEY }}
           permission-contents: write
           permission-workflows: write
-      - name: GitHub release
+      - name: Черновик выпуска с файлами
         if: ${{ env.DRY_RUN != 'true' }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: bash .github/release/release.sh draft "v$VERSION" "$SHA" notes.md stable
+      - name: Проверка файлов черновика
+        if: ${{ env.DRY_RUN != 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: bash .github/release/release.sh verify "v$VERSION" stable
+      - name: Аттестация происхождения архивов
+        if: ${{ env.DRY_RUN != 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: stable/*.tar.gz
+      - name: Вход в GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: crane
+        run: bash .github/release/crane.sh
+      - name: Образы
         run: |
-          gh release create "v$VERSION" stable/*.tar.gz stable/SHA256SUMS \
-            --repo "$REPOSITORY" --target "$SHA" --latest --title "v$VERSION" --notes-file notes.md
+          REGISTRY="ghcr.io/${REPOSITORY,,}" REPO="$REPOSITORY" DEV_VERSION="${DEV_TAG#v}" \
+            DRY_RUN="$DRY_RUN" bash .github/release/promote-images.sh
+      - name: Публикация выпуска
+        if: ${{ env.DRY_RUN != 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: bash .github/release/release.sh publish "v$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ env.DRY_RUN == 'true' }}
         with:
@@ -338,6 +360,7 @@ jobs:
     if: ${{ !cancelled() && needs.xray.result == 'success' && needs.images.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    environment: release
     permissions:
       contents: write
       packages: write
@@ -363,6 +386,37 @@ jobs:
           pattern: image-*
           path: images
           merge-multiple: true
+      - name: Заметки
+        run: |
+          bash .github/release/make-notes.sh xray "$VERSION" "$REPOSITORY" "$LAST_TAG" "$GITHUB_SHA" </dev/null >notes.md
+          {
+            echo "### Файлы stable v$VERSION"
+            echo '```'
+            ls -l release
+            echo '```'
+            cat notes.md
+          } >>"$GITHUB_STEP_SUMMARY"
+      # Тег выпуска ставит приложение с правом workflows: GITHUB_TOKEN этого права не
+      # получает, и GitHub отказывает ему (HTTP 403), если файлы workflow в main уже не
+      # такие, как в коммите выпуска. Пока приложение не настроено — GITHUB_TOKEN.
+      - id: app
+        if: ${{ env.DRY_RUN != 'true' && vars.RELEASE_APP_CLIENT_ID != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+          permission-workflows: write
+      - name: Черновик выпуска с файлами
+        if: ${{ env.DRY_RUN != 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: bash .github/release/release.sh draft "v$VERSION" "$LAST_SHA" notes.md release
+      - name: Проверка файлов черновика
+        if: ${{ env.DRY_RUN != 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: bash .github/release/release.sh verify "v$VERSION" release
       - name: Локальный реестр
         if: ${{ env.DRY_RUN == 'true' }}
         run: |
@@ -381,8 +435,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: skopeo
-        run: command -v skopeo || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+      - name: crane
+        run: bash .github/release/crane.sh
       - name: Публикация образов
         id: push
         run: |
@@ -478,34 +532,11 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/*.tar.gz
-      - name: Заметки
-        run: |
-          bash .github/release/make-notes.sh xray "$VERSION" "$REPOSITORY" "$LAST_TAG" "$GITHUB_SHA" </dev/null >notes.md
-          {
-            echo "### Файлы stable v$VERSION"
-            echo '```'
-            ls -l release
-            echo '```'
-            cat notes.md
-          } >>"$GITHUB_STEP_SUMMARY"
-      # Тег выпуска ставит приложение с правом workflows: GITHUB_TOKEN этого права не
-      # получает, и GitHub отказывает ему (HTTP 403), если файлы workflow в main уже не
-      # такие, как в коммите выпуска. Пока приложение не настроено — GITHUB_TOKEN.
-      - id: app
-        if: ${{ env.DRY_RUN != 'true' && vars.RELEASE_APP_CLIENT_ID != '' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
-          permission-contents: write
-          permission-workflows: write
-      - name: GitHub release
+      - name: Публикация выпуска
         if: ${{ env.DRY_RUN != 'true' }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
-        run: |
-          gh release create "v$VERSION" release/*.tar.gz release/SHA256SUMS \
-            --repo "$REPOSITORY" --target "$LAST_SHA" --latest --title "v$VERSION" --notes-file notes.md
+        run: bash .github/release/release.sh publish "v$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ env.DRY_RUN == 'true' }}
         with:

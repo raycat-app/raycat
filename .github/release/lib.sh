@@ -38,15 +38,16 @@ digest_of() {
 }
 
 # retag <репозиторий> <digest> <тег>...: новые теги на тот же манифест без изменения digest.
-# imagetools create заворачивает одиночный образ в новый список, поэтому копирует skopeo.
+# crane tag ставит тег на существующий манифест, поэтому digest не меняется (imagetools create
+# заворачивает одиночный образ в новый список). crane ставит .github/release/crane.sh.
 retag() {
   local repo=$1 digest=$2 tag
   shift 2
-  local args=(--all --preserve-digests)
+  local args=()
   if [ "${INSECURE_REGISTRY:-}" = true ]; then
-    args+=(--src-tls-verify=false --dest-tls-verify=false)
+    args+=(--insecure)
   fi
   for tag in "$@"; do
-    skopeo copy "${args[@]}" "docker://$repo@$digest" "docker://$repo:$tag"
+    crane tag "${args[@]}" "$repo@$digest" "$tag"
   done
 }

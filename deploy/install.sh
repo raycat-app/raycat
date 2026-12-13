@@ -9,6 +9,11 @@
 # маршруты, правила) он не трогает: режим шлюза настраивает сам демон по файлу
 # настроек.
 #
+# По умолчанию проверяется происхождение архива: gh attestation verify с закреплённым
+# workflow выпуска (release-stable.yml, для --channel dev — release-dev.yml). Если gh нет
+# или он не авторизован, установка останавливается до изменений; отключить проверку
+# явно: --no-attestation. В тестах с RAYCAT_INSTALL_FROM проверка не нужна.
+#
 # Переменные для тестов (в обычной работе не нужны):
 #   RAYCAT_INSTALL_FROM=каталог        SHA256SUMS и архивы берутся из каталога, а не с GitHub
 #   RAYCAT_INSTALL_CPUINFO=файл        вместо /proc/cpuinfo
@@ -36,6 +41,7 @@ version=
 noaes=auto
 start=1
 attest=1
+signer=
 uninstall=
 purge=
 dry=
@@ -75,13 +81,18 @@ usage() {
                          процессоров без AES (aarch64 и armv7); по умолчанию
                          определяется по /proc/cpuinfo
   --no-start             не запускать и не перезапускать службу
-  --no-attestation       не проверять происхождение архива через gh
+  --no-attestation       не проверять происхождение архива через gh (по умолчанию
+                         проверка обязательна и останавливает установку без gh)
+  --signer-workflow ПУТЬ workflow, которым подписан архив, вида
+                         владелец/репозиторий/.github/workflows/файл.yml;
+                         по умолчанию release-stable.yml, для dev — release-dev.yml
   --dry-run              показать, что будет сделано, ничего не меняя
   --uninstall            удалить raycat; настройки и состояние сохраняются
   --purge                вместе с --uninstall удалить и настройки с состоянием
   -h, --help             эта справка
 
-Нужны права root, curl или wget, tar и sha256sum (или shasum).
+Нужны права root, curl или wget, tar, sha256sum (или shasum) и gh для проверки
+происхождения архива; без gh проверку нужно отключить явно: --no-attestation.
 
 Раскладка:
   /usr/local/bin/raycat                       программа
@@ -102,12 +113,12 @@ cleanup() {
 parse_args() {
   while [ $# -gt 0 ]; do
     case $1 in
-      --channel | --version)
+      --channel | --version | --signer-workflow)
         [ $# -ge 2 ] || die "у параметра $1 нет значения (справка: --help)"
         set_option "$1" "$2"
         shift
         ;;
-      --channel=* | --version=*) set_option "${1%%=*}" "${1#*=}" ;;
+      --channel=* | --version=* | --signer-workflow=*) set_option "${1%%=*}" "${1#*=}" ;;
       --noaes) noaes=yes ;;
       --no-noaes) noaes=no ;;
       --no-start) start= ;;
@@ -140,6 +151,12 @@ set_option() {
       version=${2#v}
       if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?$'; then
         die "версия «$2» не похожа на X.Y.Z или X.Y.Z-dev.N"
+      fi
+      ;;
+    --signer-workflow)
+      signer=$2
+      if ! printf '%s\n' "$signer" | grep -Eq '^[^/[:space:]]+/[^/[:space:]]+/\.github/workflows/[A-Za-z0-9._-]+$'; then
+        die "workflow «$2» должен быть вида владелец/репозиторий/.github/workflows/файл.yml"
       fi
       ;;
   esac
@@ -307,24 +324,28 @@ verify_checksum() {
 
 verify_attestation() {
   if [ -z "$attest" ]; then
-    say "Проверка происхождения отключена (--no-attestation)."
+    say "Проверка происхождения отключена (--no-attestation): подпись архива не проверяется."
     return 0
   fi
   if [ -n "$from" ]; then
     return 0
   fi
   if ! have gh; then
-    say "gh не найден: проверка происхождения архива пропущена (с gh: gh attestation verify)."
-    return 0
+    die "нужен gh для проверки происхождения $archive: установите GitHub CLI (https://cli.github.com) или повторите с --no-attestation. Система не изменена."
   fi
   if ! gh auth status >/dev/null 2>&1; then
-    say "gh не авторизован для этого пользователя: проверка происхождения пропущена."
-    return 0
+    die "gh не авторизован для этого пользователя: выполните gh auth login или повторите с --no-attestation. Система не изменена."
   fi
-  if ! gh attestation verify "$tmp/$archive" --repo "$REPO" >/dev/null 2>&1; then
-    die "gh не подтвердил происхождение $archive из репозитория $REPO. Система не изменена (пропустить проверку: --no-attestation)."
+  if [ -z "$signer" ]; then
+    case $asset_version in
+      *-dev.*) signer=$REPO/.github/workflows/release-dev.yml ;;
+      *) signer=$REPO/.github/workflows/release-stable.yml ;;
+    esac
   fi
-  say "Происхождение архива подтверждено (gh attestation verify)."
+  if ! gh attestation verify "$tmp/$archive" --repo "$REPO" --signer-workflow "$signer" >/dev/null 2>&1; then
+    die "gh не подтвердил происхождение $archive из $signer. Система не изменена (отключить проверку: --no-attestation)."
+  fi
+  say "Происхождение архива подтверждено (gh attestation verify, $signer)."
 }
 
 # shellcheck disable=SC2016
@@ -522,6 +543,8 @@ plan_attestation() {
   fi
   if have gh && gh auth status >/dev/null 2>&1; then
     printf ' и gh attestation verify'
+  else
+    printf ' (gh не найден или не авторизован: без --no-attestation установка остановится)'
   fi
 }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Тесты разбора отчёта cargo-deny на выдуманных фикстурах в формате --format json: выбор
-# пакетов, заголовок PR и отчёт для описания. Запуск: bash .github/deps/test.sh
+# пакетов, заголовок PR, отчёт для описания и выдержка версий (cooldown). Запуск:
+# bash .github/deps/test.sh
 set -uo pipefail
 
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -73,19 +74,19 @@ cat >"$work/dupes.jsonl" <<'EOF'
 EOF
 
 check "выбор: уязвимость и отозванная версия, прочее отброшено" \
-  '{"specs":["alpha@1.2.3","beta@0.4.0"],"advisories":["RUSTSEC-2099-0001"],"yanked":["beta"],"title":"fix: обновление уязвимых зависимостей (RUSTSEC-2099-0001; отозванные версии: beta)"}' \
+  '{"specs":["alpha@1.2.3","beta@0.4.0"],"advisories":["RUSTSEC-2099-0001"],"yanked":["beta"],"security":["alpha"],"title":"fix: обновление уязвимых зависимостей (RUSTSEC-2099-0001; отозванные версии: beta)"}' \
   "$(pick "$work/mixed.jsonl")"
 check "выбор: только отозванная версия" \
-  '{"specs":["beta@0.4.0"],"advisories":[],"yanked":["beta"],"title":"fix: обновление уязвимых зависимостей (отозванные версии: beta)"}' \
+  '{"specs":["beta@0.4.0"],"advisories":[],"yanked":["beta"],"security":[],"title":"fix: обновление уязвимых зависимостей (отозванные версии: beta)"}' \
   "$(pick "$work/yanked.jsonl")"
 check "выбор: прочие ошибки и предупреждения не исправляются" \
-  '{"specs":[],"advisories":[],"yanked":[],"title":""}' \
+  '{"specs":[],"advisories":[],"yanked":[],"security":[],"title":""}' \
   "$(pick "$work/other.jsonl")"
 check "выбор: без графа пакет берётся из advisory" \
-  '{"specs":["delta"],"advisories":["RUSTSEC-2099-0004"],"yanked":[],"title":"fix: обновление уязвимых зависимостей (RUSTSEC-2099-0004)"}' \
+  '{"specs":["delta"],"advisories":["RUSTSEC-2099-0004"],"yanked":[],"security":["delta"],"title":"fix: обновление уязвимых зависимостей (RUSTSEC-2099-0004)"}' \
   "$(pick "$work/nograph.jsonl")"
 check "выбор: повторы убираются, идентификаторы по порядку" \
-  '{"specs":["alpha@1.2.3"],"advisories":["RUSTSEC-2099-0005","RUSTSEC-2099-0006"],"yanked":[],"title":"fix: обновление уязвимых зависимостей (RUSTSEC-2099-0005, RUSTSEC-2099-0006)"}' \
+  '{"specs":["alpha@1.2.3"],"advisories":["RUSTSEC-2099-0005","RUSTSEC-2099-0006"],"yanked":[],"security":["alpha"],"title":"fix: обновление уязвимых зависимостей (RUSTSEC-2099-0005, RUSTSEC-2099-0006)"}' \
   "$(pick "$work/dupes.jsonl")"
 
 if bash "$dir/select.sh" "$work/missing.jsonl" >/dev/null 2>&1; then
@@ -122,6 +123,36 @@ if bash "$dir/close.sh" "$work/missing.json" >/dev/null 2>&1; then
   check "закрытие: нет файла со списком — ошибка" error ok
 else
   check "закрытие: нет файла со списком — ошибка" error error
+fi
+
+# Выдержка версий: обычное исправление не берёт версию моложе 7 дней, security-fix берёт.
+
+cat >"$work/versions.json" <<'EOF'
+{"versions":[
+  {"num":"1.2.3","created_at":"2023-09-01T00:00:00Z","yanked":false},
+  {"num":"1.2.4","created_at":"2023-11-12T00:00:00Z","yanked":false},
+  {"num":"1.2.5","created_at":"2023-10-20T00:00:00Z","yanked":false},
+  {"num":"1.2.6","created_at":"2023-11-05T00:00:00Z","yanked":false},
+  {"num":"1.3.0","created_at":"2023-11-10T00:00:00Z","yanked":false},
+  {"num":"1.3.1","created_at":"2023-11-13T00:00:00Z","yanked":false},
+  {"num":"2.0.0","created_at":"2023-11-13T00:00:00Z","yanked":true},
+  {"num":"2.0.1-beta.1","created_at":"2023-10-01T00:00:00Z","yanked":false}
+]}
+EOF
+
+cool() {
+  COOLDOWN_NOW=1699920000 bash "$dir/cooldown.sh" "$1" "$2" "$work/versions.json"
+}
+
+check "выдержка: обычное исправление берёт последнюю версию старше 7 дней" 1.2.6 "$(cool 1.2.3 false)"
+check "выдержка: security-fix берёт самую новую, выдержка не нужна" 1.3.1 "$(cool 1.2.3 true)"
+check "выдержка: отозванные и предрелизы не берутся" 1.3.1 "$(cool 1.2.3 true)"
+check "выдержка: нет версии новее текущей — пусто" "" "$(cool 1.3.1 false)"
+check "выдержка: текущая версия уже последняя допустимая — пусто" "" "$(cool 1.2.6 false)"
+if COOLDOWN_NOW=1699920000 bash "$dir/cooldown.sh" 1.2.3 false "$work/missing.json" >/dev/null 2>&1; then
+  check "выдержка: нет файла версий — ошибка" error ok
+else
+  check "выдержка: нет файла версий — ошибка" error error
 fi
 
 if [ "$failures" -gt 0 ]; then

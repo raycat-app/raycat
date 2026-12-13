@@ -3,7 +3,7 @@ name: Подсети РФ для маршрутизации
 # Раз в неделю скачивает статистику RIPE NCC, пересобирает crates/routing/data/ru-ipv4.txt
 # инструментом update-ru-ipv4 и открывает PR бота с меткой «маршрутизация». Обязательные
 # проверки идут на PR сами (PR открыт токеном приложения, как в client-update.yml), бот ждёт
-# «Итог» и «Заголовок PR» и сливает PR. Если число подсетей изменилось больше чем на 20 %,
+# «Итог» и «Заголовок PR», а токен для слияния создаёт прямо перед ним. Если число подсетей изменилось больше чем на 20 %,
 # PR не сливается сам: такой скачок почти всегда означает ошибку источника. Ручной запуск с dry_run только
 # собирает файл в артефакт ru-ipv4 и не создаёт ветку. Если проверки упали, заводится issue
 # «Не удалось обновить подсети РФ» (одно, при повторе сбоя обновляется комментарий), а после
@@ -189,15 +189,6 @@ jobs:
       SHA: ${{ needs.update.outputs.sha }}
       BRANCH: ${{ needs.update.outputs.branch }}
     steps:
-      # Ветку, PR и слияние бот делает токеном приложения: в отличие от событий
-      # GITHUB_TOKEN, его события запускают обычные проверки PR и CI на main после слияния.
-      - id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
       - name: Ожидание проверок PR
         run: |
           # PR открыт токеном приложения, на нём идут обычные проверки. Бот ждёт
@@ -218,6 +209,16 @@ jobs:
           done
           echo "::error::проверки PR не закончились за 80 минут"
           exit 1
+      # Токен приложения живёт час, а проверки могут идти дольше: создаём его прямо перед
+      # слиянием, а не на старте ожидания.
+      - id: app
+        if: ${{ needs.update.outputs.jump != 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: Слияние
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Тесты логики выпуска на выдуманных данных: версии, классификация и решение о продвижении,
-# заметки, сборка и пересборка архивов, работа с git. Запуск: bash .github/release/test.sh
+# заметки, сборка и пересборка архивов, работа с git, теги образов через crane и порядок
+# выпуска (черновик → проверка файлов → публикация). Запуск: bash .github/release/test.sh
 set -uo pipefail
 
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -463,6 +464,132 @@ if bash "$dir/xray-repack.sh" 0.2.0 0.2.2 "$work/prev" "$xray_new" "$work/refres
   check "xray-repack: нет файла xray — ошибка" error ok
 else
   check "xray-repack: нет файла xray — ошибка" error error
+fi
+
+# Продвижение тегов: закреплённый crane, без skopeo и apt.
+
+fake_bin="$work/fake-bin"
+mkdir -p "$fake_bin"
+cat >"$fake_bin/crane" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$CRANE_LOG"
+EOF
+chmod +x "$fake_bin/crane"
+: >"$work/crane.log"
+CRANE_LOG="$work/crane.log" PATH="$fake_bin:$PATH" INSECURE_REGISTRY=true \
+  retag ghcr.io/raycat-app/raycat sha256:abc latest 0.2.0
+check "retag: crane tag без изменения digest" \
+  $'tag --insecure ghcr.io/raycat-app/raycat@sha256:abc latest\ntag --insecure ghcr.io/raycat-app/raycat@sha256:abc 0.2.0' \
+  "$(cat "$work/crane.log")"
+: >"$work/crane.log"
+CRANE_LOG="$work/crane.log" PATH="$fake_bin:$PATH" retag example.test/raycat sha256:def stable
+check "retag: без insecure" 'tag example.test/raycat@sha256:def stable' "$(cat "$work/crane.log")"
+
+if CRANE_UNAME_M=riscv64 bash "$dir/crane.sh" >/dev/null 2>&1; then
+  check "crane: неизвестная архитектура — ошибка" error ok
+else
+  check "crane: неизвестная архитектура — ошибка" error error
+fi
+
+# Порядок выпуска: черновик с проверкой файлов, затем публикация; повторный запуск безопасен.
+
+mkdir -p "$work/gh-bin" "$work/gh-state" "$work/rel-assets"
+cat >"$work/gh-bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state=${GH_STATE:?}
+[ "$1" = release ] || { echo "fake gh: неизвестная команда $*" >&2; exit 1; }
+sub=$2
+shift 2
+case $sub in
+  view)
+    tag=$1
+    shift
+    [ -f "$state/$tag.draft" ] || { echo "release not found" >&2; exit 1; }
+    if printf '%s\n' "$*" | grep -q -- '--json assets'; then
+      cat "$state/$tag.assets"
+    elif [ "$(cat "$state/$tag.draft")" = 1 ]; then
+      echo true
+    else
+      echo false
+    fi
+    ;;
+  create)
+    tag=$1
+    shift
+    : >"$state/$tag.assets"
+    echo 1 >"$state/$tag.draft"
+    for f in "$@"; do
+      case $f in --*) continue ;; esac
+      case $f in *.tar.gz | *SHA256SUMS) ;; *) continue ;; esac
+      printf '%s\tsha256:%s\t%s\n' "$(basename "$f")" "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")" >>"$state/$tag.assets"
+    done
+    ;;
+  upload)
+    tag=$1
+    shift
+    for f in "$@"; do
+      case $f in --*) continue ;; esac
+      name=$(basename "$f")
+      awk -F '\t' -v n="$name" '$1 != n' "$state/$tag.assets" >"$state/$tag.assets.new"
+      mv "$state/$tag.assets.new" "$state/$tag.assets"
+      printf '%s\tsha256:%s\t%s\n' "$name" "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")" >>"$state/$tag.assets"
+    done
+    ;;
+  edit)
+    tag=$1
+    shift
+    for arg in "$@"; do
+      if [ "$arg" = --draft=false ]; then
+        echo 0 >"$state/$tag.draft"
+      fi
+    done
+    ;;
+  *)
+    echo "fake gh: неизвестная подкоманда $sub" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$work/gh-bin/gh"
+
+printf 'a' >"$work/rel-assets/raycat-0.2.0-x86_64-linux-musl.tar.gz"
+printf 'b' >"$work/rel-assets/raycat-0.2.0-aarch64-linux-musl.tar.gz"
+(cd "$work/rel-assets" && sha256sum raycat-*.tar.gz >SHA256SUMS)
+echo заметки >"$work/notes.md"
+
+rel() {
+  PATH="$work/gh-bin:$PATH" GH_STATE="$work/gh-state" bash "$dir/release.sh" "$@"
+}
+
+rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null
+check "выпуск: черновик создан" 1 "$(cat "$work/gh-state/v0.2.0.draft")"
+check "выпуск: в черновике все файлы" 3 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
+rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null
+check "выпуск: повторный черновик не дублирует файлы" 3 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
+if rel verify v0.2.0 "$work/rel-assets" >/dev/null 2>&1; then
+  check "выпуск: файлы и digest сходятся" ok ok
+else
+  check "выпуск: файлы и digest сходятся" ok error
+fi
+printf 'c' >>"$work/rel-assets/raycat-0.2.0-x86_64-linux-musl.tar.gz"
+if rel verify v0.2.0 "$work/rel-assets" >/dev/null 2>&1; then
+  check "выпуск: изменённый файл не проходит проверку" error ok
+else
+  check "выпуск: изменённый файл не проходит проверку" error error
+fi
+printf 'a' >"$work/rel-assets/raycat-0.2.0-x86_64-linux-musl.tar.gz"
+rel publish v0.2.0 >/dev/null
+check "выпуск: публикация снимает черновик" 0 "$(cat "$work/gh-state/v0.2.0.draft")"
+if rel publish v0.2.0 >/dev/null 2>&1; then
+  check "выпуск: повторная публикация безопасна" ok ok
+else
+  check "выпуск: повторная публикация безопасна" ok error
+fi
+if rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null 2>&1; then
+  check "выпуск: опубликованный не перезаписывается" 0 "$(cat "$work/gh-state/v0.2.0.draft")"
+else
+  check "выпуск: опубликованный не перезаписывается" 0 error
 fi
 
 if [ "$failures" -ne 0 ]; then

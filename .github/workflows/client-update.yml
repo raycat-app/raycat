@@ -5,10 +5,10 @@ name: Обновление профиля клиента
 # слияние. Если что-то не вышло, заводится issue (одно на версию), а после слияния закрываются
 # открытые issue этого клиента любой версии. Вызывается из clients.yml.
 #
-# Ветку, PR и слияние бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
-# secrets.RELEASE_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
-# Бот ждёт обязательные проверки ruleset («Итог» и «Заголовок PR») и сливает PR; слияние само
-# запускает CI на main и dev-выпуск.
+# Ветку и PR бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID, secrets.RELEASE_APP_KEY):
+# его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR. Бот ждёт обязательные
+# проверки ruleset («Итог» и «Заголовок PR»), а токен для слияния создаёт прямо перед ним, а не
+# на время ожидания. Слияние само запускает CI на main и dev-выпуск.
 
 on:
   workflow_call:
@@ -225,15 +225,6 @@ jobs:
       SHA: ${{ needs.update.outputs.sha }}
       BRANCH: ${{ needs.update.outputs.branch }}
     steps:
-      # Ветку, PR и слияние бот делает токеном приложения: в отличие от событий
-      # GITHUB_TOKEN, его события запускают обычные проверки PR и CI на main после слияния.
-      - id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
       - name: Ожидание проверок PR
         run: |
           # PR открыт токеном приложения, на нём идут обычные проверки. Бот ждёт
@@ -254,6 +245,16 @@ jobs:
           done
           echo "::error::проверки PR не закончились за 80 минут"
           exit 1
+      # Токен приложения живёт час, а проверки могут идти дольше: создаём его прямо перед
+      # слиянием, а не на старте ожидания.
+      - id: app
+        if: ${{ inputs.merge }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: Слияние
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

@@ -1,19 +1,21 @@
 name: Исправление зависимостей
 
 # Каждые 3 часа cargo deny проверяет уязвимости (RustSec) и отозванные версии на main. Если проверка
-# падает, бот точечно обновляет пакеты из отчёта (cargo update -p), а если этого мало, весь Cargo.lock,
-# и открывает PR «fix: обновление уязвимых зависимостей (…)» с меткой «безопасность»: такие исправления
-# продвигаются в stable без выдержки. Обязательные проверки бот запускает сам и сливает PR после зелёных.
+# падает, бот точечно обновляет пакеты из отчёта (cargo update -p <пакет> --precise <версия>) и
+# открывает PR «fix: обновление уязвимых зависимостей (…)» с меткой «безопасность». Полное
+# обновление Cargo.lock бот не делает: если точечное не помогло, он заводит issue и оставляет
+# решение человеку. Обычные исправления берут версию не моложе 7 дней; security-fix (vulnerability
+# и unsound из advisory) — сразу, с явной пометкой в PR. PR бот не сливает: обязательные проверки
+# идут на PR сами, решение о слиянии за человеком.
 # Свежий PR бота (моложе 12 часов, проверки не упали) не даёт открыть новый; упавший или старый PR
 # обновляется поверх: та же ветка и тот же PR.
-# Если исправить не удалось или PR не прошёл проверки, заводится issue с отчётом cargo-deny (одно).
+# Если исправить не удалось, заводится issue с отчётом cargo-deny (одно).
 # Когда cargo deny на main снова проходит, открытые issue бота закрываются.
-# Разбор отчёта и тесты — в .github/deps.
+# Разбор отчёта, выдержка версий и тесты — в .github/deps.
 #
-# Ветку, PR и слияние бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
+# Ветку и PR бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
 # secrets.RELEASE_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
-# Бот ждёт обязательные проверки ruleset («Итог» и «Заголовок PR») и сливает PR; слияние само
-# запускает CI на main и dev-выпуск.
+# Токен создаётся прямо перед коммитом и живёт до конца задачи; слияния нет.
 
 on:
   schedule:
@@ -78,8 +80,6 @@ jobs:
       statuses: read
     outputs:
       pr: ${{ steps.pr.outputs.number }}
-      sha: ${{ steps.pr.outputs.sha }}
-      branch: ${{ steps.pr.outputs.branch }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -123,21 +123,54 @@ jobs:
           check() {
             cargo deny --config .cargo/deny.toml --log-level warn --format json --manifest-path ./Cargo.toml --all-features check advisories 2> "$RUNNER_TEMP/deny-after.jsonl"
           }
-          mode=точечное
+          blocked=()
+          : > "$RUNNER_TEMP/cooldown.md"
           while IFS= read -r spec; do
-            cargo update --quiet -p "$spec" || echo "::warning::cargo update -p $spec не сработал"
+            name=${spec%@*}
+            current=${spec#*@}
+            security=false
+            if jq -e --arg name "$name" '.security | index($name)' "$RUNNER_TEMP/selected.json" >/dev/null; then
+              security=true
+            fi
+            versions="$RUNNER_TEMP/versions-$name.json"
+            if ! curl -fsSL --retry 5 --retry-all-errors \
+              -A 'raycat-deps-fix (+https://github.com/raycat-app/raycat)' \
+              -o "$versions" "https://crates.io/api/v1/crates/$name"; then
+              echo "::warning::список версий $name не получен"
+              blocked+=("$name")
+              continue
+            fi
+            chosen=$(bash .github/deps/cooldown.sh "$current" "$security" "$versions" || true)
+            if [ -z "$chosen" ]; then
+              echo "::warning::$name $current: нет версии новее и не моложе 7 дней; нужен человек"
+              blocked+=("$name")
+              continue
+            fi
+            if ! cargo update --quiet -p "$spec" --precise "$chosen"; then
+              echo "::warning::cargo update -p $spec --precise $chosen не сработал"
+              blocked+=("$name")
+              continue
+            fi
+            created=$(jq -r --arg v "$chosen" '.versions[] | select(.num == $v) | .created_at' "$versions")
+            note="- \`$name\` $current -> $chosen, опубликована $created"
+            if [ "$security" = true ]; then
+              note="$note; security-fix, выдержка не применяется"
+            fi
+            echo "$note" >> "$RUNNER_TEMP/cooldown.md"
           done < <(jq -r '.specs[]' "$RUNNER_TEMP/selected.json")
-          fixed=true
-          if ! check; then
-            mode=полное
-            cargo update --quiet
-            check || fixed=false
+          if [ "${#blocked[@]}" -gt 0 ]; then
+            printf '%s\n' "${blocked[@]}" > "$RUNNER_TEMP/blocked.txt"
+          else
+            : > "$RUNNER_TEMP/blocked.txt"
           fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "fixed=$fixed" >> "$GITHUB_OUTPUT"
-          [ "$fixed" = true ] || { echo "::error::cargo deny находит проблемы и после полного обновления Cargo.lock"; exit 1; }
-      # Ветку, PR и слияние бот делает токеном приложения: в отличие от событий
-      # GITHUB_TOKEN, его события запускают обычные проверки PR и CI на main после слияния.
+          fixed=true
+          check || fixed=false
+          [ "$fixed" = true ] || {
+            echo "::error::точечное обновление не убрало находки cargo deny; полное обновление Cargo.lock не выполняется, решение за человеком"
+            exit 1
+          }
+      # Ветку и PR бот делает токеном приложения: в отличие от событий GITHUB_TOKEN, его события
+      # запускают обычные проверки PR. Токен создаётся прямо перед коммитом; слияния нет.
       - id: app
         if: ${{ steps.open.outputs.open == '0' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -151,7 +184,6 @@ jobs:
         if: ${{ steps.open.outputs.open == '0' }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          MODE: ${{ steps.update.outputs.mode }}
         run: |
           if git diff --quiet -- Cargo.lock; then
             echo "::notice::Cargo.lock не изменился, PR не нужен"
@@ -163,8 +195,20 @@ jobs:
             echo "Зависимости обновлены автоматически: cargo deny на main нашёл уязвимые или отозванные версии."
             echo
             echo "- пакеты: $(jq -r '.specs | join(", ")' "$RUNNER_TEMP/selected.json")"
-            echo "- обновление: $MODE"
             echo "- прогон: $RUN_URL"
+            if [ -s "$RUNNER_TEMP/cooldown.md" ]; then
+              echo
+              echo "Выбранные версии (обычные исправления — не моложе 7 дней, security-fix — сразу):"
+              echo
+              cat "$RUNNER_TEMP/cooldown.md"
+            fi
+            if [ -s "$RUNNER_TEMP/blocked.txt" ]; then
+              echo
+              echo "Не обновлены автоматически, нужен человек: $(paste -sd ' ' "$RUNNER_TEMP/blocked.txt")"
+            fi
+            echo
+            echo "Полное обновление Cargo.lock бот не делает. PR не сливается автоматически: нужны"
+            echo "зелёные обязательные проверки и решение человека."
             echo
             echo "Отчёт cargo-deny до обновления:"
             echo
@@ -195,8 +239,6 @@ jobs:
           [[ "$number" =~ ^[0-9]+$ ]] || { echo "::error::номер PR не определён"; exit 1; }
           {
             echo "number=$number"
-            echo "sha=$(git rev-parse HEAD)"
-            echo "branch=$branch"
           } >> "$GITHUB_OUTPUT"
       - name: Артефакт проверки после обновления
         if: ${{ always() && steps.open.outputs.open == '0' }}
@@ -206,60 +248,6 @@ jobs:
           path: ${{ runner.temp }}/deny-after.jsonl
           if-no-files-found: ignore
           retention-days: 7
-
-  verify:
-    name: Проверки и слияние
-    needs: fix
-    if: ${{ needs.fix.outputs.pr != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      checks: read
-      contents: read
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      PR: ${{ needs.fix.outputs.pr }}
-      SHA: ${{ needs.fix.outputs.sha }}
-      BRANCH: ${{ needs.fix.outputs.branch }}
-    steps:
-      # Ветку, PR и слияние бот делает токеном приложения: в отличие от событий
-      # GITHUB_TOKEN, его события запускают обычные проверки PR и CI на main после слияния.
-      - id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-      - name: Ожидание проверок PR
-        run: |
-          # PR открыт токеном приложения, на нём идут обычные проверки. Бот ждёт
-          # обязательные из ruleset — «Заголовок PR» и «Итог» — на своём коммите.
-          state() {
-            gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" |
-              jq -r --arg name "$1" '[.check_runs[] | select(.name == $name)] | sort_by(.started_at) | last | if . == null then "нет" else "\(.status) \(.conclusion)" end'
-          }
-          for _ in $(seq 1 160); do
-            title=$(state "Заголовок PR")
-            total=$(state "Итог")
-            echo "Заголовок PR: $title; Итог: $total"
-            if [[ $title == completed* && $total == completed* ]]; then
-              [ "$title" = "completed success" ] && [ "$total" = "completed success" ]
-              exit
-            fi
-            sleep 30
-          done
-          echo "::error::проверки PR не закончились за 80 минут"
-          exit 1
-      - name: Слияние
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: |
-          title=$(gh pr view "$PR" -R "$REPO" --json title --jq .title)
-          body=$(gh pr view "$PR" -R "$REPO" --json body --jq .body)
-          gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" --subject "$title (#$PR)" --body "$body"
 
   close:
     name: Закрытие issue
@@ -287,8 +275,8 @@ jobs:
 
   report:
     name: Отчёт об ошибке
-    needs: [scan, fix, verify]
-    if: ${{ always() && (needs.fix.result == 'failure' || needs.verify.result == 'failure') }}
+    needs: [scan, fix]
+    if: ${{ always() && needs.fix.result == 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -299,7 +287,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       FIX: ${{ needs.fix.result }}
-      VERIFY: ${{ needs.verify.result }}
       PR: ${{ needs.fix.outputs.pr }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -318,21 +305,17 @@ jobs:
           path: ${{ runner.temp }}/after
       - name: Issue
         run: |
-          if [ "$VERIFY" = failure ]; then
-            title="Зависимости: PR бота не прошёл проверки"
-          else
-            title="Зависимости: не удалось исправить автоматически"
-          fi
+          title="Зависимости: не удалось исправить автоматически"
           report="$RUNNER_TEMP/after/deny-after.jsonl"
           [ -s "$report" ] || report="$RUNNER_TEMP/main/deny.jsonl"
           {
-            echo "Автоматическое исправление зависимостей не дошло до слияния."
+            echo "Автоматическое точечное исправление зависимостей не удалось. Полное обновление"
+            echo "Cargo.lock бот не выполняет: посмотрите отчёт и обновите пакеты вручную."
             echo
             echo "- исправление: $FIX"
             if [ -n "$PR" ]; then
               echo "- PR: #$PR"
             fi
-            echo "- проверки PR и слияние: $VERIFY"
             echo "- прогон: $RUN_URL"
             echo
             echo "Отчёт cargo-deny:"
