@@ -10,9 +10,13 @@ name: raycat-e2e
 networks:
   wan:
     name: raycat-e2e-wan
+    enable_ipv6: true
     ipam:
       config:
         - subnet: 11.30.0.0/24
+        # IPv6 нужен, чтобы проверка «наружу не выходит» не была вакуумной.
+        # Подсеть не из fc00::/7: приватный IPv6 шлюз пропускает напрямую.
+        - subnet: 2001:db8:11:30::/64
   inet:
     name: raycat-e2e-inet
     internal: true
@@ -70,12 +74,13 @@ services:
 
   canary:
     image: python:3.13-alpine
-    command: ["python", "/e2e/echo.py"]
+    command: ["python", "/e2e/echo.py", "--ipv6"]
     volumes:
       - ..:/e2e:ro
     networks:
       wan:
         ipv4_address: 11.30.0.50
+        ipv6_address: 2001:db8:11:30::50
 
   panel:
     image: python:3.13-alpine
@@ -100,12 +105,14 @@ services:
     networks:
       wan:
         ipv4_address: 11.30.0.5
+        ipv6_address: 2001:db8:11:30::5
 
   node1:
     <<: *node
     networks:
       wan:
         ipv4_address: 11.30.0.11
+        ipv6_address: 2001:db8:11:30::11
       inet:
         ipv4_address: 11.40.0.11
 
@@ -114,6 +121,7 @@ services:
     networks:
       wan:
         ipv4_address: 11.30.0.12
+        ipv6_address: 2001:db8:11:30::12
       inet:
         ipv4_address: 11.40.0.12
 
@@ -138,6 +146,7 @@ services:
     networks:
       wan:
         ipv4_address: 11.30.0.2
+        ipv6_address: 2001:db8:11:30::2
     depends_on: *after-panel
 
   app:
@@ -166,6 +175,7 @@ services:
     networks:
       wan:
         ipv4_address: 11.30.0.3
+        ipv6_address: 2001:db8:11:30::3
 
   gw2:
     profiles: [lifecycle]
@@ -199,6 +209,7 @@ services:
     networks:
       wan:
         ipv4_address: 11.30.0.6
+        ipv6_address: 2001:db8:11:30::6
 
   gw3:
     profiles: [lifecycle]

@@ -404,6 +404,12 @@ wait_listening in_lserver u 9090
 wait_listening in_lrouter t 8080
 wait_listening in_lrouter t 9100
 
+echo "== стенд: порт xray на маршрутизаторе доступен из сети, пока правил нет"
+serve in_lrouter tcp --bind 10.88.0.1 --port "$port" --label xrayport
+wait_listening in_lrouter t "$port"
+expect_reply in_lclient "xrayport 10.88.0.1:$port" tcp 10.88.0.1 "$port"
+stop_peers xrayport in_lrouter "$port"
+
 echo "== стенд: без правил маршрутизатор с ip_forward пересылает всё"
 expect_reply in_lclient "srv 203.0.113.1:8080" tcp 203.0.113.1 8080
 expect_reply in_lclient "srv 10.99.9.9:8080" tcp 10.99.9.9 8080
@@ -444,7 +450,10 @@ expect_reply in_lclient "srv 10.99.9.9:8080" tcp 10.99.9.9 8080
 if in_lclient ping -c1 -W2 203.0.113.1 >/dev/null 2>&1; then
   fail "ICMP устройства вышел наружу мимо kill switch"
 fi
-lan_no_leak tcp 10.88.0.1 12345
+# Порт xray на самом маршрутизаторе слушает прозрачный сервер (lantproxy), поэтому
+# проверка не вакуумная: без drop в input устройство получило бы его ответ.
+expect_reply in_lrouter "lantproxy 127.0.0.1:$port" tcp 127.0.0.1 "$port"
+lan_no_leak tcp 10.88.0.1 "$port"
 lan_streams "пересылка включена"
 
 echo "== xray остановлен: устройства закрыты, хост доступен"
