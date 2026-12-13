@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, BufRead, IsTerminal as _, Write};
+use std::io::{self, BufRead, IsTerminal as _, Read, Write};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +21,9 @@ const TEMPLATE_URL: &str = "https://example.com/sub/REPLACE-WITH-YOUR-LINK";
 const SYSTEMD_DIR: &str = "/run/systemd/system";
 const SUBSCRIPTION_NAME: &str = "main";
 const MAX_LINK_FILE_BYTES: usize = 4096;
+const STDIN_LINK: &str = "-";
+const ARGV_WARNING: &str = "внимание: --subscription остаётся в /proc/<pid>/cmdline и в истории \
+                            оболочки; передайте ссылку через stdin: raycat init --subscription-file -";
 const CTRL_C: u8 = 0x03;
 const CTRL_D: u8 = 0x04;
 const BACKSPACE: u8 = 0x08;
@@ -126,6 +129,9 @@ impl Flags {
 
     /// Ссылка из флага, проверенная теми же правилами, что и настройки.
     fn link(&self) -> Result<Option<String>> {
+        if let Some(warning) = self.argv_warning() {
+            let _ = writeln!(io::stderr(), "{warning}");
+        }
         let (source, text) = match (&self.subscription, &self.subscription_file) {
             (Some(url), _) => ("ссылка подписки".to_owned(), url.clone()),
             (None, Some(path)) => (format!("файл {}", path.display()), read_link_file(path)?),
@@ -136,6 +142,11 @@ impl Flags {
             None => Ok(Some(url)),
             Some(problem) => bail!("{source}: {problem}"),
         }
+    }
+
+    /// Предупреждение о ссылке в argv: её видно в `/proc/<pid>/cmdline`, пока идёт мастер.
+    fn argv_warning(&self) -> Option<&'static str> {
+        self.subscription.as_ref().map(|_| ARGV_WARNING)
     }
 }
 
@@ -150,6 +161,18 @@ fn combine_mode(mode: Option<&str>, lan: bool) -> Result<Option<ModeChoice>> {
 }
 
 fn read_link_file(path: &Path) -> Result<String> {
+    if path == Path::new(STDIN_LINK) {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_LINK_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .context("не удалось прочитать стандартный ввод")?;
+        if bytes.len() > MAX_LINK_FILE_BYTES {
+            bail!("стандартный ввод длиннее 4 КиБ");
+        }
+        return String::from_utf8(bytes).context("стандартный ввод не в UTF-8");
+    }
     let bytes =
         fs::read(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
     if bytes.len() > MAX_LINK_FILE_BYTES {
@@ -234,7 +257,8 @@ fn next_steps(systemd: bool) -> String {
 fn from_flags(flags: &Flags, link: Option<String>) -> Result<Answers> {
     let Some(url) = link else {
         bail!(
-            "без терминала не хватает флагов: --subscription или --subscription-file. Справка: raycat init --help"
+            "без терминала не хватает ссылки: --subscription-file - (stdin) или --subscription-file ПУТЬ. \
+             --subscription тоже работает, но ссылка видна в /proc. Справка: raycat init --help"
         );
     };
     let app = flags.app.unwrap_or(AppChoice::Happ);
@@ -869,6 +893,34 @@ mod tests {
     fn incy_with_windows_is_refused_at_the_flags() {
         let sub = matches(&["init", "--app", "incy", "--platform", "windows"]);
         assert!(Flags::from_matches(&sub).is_err());
+    }
+
+    #[test]
+    fn the_subscription_flag_warns_about_proc_and_the_file_does_not() {
+        let flags = Flags {
+            subscription: Some(URL.to_owned()),
+            ..Flags::default()
+        };
+        let warning = flags.argv_warning().unwrap();
+        assert!(warning.contains("/proc/"));
+        assert!(warning.contains("--subscription-file -"));
+
+        let flags = Flags {
+            subscription_file: Some(PathBuf::from("-")),
+            ..Flags::default()
+        };
+        assert_eq!(flags.argv_warning(), None);
+    }
+
+    #[test]
+    fn the_link_file_is_bounded() {
+        let temp = TempDir::new("init-link");
+        let path = temp.path().join("link");
+        fs::write(&path, format!(" {URL}\n")).unwrap();
+        assert_eq!(read_link_file(&path).unwrap().trim(), URL);
+
+        fs::write(&path, "x".repeat(MAX_LINK_FILE_BYTES + 1)).unwrap();
+        assert!(read_link_file(&path).is_err());
     }
 
     #[test]

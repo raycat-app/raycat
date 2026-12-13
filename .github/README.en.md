@@ -94,10 +94,13 @@ docker compose exec raycat raycat tui
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh
-sudo raycat init --force    # asks for the link, the app and the mode
+printf '%s\n' "$URL" | sudo raycat init --subscription-file - --force
 sudo systemctl start raycat
 sudo raycat tui
 ```
+
+> [!TIP]
+> Do not pass the subscription link with `--subscription`: it stays in `/proc/<pid>/cmdline` and shell history. `--subscription-file -` reads it from stdin, and `--subscription-file PATH` reads a `0600` file.
 
 The installer verifies the archive provenance with `gh attestation verify` and the
 `release-stable.yml` workflow (`release-dev.yml` for `--channel dev`). `gh` is required; without
@@ -218,6 +221,7 @@ These override values from the settings file, which is convenient in Docker.
 <tr><td><code>RAYCAT_MODE</code>, <code>RAYCAT_KILL_SWITCH</code>, <code>RAYCAT_LAN</code>, <code>RAYCAT_LISTEN</code></td><td>the operating mode</td></tr>
 <tr><td><code>RAYCAT_PROXY_AUTH</code>, <code>RAYCAT_PROXY_AUTH_FILE</code></td><td>the proxy login and password</td></tr>
 <tr><td><code>RAYCAT_SEED</code>, <code>RAYCAT_LOG</code></td><td>the device and the log level</td></tr>
+<tr><td><code>RAYCAT_DNS</code></td><td>DNS servers for service requests instead of <code>resolv.conf</code>; without it, <code>1.1.1.1</code>/<code>8.8.8.8</code> is used with a warning when no suitable server is found</td></tr>
 <tr><td><code>RAYCAT_CONFIG</code>, <code>RAYCAT_STATE_DIR</code>, <code>RAYCAT_SOCKET</code></td><td>paths</td></tr>
 </table>
 
