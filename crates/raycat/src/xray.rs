@@ -356,12 +356,167 @@ pub(crate) fn test_config(bin: &Path, config: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
 
     use crate::testing::TempDir;
 
     use super::*;
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn config(dir: &Path) -> PathBuf {
+        let path = dir.join("config.json");
+        fs::write(&path, "{}").unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_missing_binary_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = Process::new(dir.path().join("absent"), config(dir.path()), 1024 * 1024);
+
+        let text = format!("{:#}", process.start().unwrap_err());
+
+        assert!(text.contains("не удалось запустить xray"), "{text}");
+        assert!(process.pid().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_non_executable_binary_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(dir.path(), "xray", "exit 0");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
+
+        let text = format!("{:#}", process.start().unwrap_err());
+
+        assert!(text.contains("не удалось запустить xray"), "{text}");
+        assert!(process.pid().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_environment_is_cleared_except_the_whitelist() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(
+            dir.path(),
+            "xray",
+            "env > \"${0%/*}/env.txt\"\nexec sleep 30",
+        );
+        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
+        process.start().unwrap();
+
+        let path = dir.path().join("env.txt");
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let env = fs::read_to_string(&path).unwrap();
+        let keys: Vec<&str> = env
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+            .collect();
+
+        // GOMEMLIMIT задаёт сам Process, остальное — только из белого списка.
+        assert!(
+            env.lines().any(|line| line == "GOMEMLIMIT=1048576B"),
+            "{env}"
+        );
+        if let Some(path) = std::env::var_os("PATH") {
+            let expected = format!("PATH={}", path.to_string_lossy());
+            assert!(env.lines().any(|line| line == expected), "{env}");
+        }
+        for key in ["HOME", "CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"] {
+            assert!(
+                !keys.contains(&key),
+                "переменная {key} утекла в xray:\n{env}"
+            );
+        }
+        process.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_process_that_ignores_sigterm_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("term.txt");
+        let ready = dir.path().join("ready.txt");
+        let bin = script(
+            dir.path(),
+            "xray",
+            &format!(
+                "trap 'echo term > {}' TERM\n: > {}\nwhile :; do sleep 0.1; done",
+                marker.display(),
+                ready.display()
+            ),
+        );
+        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
+        process.start().unwrap();
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            ready.exists(),
+            "скрипт не успел установить обработчик SIGTERM"
+        );
+
+        let started = Instant::now();
+        process.stop().await;
+
+        assert!(started.elapsed() >= STOP_GRACE.saturating_sub(Duration::from_secs(1)));
+        assert!(marker.exists(), "SIGTERM не дошёл до процесса");
+        assert!(process.pid().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_clean_exit_reports_the_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(dir.path(), "xray", "sleep 0.2\nexit 3");
+        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
+        process.start().unwrap();
+
+        let exit = process.exited().await;
+
+        assert_eq!(exit.status, "exit status: 3");
+        assert!(exit.uptime >= Duration::from_millis(100));
+        assert!(process.pid().is_none());
+    }
+
+    #[test]
+    fn a_rejected_config_reports_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = (1..=30)
+            .map(|number| format!("echo 'ошибка {number}'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bin = script(dir.path(), "xray", &format!("{body}\nexit 1"));
+
+        let text = format!("{:#}", test_config(&bin, &config(dir.path())).unwrap_err());
+
+        assert!(text.contains("xray отклонил конфиг"), "{text}");
+        assert!(text.contains("ошибка 30"), "{text}");
+        assert!(
+            !text.contains("ошибка 1\n"),
+            "хвост длиннее 20 строк:\n{text}"
+        );
+    }
+
+    #[test]
+    fn an_accepted_config_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(dir.path(), "xray", "exit 0");
+        assert!(test_config(&bin, &config(dir.path())).is_ok());
+    }
 
     #[test]
     fn a_stale_socket_is_removed() {

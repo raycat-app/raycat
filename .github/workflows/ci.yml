@@ -725,7 +725,7 @@ jobs:
       - name: Тесты клиента с настоящим xray
         env:
           XRAY_BIN: ./xray
-        run: cargo test -p raycat-xray-api --locked
+        run: cargo test -p raycat-xray-api --locked -- --ignored
 
   e2e-proxy:
     name: "e2e: прокси"

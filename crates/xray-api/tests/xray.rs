@@ -1,6 +1,11 @@
-//! Проверка клиента с настоящим xray. Запускается, только если задана
-//! переменная `XRAY_BIN` (путь к бинарнику; относительный путь считается от
-//! корня репозитория).
+//! Проверка клиента с настоящим xray. Тест помечен `#[ignore]`: без `XRAY_BIN`
+//! nextest показывал бы обычный PASS, хотя проверка не запускалась. Запуск:
+//!
+//!   `XRAY_BIN=./xray cargo test -p raycat-xray-api --locked -- --ignored`
+//!   `XRAY_BIN=./xray cargo nextest run -p raycat-xray-api --run-ignored=all`
+//!
+//! Переменная — путь к бинарнику; относительный путь считается от корня
+//! репозитория.
 #![allow(clippy::unwrap_used)]
 
 use std::net::TcpListener;
@@ -201,6 +206,7 @@ async fn check_traffic(api: &XrayApi) {
 }
 
 #[tokio::test]
+#[ignore = "нужен XRAY_BIN; запускайте с -- --ignored"]
 async fn client_works_against_real_xray() {
     let Some(binary) = xray_binary() else {
         eprintln!("XRAY_BIN не задан, проверка с настоящим xray пропущена");

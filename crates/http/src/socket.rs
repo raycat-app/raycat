@@ -173,6 +173,37 @@ mod tests {
 
     use super::*;
 
+    #[allow(unsafe_code)]
+    fn mark_of(fd: RawFd) -> io::Result<u32> {
+        let mut mark: u32 = 0;
+        let mut len = len_of::<u32>()?;
+        // SAFETY: `mark` и `len` действительны на время вызова, `len` равен размеру `mark`.
+        check(unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&raw mut mark).cast(),
+                &raw mut len,
+            )
+        })?;
+        Ok(mark)
+    }
+
+    #[test]
+    fn the_mark_is_visible_through_getsockopt() {
+        let fd = open(libc::AF_INET, libc::SOCK_STREAM).unwrap();
+        match set_mark(fd.as_raw_fd(), 0x1234) {
+            Ok(()) => assert_eq!(mark_of(fd.as_raw_fd()).unwrap(), 0x1234),
+            // Без CAP_NET_ADMIN ядро не даёт ставить метку: сокет должен остаться
+            // без неё, а не получить чужое значение.
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                assert_eq!(mark_of(fd.as_raw_fd()).unwrap(), 0);
+            }
+            Err(error) => panic!("неожиданная ошибка SO_MARK: {error}"),
+        }
+    }
+
     #[test]
     fn marked_connections_work() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -382,10 +382,14 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     // Дополнительные корни для сетей с перехватом TLS (та же переменная, что у OpenSSL).
     if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
-        for cert in CertificateDer::pem_file_iter(&path)
-            .with_context(|| format!("чтение SSL_CERT_FILE {}", Path::new(&path).display()))?
+        let path = Path::new(&path);
+        for cert in CertificateDer::pem_file_iter(path)
+            .with_context(|| format!("чтение SSL_CERT_FILE {}", path.display()))?
         {
-            roots.add(cert?)?;
+            let cert = cert.with_context(|| format!("разбор SSL_CERT_FILE {}", path.display()))?;
+            roots
+                .add(cert)
+                .with_context(|| format!("разбор SSL_CERT_FILE {}", path.display()))?;
         }
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(

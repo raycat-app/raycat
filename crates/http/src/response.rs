@@ -598,4 +598,32 @@ mod tests {
         );
         assert!(read_response(&mut Cursor::new(Vec::new()), "GET", 10).is_err());
     }
+
+    /// Детерминированный обход случайных входов: недоверенный ответ не должен
+    /// вызывать панику, а тело не должно превышать лимит.
+    #[test]
+    fn random_input_never_panics_or_exceeds_the_limit() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..4000 {
+            let mut raw = Vec::new();
+            if round % 2 == 0 {
+                raw.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+            }
+            let len = usize::try_from(next() % 1024).unwrap();
+            for _ in 0..len {
+                raw.push((next() & 0xff) as u8);
+            }
+            let method = if round % 3 == 0 { "HEAD" } else { "GET" };
+            let max = 1 + usize::try_from(next() % 256).unwrap();
+            if let Ok(response) = read_response(&mut Cursor::new(raw), method, max) {
+                assert!(response.body.len() <= max);
+            }
+        }
+    }
 }

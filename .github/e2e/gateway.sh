@@ -189,16 +189,27 @@ echo "$answer" | grep -q 'Address: 198\.1[89]\.' || fail "DNS ответил н�
 outside=$(app_run nslookup site.e2e.test 1.1.1.1) || fail "nslookup к 1.1.1.1 не ответил"
 echo "$outside" | grep -q 'Address: 198\.1[89]\.' || fail "DNS к внешнему серверу ответил не fake-IP: $outside"
 
-echo "== IPv6 наружу не выходит"
+echo "== IPv6: адрес и маршрут есть, но наружу и к соседу по сети не выходит"
+# Стенд выдаёт IPv6-адреса и маршрут (compose.yml: enable_ipv6). Если Docker в CI
+# не поднимет IPv6, проверка падает с явной причиной, а не проходит впустую; в
+# этом случае IPv6 остаётся проверенным в .github/e2e/netfilter.sh.
+v6=$(app_run sh -c 'ip -6 addr show scope global' |
+  sed -n 's/.*inet6 \([^/]*\)\/.*/\1/p' | head -n1)
+[ -n "$v6" ] || fail "у приложения нет глобального IPv6-адреса"
+app_run sh -c 'ip -6 route show default' | grep -q '^default ' ||
+  fail "у приложения нет IPv6-маршрута по умолчанию"
 table=$(gateway_run nft list table inet raycat)
 # IPv6 не перехватывается и с kill switch попадает под завершающий reject цепочки guard.
 grep -Eq '^[[:space:]]+reject$' <<<"$table" || fail "в таблице нет завершающего reject"
-if app_run wget -q -T 4 -O - 'http://[2606:4700:4700::1111]/' >/dev/null 2>&1; then
-  fail "IPv6 вышел наружу"
-fi
-if app_run ping -6 -c 1 -W 2 2606:4700:4700::1111 >/dev/null 2>&1; then
-  fail "IPv6 ping вышел наружу"
-fi
+# canary в той же сети отвечает по IPv6; если guard пропустит, ответ будет виден.
+canary6=http://[2001:db8:11:30::50]/
+panel_seen=$("${compose[@]}" exec -T panel python -c "import urllib.request; print(urllib.request.urlopen('$canary6', timeout=4).read().decode().strip())") ||
+  fail "canary не отвечает по IPv6 в обход шлюза"
+echo "  canary без шлюза отвечает по IPv6: $panel_seen"
+refuse "IPv6 TCP к canary в той же сети прошёл мимо шлюза" app_run wget -q -T 4 -O - "$canary6"
+refuse "IPv6 ICMP к canary прошёл мимо шлюза" app_run ping -6 -c 1 -W 2 2001:db8:11:30::50
+refused_all
+echo "  IPv6-адрес $v6 есть, TCP и ICMP отклоняются"
 
 if [ "$mode" != main ]; then
   echo "== правила возвращаются, если их сбросили"
