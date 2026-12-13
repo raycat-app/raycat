@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Продвижение образов dev-выпуска в stable: те же digest получают теги latest, X.Y.Z, X.Y
-# (и latest-noaes, X.Y.Z-noaes). Перед этим проверяется аттестация образов.
+# (и latest-noaes, X.Y.Z-noaes). Перед этим проверяется аттестация образов; теги ставит
+# закреплённый crane (.github/release/crane.sh), без apt и skopeo.
 #   REGISTRY=<реестр/имя> REPO=<владелец/репозиторий> DEV_VERSION=<версия dev> VERSION=<X.Y.Z> [DRY_RUN=true] promote-images.sh
 set -euo pipefail
 

@@ -2,8 +2,10 @@ name: Обновление xray
 
 # Раз в час берёт самый новый релиз XTLS/Xray-core и, если он новее .github/versions.toml, открывает
 # PR бота «build: xray <версия>»: версия и суммы архивов linux, а также версия и коммит тега в
-# секции [xray.noaes] (сборка noaes идёт на той же версии). Обязательные проверки бот запускает
-# сам и сливает PR, если они зелёные. Если что-то не вышло, заводится issue (одно на версию).
+# секции [xray.noaes] (сборка noaes идёт на той же версии). Обязательные проверки идут на PR сами,
+# но PR не сливается автоматически: архивы Xray-core приняты по .dgst из того же релиза XTLS, это
+# не независимая проверка сборки, поэтому решение о слиянии за человеком. Если что-то не вышло,
+# заводится issue (одно на версию).
 # Пока открыт свежий (моложе часа) PR бота, у которого проверки не упали, новая версия не предлагается.
 # Упавший PR или PR, не менявшийся больше часа, обновляется поверх: та же ветка и тот же PR. Версия,
 # PR которой закрыли без слияния, не предлагается снова. Версия только вперёд.
@@ -11,10 +13,9 @@ name: Обновление xray
 # Ручной запуск: version — конкретная версия без v (пусто — последняя), dry_run — только
 # собрать .github/versions.toml в артефакт xray-update, без ветки и PR.
 #
-# Ветку, PR и слияние бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
+# Ветку и PR бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
 # secrets.RELEASE_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
-# Бот ждёт обязательные проверки ruleset («Итог» и «Заголовок PR») и сливает PR; слияние само
-# запускает CI на main и dev-выпуск.
+# Токен создаётся прямо перед коммитом и не держится на время ожидания.
 
 on:
   schedule:
@@ -49,8 +50,6 @@ jobs:
     outputs:
       version: ${{ steps.target.outputs.version }}
       pr: ${{ steps.pr.outputs.number }}
-      sha: ${{ steps.commit.outputs.sha }}
-      branch: ${{ steps.commit.outputs.branch }}
     env:
       REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
@@ -116,6 +115,11 @@ jobs:
             echo "- релиз: https://github.com/XTLS/Xray-core/releases/tag/v$NEW"
             echo "- прогон: $RUN_URL"
             echo
+            echo "> [!WARNING]"
+            echo "> Архивы Xray-core и их .dgst скачаны из одного и того же релиза XTLS. Совпадение"
+            echo "> с .dgst подтверждает только целостность загрузки, а не независимую сборку."
+            echo "> Бинарники принимаются после проверки человеком; PR не сливается автоматически."
+            echo
             echo "В .github/versions.toml меняются версия и sha256 архивов linux (x86_64, aarch64, armv7), а также"
             echo "версия и коммит тега в [xray.noaes]: сборка -noaes собирается из той же версии xray."
             echo
@@ -136,8 +140,8 @@ jobs:
           path: ${{ runner.temp }}/dry-run
           if-no-files-found: error
           retention-days: 14
-      # Ветку, PR и слияние бот делает токеном приложения: в отличие от событий
-      # GITHUB_TOKEN, его события запускают обычные проверки PR и CI на main после слияния.
+      # Ветку и PR бот делает токеном приложения: в отличие от событий GITHUB_TOKEN, его события
+      # запускают обычные проверки PR. Токен создаётся прямо перед коммитом; слияния нет.
       - id: app
         if: ${{ steps.target.outputs.version != '' && !inputs.dry_run }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -164,7 +168,6 @@ jobs:
           git commit -q -F "$RUNNER_TEMP/message.txt"
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --force origin "$branch"
           {
-            echo "sha=$(git rev-parse HEAD)"
             echo "branch=$branch"
             echo "title=$title"
           } >> "$GITHUB_OUTPUT"
@@ -198,63 +201,9 @@ jobs:
             gh pr close "$old" -R "$REPO" --delete-branch --comment "Вышла версия $VERSION, закрываю."
           done < "$RUNNER_TEMP/superseded.txt"
 
-  verify:
-    name: Проверки и слияние
-    needs: update
-    if: ${{ needs.update.outputs.pr != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      checks: read
-      contents: read
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      PR: ${{ needs.update.outputs.pr }}
-      SHA: ${{ needs.update.outputs.sha }}
-      BRANCH: ${{ needs.update.outputs.branch }}
-    steps:
-      # Ветку, PR и слияние бот делает токеном приложения: в отличие от событий
-      # GITHUB_TOKEN, его события запускают обычные проверки PR и CI на main после слияния.
-      - id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-      - name: Ожидание проверок PR
-        run: |
-          # PR открыт токеном приложения, на нём идут обычные проверки. Бот ждёт
-          # обязательные из ruleset — «Заголовок PR» и «Итог» — на своём коммите.
-          state() {
-            gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" |
-              jq -r --arg name "$1" '[.check_runs[] | select(.name == $name)] | sort_by(.started_at) | last | if . == null then "нет" else "\(.status) \(.conclusion)" end'
-          }
-          for _ in $(seq 1 160); do
-            title=$(state "Заголовок PR")
-            total=$(state "Итог")
-            echo "Заголовок PR: $title; Итог: $total"
-            if [[ $title == completed* && $total == completed* ]]; then
-              [ "$title" = "completed success" ] && [ "$total" = "completed success" ]
-              exit
-            fi
-            sleep 30
-          done
-          echo "::error::проверки PR не закончились за 80 минут"
-          exit 1
-      - name: Слияние
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: |
-          title=$(gh pr view "$PR" -R "$REPO" --json title --jq .title)
-          body=$(gh pr view "$PR" -R "$REPO" --json body --jq .body)
-          gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" --subject "$title (#$PR)" --body "$body"
-
   report:
     name: Отчёт об ошибке
-    needs: [update, verify]
+    needs: [update]
     if: ${{ failure() && needs.update.outputs.version != '' && !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -265,17 +214,16 @@ jobs:
       REPO: ${{ github.repository }}
       VERSION: ${{ needs.update.outputs.version }}
       UPDATE: ${{ needs.update.result }}
-      VERIFY: ${{ needs.verify.result }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Issue
         run: |
           title="Не удалось обновить xray до $VERSION"
           {
-            echo "Автоматическое обновление xray не дошло до слияния."
+            echo "Автоматическое обновление xray не дошло до создания PR. PR бот не сливает:"
+            echo "бинарники проверяет человек."
             echo
             echo "- версия и PR: $UPDATE"
-            echo "- проверки и слияние: $VERIFY"
             echo "- прогон: $RUN_URL"
           } > body.md
           existing=$(gh issue list -R "$REPO" --state open --label зависимости --json number,title |

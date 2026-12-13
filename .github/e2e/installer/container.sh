@@ -48,7 +48,9 @@ reset() { inst --uninstall --purge >/dev/null 2>&1 || fail "не удалось 
 echo "== параметры"
 out=$(inst --help) || fail "--help завершилась ошибкой"
 expect '--uninstall' "$out"
+expect '--signer-workflow' "$out"
 refuses 'неизвестный параметр' inst --nope
+refuses 'должен быть вида' inst --signer-workflow bad
 refuses 'только вместе с --uninstall' inst --purge
 refuses 'неизвестный канал' inst --channel beta
 refuses 'не похожа' inst --version 1.2

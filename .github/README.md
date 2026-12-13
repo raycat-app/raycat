@@ -96,6 +96,11 @@ sudo systemctl start raycat
 sudo raycat tui
 ```
 
+Установщик проверяет происхождение архива через `gh attestation verify` и workflow
+`release-stable.yml` (для `--channel dev` — `release-dev.yml`). Нужен `gh`: без него установка
+останавливается до изменений. Отключить проверку явно: `--no-attestation`, задать свой
+workflow: `--signer-workflow владелец/репозиторий/.github/workflows/файл.yml`.
+
 <p align="right"><a href="#raycat">наверх</a></p>
 
 ## Режимы работы
