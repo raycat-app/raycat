@@ -12,11 +12,15 @@
 # GO_VERSION, GO_COMMIT и GO_IMAGE берутся из секции [xray.noaes] файла .github/versions.toml. Только бинарник xray:
 #   docker build -f deploy/Dockerfile --platform linux/arm/v7 --target xray-noaes --output type=local,dest=out ...
 
-ARG ALPINE_IMAGE=alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
 ARG GO_IMAGE=scratch
 ARG XRAY_BUILD=release
 
-FROM ${ALPINE_IMAGE} AS xray-release
+# Литеральная ссылка нужна Dependabot: FROM ${ARG} он не разбирает. Остальные стадии
+# используют этот образ по имени стадии, чтобы обновление не расходилось между ними.
+FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS alpine-base
+
+# hadolint ignore=DL3006
+FROM alpine-base AS xray-release
 ARG XRAY_VERSION
 ARG XRAY_ARCHIVE
 ARG XRAY_SHA256
@@ -99,7 +103,8 @@ COPY --from=xray-noaes-build /out/xray /out/xray
 # hadolint ignore=DL3006
 FROM xray-${XRAY_BUILD} AS xray
 
-FROM ${ALPINE_IMAGE}
+# hadolint ignore=DL3006
+FROM alpine-base
 # Версии пакетов не закреплены: репозиторий Alpine хранит только текущие сборки.
 # hadolint ignore=DL3018
 RUN apk add --no-cache nftables iproute2 ca-certificates tzdata
