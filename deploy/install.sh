@@ -571,11 +571,23 @@ service_is_active() {
   systemctl is-active --quiet raycat
 }
 
+# Ждёт, пока служба станет active и продержится так хотя бы две проверки.
+# Type=simple успевает показать active до ошибки exec (203/EXEC), поэтому одного
+# is-active мало: мгновенный active в начале не считается успешным запуском.
 wait_active() {
   tries=0
-  while [ "$tries" -lt 5 ]; do
+  active=0
+  while [ "$tries" -lt 8 ]; do
     if service_is_active; then
-      return 0
+      active=$((active + 1))
+      if [ "$active" -ge 2 ]; then
+        return 0
+      fi
+    else
+      if systemctl is-failed --quiet raycat >/dev/null 2>&1; then
+        return 1
+      fi
+      active=0
     fi
     tries=$((tries + 1))
     sleep 1
