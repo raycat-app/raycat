@@ -974,6 +974,9 @@ mod tests {
         drop(first);
         fs::remove_file(&path).unwrap();
         let second = UnixListener::bind(&path).unwrap();
+        // Поле с подчёркиванием намеренно: оно удерживает inode, а не читается в
+        // обычном коде; тест проверяет, что защита от переиспользования включена.
+        #[allow(clippy::used_underscore_binding)]
         let pins_inode = guard._pinned.is_some();
         drop(guard);
         if pins_inode {
