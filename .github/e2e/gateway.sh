@@ -273,24 +273,26 @@ expect_via_node "$site" "${nodes_inet[@]}"
 
 echo "== без явного dns: шлюз отказывается стартовать"
 set +e
-leak_output=$(docker run --rm --name raycat-e2e-leak --network raycat-e2e-wan --ip 11.30.0.4 \
+leak_output=$(timeout 30 docker run --rm --name raycat-e2e-leak --network raycat-e2e-wan --ip 11.30.0.4 \
   --cap-add NET_ADMIN --volume "$here:/e2e:ro" --env RAYCAT_CONFIG=/e2e/gateway/config.toml \
   "$image" daemon 2>&1)
 leak_code=$?
 set -e
 echo "$leak_output"
 [ "$leak_code" -ne 0 ] || fail "шлюз с утечкой DNS стартовал"
+[ "$leak_code" -ne 124 ] || fail "шлюз с утечкой DNS не отказался стартовать за 30 с"
 echo "$leak_output" | grep -q "Docker разрешает имена" || fail "нет сообщения об утечке DNS"
 echo "$leak_output" | grep -q "правила перехвата установлены" && fail "правила поставлены несмотря на утечку"
 
 echo "== без привилегии NET_ADMIN шлюз отказывается стартовать"
 set +e
-cap_output=$(docker run --rm --name raycat-e2e-leak --network raycat-e2e-wan --ip 11.30.0.4 \
+cap_output=$(timeout 30 docker run --rm --name raycat-e2e-leak --network raycat-e2e-wan --ip 11.30.0.4 \
   --dns 1.1.1.1 --volume "$here:/e2e:ro" --env RAYCAT_CONFIG=/e2e/gateway/config.toml \
   "$image" daemon 2>&1)
 cap_code=$?
 set -e
 echo "$cap_output"
+[ "$cap_code" -ne 124 ] || fail "шлюз без NET_ADMIN не отказался стартовать за 30 с"
 [ "$cap_code" -ne 0 ] || fail "шлюз без CAP_NET_ADMIN стартовал"
 echo "$cap_output" | grep -q "CAP_NET_ADMIN" || fail "нет сообщения о CAP_NET_ADMIN"
 
