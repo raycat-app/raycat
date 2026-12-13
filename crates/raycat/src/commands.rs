@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ArgMatches;
@@ -182,6 +183,7 @@ pub(crate) fn fetch(config: &Config, store: &Store, name: &str) -> Result<()> {
     let start = Url::parse(subscription.url.expose()).context("некорректная ссылка подписки")?;
     let hwid = source.emulation().device_info().hwid;
     say!("Подписка «{name}»: {}", subscription.masked_url());
+    let deadline = Instant::now() + updater::REFRESH_BUDGET;
     let mut send = |url: &Url| -> Result<Response> {
         let headers = source.headers(url);
         say!("Запрос GET {}", redact(url));
@@ -189,9 +191,9 @@ pub(crate) fn fetch(config: &Config, store: &Store, name: &str) -> Result<()> {
             say!("  {key}: {value}");
         }
         say!("  (идентификаторы устройства скрыты; полностью — raycat identity)");
-        source.send_with(url, &headers)
+        source.send_with(url, &headers, deadline)
     };
-    let (response, served) = updater::follow(&start, &mut send)?;
+    let (response, served) = updater::follow(&start, &mut send, deadline)?;
     say!("Ответ: HTTP {} от {}", response.status, redact(&served));
 
     let analysis = analyze(response.status, &response.headers, &response.body);

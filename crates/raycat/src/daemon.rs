@@ -12,12 +12,14 @@ mod report;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use raycat_config::{Config, Mode, ProxyAuth, Subscription};
 use raycat_netfilter::Rules;
 use raycat_proto::{
@@ -27,7 +29,7 @@ use raycat_select::{PinTarget, Selector};
 use raycat_subscription::{Routing, Usage, redact_in};
 use raycat_xray::{Node, SpeedtestInbound};
 use raycat_xray_api::XrayApi;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -52,6 +54,12 @@ const XRAY_CONFIG: &str = "xray.json";
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
 /// Изменения узлов в пределах этого срока дают один перезапуск xray.
 const RESTART_DEBOUNCE: Duration = Duration::from_secs(3);
+/// Сколько демон ждёт одну операцию с nftables/ip в blocking-задаче, прежде чем
+/// вернуться к сигналам и API. Сами команды ограничены сильнее (10 с в `exec`).
+const NETFILTER_TIMEOUT: Duration = Duration::from_secs(20);
+/// Пока предыдущая проверка правил не закончилась, новую не запускаем; так guard не
+/// плодит подпроцессы и не накладывает два `nft`/`ip` друг на друга.
+const GUARD_RETRY: Duration = Duration::from_secs(5);
 
 /// Результат обновления подписки: имя подписки, а не позиция. Подписки можно переставить,
 /// пока обновление идёт, и тогда позиция уже не говорит, какой подписке он принадлежит.
@@ -103,6 +111,12 @@ fn initial_status(config: &Config) -> Status {
 }
 
 async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) -> Result<()> {
+    // Сигналы ловятся до bind, установки правил и загрузки кэша: если остановка пришла
+    // во время старта, ниже сработает тот же путь очистки, что и при штатном выходе.
+    let mut terminate = signal(SignalKind::terminate()).context("не удалось поймать SIGTERM")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("не удалось поймать SIGINT")?;
+    let mut hangup = signal(SignalKind::hangup()).context("не удалось поймать SIGHUP")?;
+
     match (config.mode, &config.proxy_auth) {
         (Mode::Proxy { listen }, ProxyAuth::Off) if !listen.ip().is_loopback() => {
             warn!("прокси {listen} открыт без пароля (mode.auth = \"off\")");
@@ -138,9 +152,19 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
             });
         }
     });
+    if stop_requested(&mut terminate, &mut interrupt) {
+        return stop_startup(server, &mut daemon).await;
+    }
     // Правила ставятся до запуска xray, а при сбое подписки они остаются: это kill switch.
-    if let Some(rules) = &daemon.gateway {
-        gateway::install(rules)?;
+    let install = daemon.gateway.clone();
+    if let Some(rules) = install
+        && let Err(error) = install_gateway(&rules).await
+    {
+        shutdown(server, &mut daemon).await;
+        return Err(error);
+    }
+    if stop_requested(&mut terminate, &mut interrupt) {
+        return stop_startup(server, &mut daemon).await;
     }
     info!(
         "raycat {} запущен: {}, подписок: {}, состояние: {}, API: {}",
@@ -159,10 +183,10 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
     }
     daemon.tcp_congestion = congestion.algorithm().map(str::to_owned);
     daemon.load_caches();
+    if stop_requested(&mut terminate, &mut interrupt) {
+        return stop_startup(server, &mut daemon).await;
+    }
 
-    let mut terminate = signal(SignalKind::terminate()).context("не удалось поймать SIGTERM")?;
-    let mut interrupt = signal(SignalKind::interrupt()).context("не удалось поймать SIGINT")?;
-    let mut hangup = signal(SignalKind::hangup()).context("не удалось поймать SIGHUP")?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Finished>();
     loop {
         daemon.tick(&tx).await;
@@ -181,18 +205,100 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
                 daemon.refresh_all();
             }
             Some((name, refresh)) = rx.recv() => daemon.finished(&name, refresh),
-            Some(command) = commands.recv() => daemon.command(command),
+            Some(command) = commands.recv() => daemon.command(command).await,
             exit = daemon.process.exited() => daemon.crashed(&exit),
             () = wait_until(wake) => {}
         }
     }
+    shutdown(server, &mut daemon).await;
+    Ok(())
+}
+
+/// Остановка пришла до выхода в основной цикл? После каждого шага старта проверяем
+/// сигнал, чтобы не оставить правила и сокет без присмотра.
+fn stop_requested(terminate: &mut Signal, interrupt: &mut Signal) -> bool {
+    signal_pending(terminate) || signal_pending(interrupt)
+}
+
+/// Неблокирующая проверка: `poll_recv` без ожидания. Нулевой waker безопасен — в
+/// основном цикле `recv` заново зарегистрирует настоящий.
+fn signal_pending(signal: &mut Signal) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    matches!(signal.poll_recv(&mut context), std::task::Poll::Ready(_))
+}
+
+async fn stop_startup(
+    server: tokio::task::JoinHandle<io::Result<()>>,
+    daemon: &mut Daemon,
+) -> Result<()> {
+    info!("получен сигнал остановки во время запуска");
+    shutdown(server, daemon).await;
+    Ok(())
+}
+
+/// Общий путь остановки: штатный выход и отказ на старте снимают и правила, и сокет.
+async fn shutdown(server: tokio::task::JoinHandle<io::Result<()>>, daemon: &mut Daemon) {
     server.abort();
     daemon.process.stop().await;
-    // Только при штатной остановке: после аварии правила остаются и держат kill switch.
-    if let Some(rules) = &daemon.gateway {
-        gateway::remove(rules);
+    let rules = daemon.gateway.clone();
+    if let Some(rules) = rules
+        && let Err(error) = remove_gateway(&rules).await
+    {
+        error!("{error:#}");
     }
-    Ok(())
+}
+
+/// Снимает признак занятости guard и при панике blocking-задачи, чтобы проверки
+/// не остановились навсегда.
+struct GuardBusy(Arc<AtomicBool>);
+
+impl Drop for GuardBusy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Запускает `nft`/`ip` вне потока рантайма и не ждёт дольше [`NETFILTER_TIMEOUT`].
+/// Зависший `spawn_blocking` нельзя прервать, но демон перестаёт его ждать.
+async fn netfilter_task<T, F>(what: &str, job: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    match tokio::time::timeout(NETFILTER_TIMEOUT, tokio::task::spawn_blocking(job)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(anyhow!("{what}: задача не выполнена: {error}")),
+        Err(_) => Err(anyhow!(
+            "{what}: не уложилась в {} с",
+            NETFILTER_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+async fn install_gateway(rules: &Rules) -> Result<()> {
+    let rules = rules.clone();
+    netfilter_task(
+        "установка правил перехвата",
+        move || gateway::install(&rules),
+    )
+    .await
+}
+
+async fn replace_gateway(old: &Rules, new: &Rules) -> Result<()> {
+    let (old, new) = (old.clone(), new.clone());
+    netfilter_task("замена правил перехвата", move || {
+        gateway::replace(&old, &new)
+    })
+    .await
+}
+
+async fn remove_gateway(rules: &Rules) -> Result<()> {
+    let rules = rules.clone();
+    netfilter_task("снятие правил перехвата", move || {
+        gateway::remove(&rules);
+        Ok(())
+    })
+    .await
 }
 
 async fn wait_until(at: Option<Instant>) {
@@ -280,6 +386,8 @@ struct Daemon {
     #[cfg(test)]
     rules_refusal: Option<&'static str>,
     next_guard: Instant,
+    /// Проверка правил уже идёт в blocking-задаче: вторую не запускаем.
+    guard_busy: Arc<AtomicBool>,
     shared: Arc<Shared>,
     selector: Selector,
     /// Тег, закреплённый сейчас в балансировщике xray; `None` после его запуска.
@@ -375,6 +483,7 @@ impl Daemon {
             #[cfg(test)]
             rules_refusal: None,
             next_guard: now + gateway::GUARD_INTERVAL,
+            guard_busy: Arc::new(AtomicBool::new(false)),
             shared,
             selector,
             pinned_in_xray: None,
@@ -524,11 +633,14 @@ impl Daemon {
         if self.gather_until.is_some_and(|deadline| deadline <= now) {
             self.finish_gathering();
         }
-        if let Some(rules) = &self.gateway
-            && self.next_guard <= now
-        {
-            gateway::guard(rules, &mut self.guard_problem);
-            self.next_guard = now + gateway::GUARD_INTERVAL;
+        if self.gateway.is_some() && self.next_guard <= now {
+            if self.guard_busy.load(Ordering::SeqCst) {
+                // Предыдущая проверка ещё не закончилась: подпроцессы не накладываем.
+                self.next_guard = now + GUARD_RETRY;
+            } else if let Some(rules) = self.gateway.clone() {
+                self.next_guard = now + gateway::GUARD_INTERVAL;
+                self.guard_gateway(rules).await;
+            }
         }
         self.restart_process().await;
         if self.selecting() && self.next_select <= now {
@@ -546,6 +658,31 @@ impl Daemon {
             self.spawn_refresh(&name, tx);
         }
         self.publish();
+    }
+
+    /// Проверяет правила в blocking-задаче. Latch возвращается из задачи, поэтому
+    /// повторное предупреждение не появится из-за самого факта проверки; при таймауте
+    /// прежний latch остаётся как есть.
+    async fn guard_gateway(&mut self, rules: Rules) {
+        let latch = self.guard_problem.clone();
+        let busy = Arc::clone(&self.guard_busy);
+        self.guard_busy.store(true, Ordering::SeqCst);
+        let task = tokio::task::spawn_blocking(move || {
+            let _busy = GuardBusy(busy);
+            let mut latch = latch;
+            gateway::guard(&rules, &mut latch);
+            latch
+        });
+        match tokio::time::timeout(NETFILTER_TIMEOUT, task).await {
+            Ok(Ok(latch)) => self.guard_problem = latch,
+            Ok(Err(error)) => {
+                error!("проверка правил перехвата: задача не выполнена: {error}");
+            }
+            Err(_) => error!(
+                "проверка правил перехвата не уложилась в {} с",
+                NETFILTER_TIMEOUT.as_secs()
+            ),
+        }
     }
 
     /// Выбор узла идёт, пока работает xray, запущенный с текущим конфигом.
@@ -812,6 +949,15 @@ mod tests {
 
     fn daemon(names: &[&str], temp: &TempDir) -> Daemon {
         daemon_with(names, "", temp)
+    }
+
+    /// Асинхронные `reload`/`patch`/`apply_config` в синхронных тестах.
+    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 
     /// `extra` дописывается в конец настроек (например, раздел `[selection]`).
@@ -1347,9 +1493,9 @@ mod tests {
         daemon.finished("a", applied(BOTH));
         daemon.restart = Restart::Idle;
         let before = daemon.applied.clone();
-        let reloaded = daemon
-            .apply_config(&parsed(&config_text("", "[selection]\nfailures = 9\n")))
-            .unwrap();
+        let reloaded =
+            run(daemon.apply_config(&parsed(&config_text("", "[selection]\nfailures = 9\n"))))
+                .unwrap();
         assert!(reloaded.changed);
         assert!(!reloaded.xray_restart);
         assert_eq!(reloaded.restart_required, Vec::<String>::new());
@@ -1366,9 +1512,8 @@ mod tests {
         daemon.finished("a", applied(BOTH));
         assert_eq!(daemon.applied_nodes, 2);
         daemon.restart = Restart::Idle;
-        let reloaded = daemon
-            .apply_config(&parsed(&config_text("deny = [\"Two\"]\n", "")))
-            .unwrap();
+        let reloaded =
+            run(daemon.apply_config(&parsed(&config_text("deny = [\"Two\"]\n", "")))).unwrap();
         assert!(reloaded.xray_restart);
         assert_eq!(daemon.applied_nodes, 1);
         assert_ne!(daemon.restart, Restart::Idle);
@@ -1379,12 +1524,11 @@ mod tests {
         let temp = TempDir::new("reload-restart-key");
         let proxy = "[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7890\"\n";
         let mut daemon = daemon_with(&["a"], proxy, &temp);
-        let reloaded = daemon
-            .apply_config(&parsed(&config_text(
-                "",
-                "[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:9999\"\n",
-            )))
-            .unwrap();
+        let reloaded = run(daemon.apply_config(&parsed(&config_text(
+            "",
+            "[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:9999\"\n",
+        ))))
+        .unwrap();
         assert_eq!(reloaded.restart_required, ["mode.listen"]);
         assert_eq!(
             daemon.config.mode,
@@ -1406,7 +1550,7 @@ mod tests {
             root: false,
         };
         let before = daemon.config.clone();
-        let error = daemon.reload().unwrap_err();
+        let error = run(daemon.reload()).unwrap_err();
         assert!(matches!(error, crate::api::Refusal::Invalid(_)));
         assert_eq!(daemon.config, before);
     }
@@ -1431,7 +1575,7 @@ mod tests {
             }],
             dry_run: false,
         };
-        let reloaded = daemon.patch(request).unwrap();
+        let reloaded = run(daemon.patch(request)).unwrap();
         assert!(reloaded.changed);
         assert!(
             std::fs::read_to_string(&path)
@@ -1463,7 +1607,7 @@ mod tests {
             dry_run: false,
         };
         assert!(matches!(
-            daemon.patch(request),
+            run(daemon.patch(request)),
             Err(crate::api::Refusal::Invalid(_))
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
@@ -1538,7 +1682,7 @@ mod tests {
         daemon.load_caches();
         daemon.finished("a", applied(BOTH));
         let failures = table_change("selection", "failures", SettingValue::Number(9));
-        let reloaded = daemon.patch(patch(vec![failures], true)).unwrap();
+        let reloaded = run(daemon.patch(patch(vec![failures], true))).unwrap();
         assert!(reloaded.changed);
         assert!(!reloaded.xray_restart);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
@@ -1560,12 +1704,12 @@ mod tests {
             key: "deny".to_owned(),
             value: SettingValue::Texts(vec!["Two".to_owned()]),
         };
-        let reloaded = daemon.patch(patch(vec![deny.clone()], true)).unwrap();
+        let reloaded = run(daemon.patch(patch(vec![deny.clone()], true))).unwrap();
         assert!(reloaded.xray_restart);
         assert_eq!(daemon.applied_nodes, 2);
         assert_eq!(daemon.restart, Restart::Idle);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        let real = daemon.patch(patch(vec![deny], false)).unwrap();
+        let real = run(daemon.patch(patch(vec![deny], false))).unwrap();
         assert!(real.xray_restart);
         assert_eq!(daemon.applied_nodes, 1);
     }
@@ -1579,7 +1723,7 @@ mod tests {
         readonly.set_readonly(true);
         std::fs::set_permissions(&path, readonly).unwrap();
         let failures = table_change("selection", "failures", SettingValue::Number(9));
-        let result = daemon.patch(patch(vec![failures], true));
+        let result = run(daemon.patch(patch(vec![failures], true)));
         let Err(crate::api::Refusal::Unavailable(message)) = result else {
             panic!("файл только для чтения должен давать отказ Unavailable");
         };
@@ -1605,7 +1749,7 @@ mod tests {
         let mut daemon = daemon_with(&["a", "b"], "", &temp);
         daemon.load_caches();
         let reversed = Config::from_toml_str(&subs_text(&["b", "a"]), &Env::new()).unwrap();
-        let reloaded = daemon.apply_config(&reversed).unwrap();
+        let reloaded = run(daemon.apply_config(&reversed)).unwrap();
         assert!(
             reloaded.restart_required.is_empty(),
             "{:?}",
@@ -1630,7 +1774,7 @@ mod tests {
         let mut place = table_change("", "position", SettingValue::Number(0));
         place.table = None;
         place.subscription = Some("b".to_owned());
-        let reloaded = daemon.patch(patch(vec![place], false)).unwrap();
+        let reloaded = run(daemon.patch(patch(vec![place], false))).unwrap();
         assert!(
             reloaded.restart_required.is_empty(),
             "{:?}",
@@ -1713,7 +1857,7 @@ mod tests {
         let tag = tag_of(&daemon, "a/One");
         daemon.record_checks(&[check_at(&tag, 10, true)]);
         let reversed = Config::from_toml_str(&subs_text(&["b", "a"]), &Env::new()).unwrap();
-        daemon.apply_config(&reversed).unwrap();
+        run(daemon.apply_config(&reversed)).unwrap();
         let tag = tag_of(&daemon, "a/One");
         daemon.record_checks(&[check_at(&tag, 20, true)]);
         assert_eq!(daemon.checks.of("a/One").len(), 2);
@@ -1744,7 +1888,7 @@ mod tests {
         daemon.start_update(Some("a"), reply);
         mark_in_flight(&mut daemon, "a");
         let reversed = Config::from_toml_str(&subs_text(&["b", "a"]), &Env::new()).unwrap();
-        daemon.apply_config(&reversed).unwrap();
+        run(daemon.apply_config(&reversed)).unwrap();
         assert_eq!(daemon.subs[0].source.name(), "b");
         daemon.finished("a", applied(ONE));
         assert_eq!(sub_named(&daemon, "a").nodes.len(), 1);
@@ -1781,7 +1925,7 @@ mod tests {
         );
         let changed = Config::from_toml_str(&text, &Env::new()).unwrap();
         assert!(matches!(
-            daemon.apply_config(&changed),
+            run(daemon.apply_config(&changed)),
             Err(Refusal::Unavailable(_))
         ));
         let names: Vec<&str> = daemon.subs.iter().map(|sub| sub.source.name()).collect();
@@ -1796,7 +1940,7 @@ mod tests {
         let (mut daemon, path) = file_daemon(&temp, &text);
         let provider = SettingValue::Text(XHTTP_PROVIDER.to_owned());
         let choice = table_change("xray", "xhttp_connections", provider);
-        daemon.patch(patch(vec![choice], false)).unwrap();
+        run(daemon.patch(patch(vec![choice], false))).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains("\nxhttp_connections = 4"), "{written}");
         assert!(daemon.config.xray.xhttp_connections.is_none());
@@ -1822,7 +1966,7 @@ mod tests {
             key: "deny".to_owned(),
             value: SettingValue::Texts(Vec::new()),
         };
-        daemon.patch(patch(vec![cleared], false)).unwrap();
+        run(daemon.patch(patch(vec![cleared], false))).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains("deny = []"), "{written}");
         assert!(written.contains("# deny = [\"Two\"]"), "{written}");

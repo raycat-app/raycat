@@ -30,7 +30,7 @@ const API_GRACE: Duration = Duration::from_secs(10);
 pub(super) const FIRST_SELECT_DELAY: Duration = Duration::from_secs(1);
 
 impl Daemon {
-    pub(super) fn command(&mut self, command: Command) {
+    pub(super) async fn command(&mut self, command: Command) {
         match command {
             Command::Pin { node, reply } => {
                 let _ = reply.send(self.set_pin(node.as_deref()));
@@ -42,10 +42,10 @@ impl Daemon {
             Command::Speedtest { request, reply } => self.start_speedtest(request, reply),
             Command::SpeedtestRestore { pin, ack } => self.finish_speedtest(pin, ack),
             Command::Reload { reply } => {
-                let _ = reply.send(self.reload());
+                let _ = reply.send(self.reload().await);
             }
             Command::Patch { patch, reply } => {
-                let _ = reply.send(self.patch(patch));
+                let _ = reply.send(self.patch(patch).await);
             }
             Command::Settings { reply } => {
                 let _ = reply.send(Ok(self.settings()));

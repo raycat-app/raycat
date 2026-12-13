@@ -2,7 +2,7 @@
 //! проверка ответа и запись в кэш.
 
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::tz::TimeZone;
@@ -20,6 +20,9 @@ use crate::util::{fnv1a, format_bytes, format_date, now_unix};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// Один бюджет на всё обновление: адреса, перенаправления и чтение тел. Раньше столько
+/// ждал каждый запрос, и серия из шести адресов растягивалась на минуты.
+pub(crate) const REFRESH_BUDGET: Duration = Duration::from_secs(90);
 
 /// Откуда взят идентификатор эмулируемого устройства.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,20 +169,31 @@ impl Source {
         self.emulation.headers(url, now_unix())
     }
 
-    pub(crate) fn send_with(&self, url: &Url, headers: &[(String, String)]) -> Result<Response> {
+    pub(crate) fn send_with(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        deadline: Instant,
+    ) -> Result<Response> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("истёк общий срок обновления подписки");
+        }
         let request = Request {
             method: "GET",
             target: &url.target,
             headers,
             body: &[],
         };
-        self.client
+        let mut client = self.client.clone();
+        client.total_timeout = client.total_timeout.min(left);
+        client
             .send(url, &request)
             .with_context(|| format!("запрос к {}", redact(url)))
     }
 
-    pub(crate) fn send(&self, url: &Url) -> Result<Response> {
-        self.send_with(url, &self.headers(url))
+    pub(crate) fn send(&self, url: &Url, deadline: Instant) -> Result<Response> {
+        self.send_with(url, &self.headers(url), deadline)
     }
 
     /// Состояние на диске; чужое (для другой ссылки или приложения) считается пустым.
@@ -254,13 +268,23 @@ fn redirect_target(response: &Response) -> Option<&str> {
     }
 }
 
+/// Хватает ли бюджета на следующий запрос.
+fn ensure_budget(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        bail!("истёк общий срок обновления подписки");
+    }
+    Ok(())
+}
+
 /// Идёт по перенаправлениям (не больше пяти, с https на http не переходит).
 pub(crate) fn follow(
     start: &Url,
     send: &mut dyn FnMut(&Url) -> Result<Response>,
+    deadline: Instant,
 ) -> Result<(Response, Url)> {
     let mut url = start.clone();
     for _ in 0..=MAX_REDIRECTS {
+        ensure_budget(deadline)?;
         let response = send(&url)?;
         let Some(location) = redirect_target(&response) else {
             return Ok((response, url));
@@ -283,10 +307,12 @@ pub(crate) fn fetch_candidates(
     candidates: &[Url],
     send: &mut dyn FnMut(&Url) -> Result<Response>,
     first_failed: &mut Latch,
+    deadline: Instant,
 ) -> Result<Fetched> {
     let mut last = None;
     for (index, requested) in candidates.iter().enumerate() {
-        let attempt = follow(requested, send).map(|(response, served)| Fetched {
+        ensure_budget(deadline)?;
+        let attempt = follow(requested, send, deadline).map(|(response, served)| Fetched {
             response,
             requested: requested.clone(),
             served,
@@ -372,15 +398,32 @@ pub(crate) struct Stub {
 /// Одно обновление подписки вместе с записью в кэш. Блокирует поток: вызывать из
 /// `spawn_blocking`. `failures` — сколько сбоев ([`Outcome::Failed`]) подряд было до этого.
 pub(crate) fn refresh(source: &Source, store: &Store, failures: u32, now: u64) -> Refresh {
+    refresh_until(
+        source,
+        store,
+        failures,
+        now,
+        Instant::now() + REFRESH_BUDGET,
+    )
+}
+
+/// [`refresh`] с явным сроком: тесты проверяют, что бюджет один на все запросы.
+fn refresh_until(
+    source: &Source,
+    store: &Store,
+    failures: u32,
+    now: u64,
+    deadline: Instant,
+) -> Refresh {
     let (mut state, cached) = source.load(store);
     let candidates = source.candidates(&state);
-    let mut send = |url: &Url| source.send(url);
+    let mut send = |url: &Url| source.send(url, deadline);
     let fetched = {
         let mut latch = source
             .address_problem
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        fetch_candidates(&candidates, &mut send, &mut latch)
+        fetch_candidates(&candidates, &mut send, &mut latch, deadline)
     };
     let (outcome, next_in, stub) = match fetched {
         Err(error) => {
@@ -570,6 +613,10 @@ mod tests {
         Url::parse(text).unwrap()
     }
 
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
     fn config_for(link: &str, extra: &str) -> Config {
         let text = format!(
             "[[subscription]]\nname = \"тест\"\nurl = \"{link}\"\nallow_http = true\napp = \"happ\"\nplatform = \"windows\"\n{extra}"
@@ -598,7 +645,8 @@ mod tests {
                 response(200, &[], "ok")
             })
         };
-        let (response, served) = follow(&url("https://a.example.com/x/start"), &mut send).unwrap();
+        let (response, served) =
+            follow(&url("https://a.example.com/x/start"), &mut send, deadline()).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(served, url("https://a.example.com/final?x=1"));
         assert_eq!(
@@ -619,7 +667,8 @@ mod tests {
                 _ => response(200, &[], "ok"),
             })
         };
-        let (_, served) = follow(&url("https://a.example.com/start"), &mut send).unwrap();
+        let (_, served) =
+            follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap();
         assert_eq!(served, url("https://c.example.com/end"));
     }
 
@@ -628,7 +677,7 @@ mod tests {
         let mut send = |_: &Url| -> Result<Response> {
             Ok(response(302, &[("Location", "http://a.example.com/x")], ""))
         };
-        let error = follow(&url("https://a.example.com/start"), &mut send).unwrap_err();
+        let error = follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap_err();
         assert!(error.to_string().contains("с https на http"), "{error}");
     }
 
@@ -641,7 +690,8 @@ mod tests {
                 response(200, &[], "ok")
             })
         };
-        let (response, served) = follow(&url("http://a.example.com/start"), &mut send).unwrap();
+        let (response, served) =
+            follow(&url("http://a.example.com/start"), &mut send, deadline()).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(served.scheme, Scheme::Https);
     }
@@ -653,7 +703,7 @@ mod tests {
             calls += 1;
             Ok(response(302, &[("Location", "/again")], ""))
         };
-        let error = follow(&url("https://a.example.com/start"), &mut send).unwrap_err();
+        let error = follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap_err();
         assert!(error.to_string().contains("перенаправлений"), "{error}");
         assert_eq!(calls, 6);
     }
@@ -669,14 +719,16 @@ mod tests {
                 response(200, &[], "ok")
             })
         };
-        let (response, _) = follow(&url("https://a.example.com/start"), &mut send).unwrap();
+        let (response, _) =
+            follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap();
         assert_eq!(response.status, 200);
     }
 
     #[test]
     fn a_redirect_without_location_is_the_answer() {
         let mut send = |_: &Url| -> Result<Response> { Ok(response(302, &[], "")) };
-        let (response, _) = follow(&url("https://a.example.com/start"), &mut send).unwrap();
+        let (response, _) =
+            follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap();
         assert_eq!(response.status, 302);
     }
 
@@ -685,7 +737,7 @@ mod tests {
         let mut send = |_: &Url| -> Result<Response> {
             Ok(response(302, &[("Location", "ftp://a.example.com/x")], ""))
         };
-        assert!(follow(&url("https://a.example.com/start"), &mut send).is_err());
+        assert!(follow(&url("https://a.example.com/start"), &mut send, deadline()).is_err());
     }
 
     #[test]
@@ -701,7 +753,8 @@ mod tests {
             url("https://main.example.com/sub/aaaa"),
             url("https://reserve.example.com/sub/bbbb"),
         ];
-        let fetched = fetch_candidates(&candidates, &mut send, &mut Latch::default()).unwrap();
+        let fetched =
+            fetch_candidates(&candidates, &mut send, &mut Latch::default(), deadline()).unwrap();
         assert_eq!(fetched.requested, candidates[1]);
         assert_eq!(fetched.response.status, 200);
     }
@@ -719,7 +772,8 @@ mod tests {
             url("https://main.example.com/sub/aaaa"),
             url("https://reserve.example.com/sub/bbbb"),
         ];
-        let fetched = fetch_candidates(&candidates, &mut send, &mut Latch::default()).unwrap();
+        let fetched =
+            fetch_candidates(&candidates, &mut send, &mut Latch::default(), deadline()).unwrap();
         assert_eq!(fetched.requested.host, "reserve.example.com");
     }
 
@@ -734,7 +788,7 @@ mod tests {
             url("https://main.example.com/sub/aaaa"),
             url("https://reserve.example.com/sub/bbbb"),
         ];
-        fetch_candidates(&candidates, &mut send, &mut Latch::default()).unwrap();
+        fetch_candidates(&candidates, &mut send, &mut Latch::default(), deadline()).unwrap();
         assert_eq!(calls, ["main.example.com"]);
     }
 
@@ -752,11 +806,11 @@ mod tests {
             url("https://reserve.example.com/sub/bbbb"),
         ];
         let mut latch = Latch::default();
-        let error = fetch_candidates(&candidates, &mut send, &mut latch)
+        let error = fetch_candidates(&candidates, &mut send, &mut latch, deadline())
             .err()
             .unwrap();
         assert!(error.to_string().contains("нет связи"));
-        assert!(fetch_candidates(&[], &mut send, &mut latch).is_err());
+        assert!(fetch_candidates(&[], &mut send, &mut latch, deadline()).is_err());
     }
 
     #[test]
@@ -773,15 +827,15 @@ mod tests {
             url("https://reserve.example.com/sub/bbbb"),
         ];
         let mut latch = Latch::default();
-        fetch_candidates(&candidates, &mut send, &mut latch).unwrap();
+        fetch_candidates(&candidates, &mut send, &mut latch, deadline()).unwrap();
         assert!(latch.clear());
-        fetch_candidates(&candidates, &mut send, &mut latch).unwrap();
-        fetch_candidates(&candidates, &mut send, &mut latch).unwrap();
+        fetch_candidates(&candidates, &mut send, &mut latch, deadline()).unwrap();
+        fetch_candidates(&candidates, &mut send, &mut latch, deadline()).unwrap();
         assert!(latch.clear());
 
-        fetch_candidates(&candidates, &mut send, &mut latch).unwrap();
+        fetch_candidates(&candidates, &mut send, &mut latch, deadline()).unwrap();
         let mut working = |_: &Url| -> Result<Response> { Ok(response(200, &[], "ok")) };
-        fetch_candidates(&candidates, &mut working, &mut latch).unwrap();
+        fetch_candidates(&candidates, &mut working, &mut latch, deadline()).unwrap();
         assert!(!latch.clear());
     }
 
@@ -1251,6 +1305,38 @@ mod tests {
         let requests = panel.requests();
         assert_eq!(requests.len(), 2);
         assert!(requests[1].starts_with("GET /moved/tokenZZZZ HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn one_budget_covers_redirects_and_a_slow_server() {
+        let panel = FakePanel::start(|head| {
+            if head.starts_with("GET /sub/token1234 ") {
+                http_response("302 Found", &[("Location", "/slow")], "")
+            } else {
+                std::thread::sleep(Duration::from_millis(400));
+                http_response("200 OK", &[], LINKS)
+            }
+        });
+        let (_, source) = source_for(&panel.url("/sub/token1234"));
+        let temp = TempDir::new("budget");
+        let store = store(&temp);
+        let started = Instant::now();
+        let done = refresh_until(
+            &source,
+            &store,
+            0,
+            1_000,
+            started + Duration::from_millis(250),
+        );
+        let Outcome::Failed(reason) = done.outcome else {
+            panic!("медленный сервер должен упереться в бюджет");
+        };
+        assert!(reason.contains("срок"), "{reason}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

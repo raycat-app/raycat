@@ -2,6 +2,7 @@
 //! от того же пользователя или root (`SO_PEERCRED`). Состояние читается из `Shared`,
 //! которое обновляет демон; изменения (закрепление, обновление) идут ему командами.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
@@ -24,7 +25,7 @@ use raycat_proto::{
     SpeedtestProgress, SpeedtestRequest, SpeedtestResult, Status, UpdateRequest, Updates,
 };
 use raycat_select::PinTarget;
-use raycat_xray_api::XrayApi;
+use raycat_xray_api::{OutboundTraffic, XrayApi};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::{UnixListener, UnixStream};
@@ -274,18 +275,27 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<Status> {
     Json(status)
 }
 
+/// Раскладывает трафик по тегам один раз: линейный поиск на каждый узел давал O(n²).
+fn apply_traffic(nodes: &mut [raycat_proto::Node], traffic: &[OutboundTraffic]) {
+    let by_tag: HashMap<&str, &OutboundTraffic> = traffic
+        .iter()
+        .map(|entry| (entry.tag.as_str(), entry))
+        .collect();
+    for node in nodes {
+        if let Some(found) = by_tag.get(node.tag.as_str()) {
+            node.uplink_bytes = Some(found.uplink);
+            node.downlink_bytes = Some(found.downlink);
+        }
+    }
+}
+
 async fn nodes(State(shared): State<Arc<Shared>>) -> Json<Nodes> {
     let mut nodes = locked(&shared.nodes).clone();
     let api = locked(&shared.xray).clone();
     if let Some(api) = api
         && let Ok(traffic) = api.outbound_traffic().await
     {
-        for node in &mut nodes.nodes {
-            if let Some(found) = traffic.iter().find(|entry| entry.tag == node.tag) {
-                node.uplink_bytes = Some(found.uplink);
-                node.downlink_bytes = Some(found.downlink);
-            }
-        }
+        apply_traffic(&mut nodes.nodes, &traffic);
     }
     Json(nodes)
 }
@@ -758,6 +768,43 @@ mod tests {
         assert_eq!(body["nodes"][0]["tag"], "node-001-main");
         assert_eq!(body["nodes"][0]["status"], "alive");
         assert!(body["nodes"][0]["uplink_bytes"].is_null());
+    }
+
+    #[test]
+    fn traffic_is_merged_by_tag_for_every_node() {
+        let mut nodes = sample_nodes();
+        let mut second = nodes.nodes[0].clone();
+        second.id = "main/DE-2".to_owned();
+        second.name = "DE-2".to_owned();
+        second.tag = "node-002-main".to_owned();
+        second.selected = false;
+        nodes.nodes.push(second);
+        let traffic = vec![
+            OutboundTraffic {
+                tag: "node-002-main".to_owned(),
+                uplink: 7,
+                downlink: 11,
+            },
+            OutboundTraffic {
+                tag: "node-001-main".to_owned(),
+                uplink: 3,
+                downlink: 5,
+            },
+        ];
+        apply_traffic(&mut nodes.nodes, &traffic);
+        assert_eq!(
+            (nodes.nodes[0].uplink_bytes, nodes.nodes[0].downlink_bytes),
+            (Some(3), Some(5))
+        );
+        assert_eq!(
+            (nodes.nodes[1].uplink_bytes, nodes.nodes[1].downlink_bytes),
+            (Some(7), Some(11))
+        );
+
+        let mut without = sample_nodes();
+        apply_traffic(&mut without.nodes, &[]);
+        assert!(without.nodes[0].uplink_bytes.is_none());
+        assert!(without.nodes[0].downlink_bytes.is_none());
     }
 
     #[tokio::test]
