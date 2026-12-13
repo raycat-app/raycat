@@ -64,11 +64,18 @@ pub(crate) fn describe_mode(config: &Config) -> String {
 /// Что перехватывается в локальной сети: для лога и вывода `check`.
 pub(crate) fn describe_lan(lan: &Lan) -> String {
     let subnets: Vec<String> = lan.subnets.iter().map(ToString::to_string).collect();
-    format!(
+    let mut text = format!(
         "локальная сеть: интерфейс {}, перехватываются устройства из подсетей {}",
         lan.interface,
         subnets.join(", ")
-    )
+    );
+    if raycat_netfilter::has_default_route(&lan.interface) {
+        text.push_str(
+            "; интерфейс несёт маршрут по умолчанию — на хосте с несколькими сетями задайте \
+             lan_interface явно",
+        );
+    }
+    text
 }
 
 /// Метка собственных сокетов демона: в режиме шлюза kill switch выпускает наружу

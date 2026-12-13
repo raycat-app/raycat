@@ -28,6 +28,7 @@ mod dns;
 mod exec;
 mod install;
 mod lan;
+mod lock;
 mod rules;
 mod ruleset;
 
@@ -36,7 +37,8 @@ pub use dns::{
     dns_leak, dns_leak_message, dns_leak_message_in, docker_dns_via_host, docker_dns_via_host_in,
 };
 pub use install::{install, is_installed, remove, replace};
-pub use lan::resolve_lan;
+pub use lan::{has_default_route, resolve_lan};
+pub use lock::NetfilterLock;
 pub use rules::{
     DEFAULT_BLACKHOLE_PRIORITY, DEFAULT_BYPASS, DEFAULT_INTERCEPT_MARK, DEFAULT_OWN_MARK,
     DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY, DEFAULT_TPROXY_PORT, Lan, MAX_LAN_SUBNETS, Rules,

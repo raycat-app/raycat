@@ -153,6 +153,7 @@ The main actions are available both in the interface and from the command line. 
 <tr><td>Change subscription masks</td><td>tab <kbd>3</kbd> "Subscriptions", <kbd>m</kbd></td><td><code>allow</code>, <code>deny</code> and <code>priority</code> in the settings file</td></tr>
 <tr><td>Change settings</td><td>tab <kbd>5</kbd></td><td>the settings file and <code>raycat reload</code></td></tr>
 <tr><td>Check the settings file</td><td>—</td><td><code>raycat check</code></td></tr>
+<tr><td>Remove rules after a crash</td><td>—</td><td><code>sudo systemctl stop raycat; sudo raycat netfilter cleanup</code></td></tr>
 </table>
 
 Press <kbd>?</kbd> in the interface for the other keys, and run `raycat --help` for the other commands.
@@ -201,9 +202,12 @@ raycat must run in the host's network namespace: as a service, or in Docker with
 [mode]
 type = "gateway"
 lan = true
+lan_interface = "eth1"     # the interface facing the local network
 ```
 
-On the device or in your router's DHCP, set the server's address as the gateway and DNS server. Enabling `ip_forward` is not required, and SSH and other host services keep working. `raycat check` shows the intercepted interface and subnets.
+Without `lan_interface`, raycat picks a private interface that has no default route: a WAN interface with `default` is never a candidate. If there are several private interfaces (for example, LAN and Docker), this is an error and `lan_interface` is required; if the only interface carries the default route, raycat warns. Always set `lan_interface` explicitly on a multi-homed host.
+
+On the device or in your router's DHCP, set the server's address as the gateway and DNS server. Enabling `ip_forward` is not required, and SSH and other host services keep working. `raycat check` shows the intercepted interface and subnets. If the interface address or subnet changes, the daemon recalculates them at most every 5 minutes and replaces the rules.
 
 </details>
 
@@ -235,6 +239,17 @@ These override values from the settings file, which is convenient in Docker.
 **The provider returns no nodes.** Run `raycat fetch <subscription>` to see the provider's response. Errors 403 and 404 usually mean a different app or platform is required. The device limit may also be exhausted, or the subscription may have expired.
 
 **`raycat status` reports that the daemon is not running.** Check `sudo systemctl status raycat` and `journalctl -u raycat -n 100`. Client commands are run with `sudo`.
+
+**Interception rules remain after a crash.** The daemon removes them itself, the service's `ExecStopPost` retries on stop, and the installer does so on uninstall. If the process was killed (`kill -9`, OOM, power loss), run:
+
+```sh
+sudo systemctl stop raycat
+sudo raycat netfilter cleanup
+```
+
+`netfilter cleanup` is idempotent, needs neither xray nor subscriptions, and takes the routing table and marks from `/etc/raycat/config.toml` when it is readable; otherwise it uses the defaults. Without this, the rules may keep the kill switch active after a reboot.
+
+**A second instance does not start.** Only one process owns the interception rules: the daemon holds `/var/lib/raycat/netfilter.lock` (in Docker, on the state volume) for its whole lifetime. Stop the extra instance: `sudo systemctl stop raycat` or `docker stop …`.
 
 **The gateway does not start in Docker.** It requires `cap_add: [NET_ADMIN]` and `dns: [1.1.1.1]`, as in the example.
 

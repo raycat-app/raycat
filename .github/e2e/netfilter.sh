@@ -132,6 +132,8 @@ for name in "${!variants[@]}"; do
     fail "ctl print для $name не совпадает с эталоном"
   in_client "$ctl" install "${flags[@]}"
   in_client nft list table inet raycat >/dev/null || fail "после install нет таблицы ($name)"
+  in_client nft list table inet raycat | grep -q 'comment "raycat-owner"' ||
+    fail "в таблице нет маркера владельца ($name)"
   [ "$(rule_count -4)" = 2 ] || fail "после install не два правила ip rule ($name)"
   [ "$(blackhole_count -4)" = 1 ] || fail "после install нет запасного blackhole-правила ($name)"
   in_client ip -4 route get 203.0.113.1 mark "$(default intercept_mark)" >/dev/null ||
@@ -275,6 +277,18 @@ expect_reply in_client "srv 203.0.113.1:8080" tcp 203.0.113.1 8080
 expect_reply in_client "srv 203.0.113.1:9090" udp 203.0.113.1 9090
 expect_reply in_client "srv 2001:db8:1::1:8080" tcp 2001:db8:1::1 8080
 expect_reply in_server "cli 203.0.113.2:9000" tcp 203.0.113.2 9000
+
+echo "== порт xray закрыт снаружи и без локальной сети"
+serve in_client tcp --bind 0.0.0.0 --port "$port" --label input
+wait_listening in_client t "$port"
+expect_reply in_server "input 203.0.113.2:$port" tcp 203.0.113.2 "$port"
+in_client "$ctl" install
+if out=$(in_server python3 "$peer" probe tcp 203.0.113.2 "$port" 2>/dev/null); then
+  fail "порт xray доступен из интернета без локальной сети: $out"
+fi
+expect_reply in_client "input 127.0.0.1:$port" tcp 127.0.0.1 "$port"
+in_client "$ctl" remove
+stop_peers input in_client "$port"
 
 echo "== перехват включён, xray не слушает: наружу ничего не уходит"
 in_client "$ctl" install
@@ -455,6 +469,9 @@ fi
 # Порт xray на самом маршрутизаторе слушает прозрачный сервер (lantproxy), поэтому
 # проверка не вакуумная: без drop в input устройство получило бы его ответ.
 expect_reply in_lrouter "lantproxy 127.0.0.1:$port" tcp 127.0.0.1 "$port"
+if out=$(in_lserver python3 "$peer" probe tcp 203.0.113.2 "$port" 2>/dev/null); then
+  fail "порт xray на маршрутизаторе доступен из интернета: $out"
+fi
 lan_no_leak tcp 10.88.0.1 "$port"
 lan_streams "пересылка включена"
 

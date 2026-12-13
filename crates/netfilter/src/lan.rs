@@ -13,8 +13,18 @@ const DEVICES: &str = "/proc/net/dev";
 const MAX_PROC_FILE: u64 = 256 * 1024;
 const RTF_UP: u32 = 1;
 
+/// Частные сети, по которым узнаётся интерфейс локальной сети. CGNAT тоже считается:
+/// домашние и офисные сети иногда живут за операторским NAT.
+const PRIVATE: [Cidr; 4] = [
+    Cidr::v4(10, 0, 0, 0, 8),
+    Cidr::v4(100, 64, 0, 0, 10),
+    Cidr::v4(172, 16, 0, 0, 12),
+    Cidr::v4(192, 168, 0, 0, 16),
+];
+
 /// Интерфейс и подсети устройств локальной сети. Что не задано, определяется по
-/// системе: интерфейс — по маршруту по умолчанию, подсети — по адресам интерфейса.
+/// системе: интерфейс — среди частных адресов без маршрута по умолчанию, подсети —
+/// по адресам интерфейса.
 pub fn resolve_lan(interface: Option<&str>, subnets: &[Cidr]) -> Result<Lan> {
     resolve_with(
         &System,
@@ -23,6 +33,14 @@ pub fn resolve_lan(interface: Option<&str>, subnets: &[Cidr]) -> Result<Lan> {
         &read_proc(ROUTES),
         &read_proc(DEVICES),
     )
+}
+
+/// Несёт ли интерфейс маршрут IPv4 по умолчанию. Если да, `lan = true` без явного
+/// `lan_interface` на многопортовом хосте может отдать WAN вместо локальной сети.
+pub fn has_default_route(interface: &str) -> bool {
+    default_interfaces(&read_proc(ROUTES))
+        .iter()
+        .any(|name| name == interface)
 }
 
 fn read_proc(path: &str) -> String {
@@ -40,14 +58,11 @@ fn resolve_with(
     routes: &str,
     devices: &str,
 ) -> Result<Lan> {
-    let interface = match interface {
-        Some(name) => name.to_owned(),
-        None => default_interface(routes).ok_or_else(|| {
-            anyhow!(
-                "не удалось определить интерфейс локальной сети: в системе нет маршрута IPv4 \
-                 по умолчанию (задайте lan_interface)"
-            )
-        })?,
+    let (interface, detected) = if let Some(name) = interface {
+        (name.to_owned(), None)
+    } else {
+        let (name, detected) = auto_interface(exec, routes, devices)?;
+        (name, Some(detected))
     };
     if let Some(problem) = interface_name_problem(&interface) {
         bail!("интерфейс «{interface}»: {problem}");
@@ -56,34 +71,87 @@ fn resolve_with(
         bail!("сетевого интерфейса «{interface}» нет в системе (список: `ip link`)");
     }
     let subnets = if subnets.is_empty() {
-        interface_subnets(exec, &interface)?
+        match detected {
+            Some(detected) => detected,
+            None => interface_subnets(exec, &interface)?,
+        }
     } else {
         subnets.to_vec()
     };
     Ok(Lan { interface, subnets })
 }
 
-/// Интерфейс активного маршрута по умолчанию с наименьшей метрикой.
-fn default_interface(routes: &str) -> Option<String> {
-    routes
+/// Автоматический интерфейс локальной сети: частный адрес и, при выборе, отсутствие
+/// маршрута по умолчанию. WAN с default route кандидатом не считается, поэтому
+/// многопортовый хост не отдаст устройства в интернет мимо туннеля.
+fn auto_interface(exec: &dyn Executor, routes: &str, devices: &str) -> Result<(String, Vec<Cidr>)> {
+    let output = exec.run("ip", &["-4", "-o", "addr", "show"], None)?;
+    if !output.success {
+        bail!(
+            "не удалось определить интерфейс локальной сети: `ip -4 -o addr show`: {}",
+            output.stderr
+        );
+    }
+    let known: Vec<&str> = device_names(devices).collect();
+    let candidates: Vec<(String, Vec<Cidr>)> = interface_listing(&output.stdout)
+        .into_iter()
+        .filter(|(name, _)| name != "lo" && known.contains(&name.as_str()))
+        .filter(|(_, nets)| nets.iter().any(is_private))
+        .collect();
+    let defaults = default_interfaces(routes);
+    let preferred: Vec<&(String, Vec<Cidr>)> = candidates
+        .iter()
+        .filter(|(name, _)| !defaults.contains(name))
+        .collect();
+    let chosen = match preferred.as_slice() {
+        [only] => Some(*only),
+        [] => match candidates.as_slice() {
+            [only] => Some(only),
+            [] => None,
+            _ => return Err(several_interfaces(&candidates)),
+        },
+        _ => return Err(several_interfaces(&candidates)),
+    };
+    let Some((interface, nets)) = chosen else {
+        bail!(
+            "не удалось определить интерфейс локальной сети: нет интерфейса с частным \
+             адресом IPv4. Задайте lan_interface"
+        );
+    };
+    Ok((interface.clone(), nets.clone()))
+}
+
+fn several_interfaces(candidates: &[(String, Vec<Cidr>)]) -> anyhow::Error {
+    let names: Vec<&str> = candidates.iter().map(|(name, _)| name.as_str()).collect();
+    anyhow!(
+        "несколько интерфейсов с частным адресом IPv4 ({}): задайте lan_interface явно, \
+         иначе устройства могут уйти не через тот интерфейс",
+        names.join(", ")
+    )
+}
+
+fn is_private(net: &Cidr) -> bool {
+    PRIVATE.iter().any(|private| private.contains(net))
+}
+
+/// Интерфейсы с активными маршрутами IPv4 по умолчанию (любая метрика).
+fn default_interfaces(routes: &str) -> Vec<String> {
+    let mut names: Vec<String> = routes
         .lines()
         .skip(1)
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            let [name, destination, _, flags, _, _, metric, mask, ..] = fields.as_slice() else {
+            let [name, destination, _, flags, _, _, _, mask, ..] = fields.as_slice() else {
                 return None;
             };
             let up = u32::from_str_radix(flags, 16).ok()? & RTF_UP != 0;
             let default = *destination == "00000000" && *mask == "00000000";
-            (up && default).then(|| {
-                (
-                    metric.parse::<u32>().unwrap_or(u32::MAX),
-                    (*name).to_owned(),
-                )
-            })
+            (up && default).then(|| (*name).to_owned())
         })
-        .min_by_key(|(metric, _)| *metric)
-        .map(|(_, name)| name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 fn device_names(devices: &str) -> impl Iterator<Item = &str> {
@@ -114,34 +182,70 @@ fn interface_subnets(exec: &dyn Executor, interface: &str) -> Result<Vec<Cidr>> 
 /// Подсети из вывода `ip -4 -o addr show`: глобальные адреса, кроме одиночных
 /// (`/32`, точка-точка) и слишком крупных сетей.
 fn parse_subnets(listing: &str) -> Vec<Cidr> {
-    let mut nets = Vec::new();
+    normalize(
+        interface_listing(listing)
+            .into_iter()
+            .flat_map(|(_, nets)| nets),
+    )
+}
+
+/// Интерфейсы и их подсети из `ip -4 -o addr show`. Порядок — как в выводе `ip`;
+/// повторы адресов одного интерфейса схлопываются.
+fn interface_listing(listing: &str) -> Vec<(String, Vec<Cidr>)> {
+    let mut interfaces: Vec<(String, Vec<Cidr>)> = Vec::new();
     for line in listing.lines() {
-        let mut tokens = line.split_whitespace();
-        let mut address = None;
-        let mut scope = None;
-        while let Some(token) = tokens.next() {
-            match token {
-                "inet" => address = tokens.next(),
-                "scope" => scope = tokens.next(),
-                _ => {}
-            }
-        }
-        if scope != Some("global") {
-            continue;
-        }
-        let Some((addr, prefix)) = address.and_then(|text| text.split_once('/')) else {
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else {
             continue;
         };
-        let (Ok(addr), Ok(prefix)) = (addr.parse::<Ipv4Addr>(), prefix.parse::<u8>()) else {
+        // `ip -o` печатает «2: eth0 …»; без индекса имя идёт первым.
+        let name = match first.strip_suffix(':') {
+            Some(index) if index.parse::<u32>().is_ok() => words.next(),
+            _ => Some(first),
+        };
+        let Some(name) = name else {
             continue;
         };
-        if let Ok(net) = Cidr::containing(IpAddr::V4(addr), prefix)
-            && lan_subnet_problem(&net).is_none()
-        {
-            nets.push(net);
+        let nets = subnets_in_line(line);
+        if nets.is_empty() {
+            continue;
+        }
+        if let Some((_, known)) = interfaces.iter_mut().find(|(known, _)| known == name) {
+            known.extend(nets);
+        } else {
+            interfaces.push((name.to_owned(), nets));
         }
     }
-    normalize(nets)
+    for (_, nets) in &mut interfaces {
+        *nets = normalize(nets.iter().copied());
+    }
+    interfaces
+}
+
+fn subnets_in_line(line: &str) -> Vec<Cidr> {
+    let mut tokens = line.split_whitespace();
+    let mut address = None;
+    let mut scope = None;
+    while let Some(token) = tokens.next() {
+        match token {
+            "inet" => address = tokens.next(),
+            "scope" => scope = tokens.next(),
+            _ => {}
+        }
+    }
+    if scope != Some("global") {
+        return Vec::new();
+    }
+    let Some((addr, prefix)) = address.and_then(|text| text.split_once('/')) else {
+        return Vec::new();
+    };
+    let (Ok(addr), Ok(prefix)) = (addr.parse::<Ipv4Addr>(), prefix.parse::<u8>()) else {
+        return Vec::new();
+    };
+    match Cidr::containing(IpAddr::V4(addr), prefix) {
+        Ok(net) if lan_subnet_problem(&net).is_none() => vec![net],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +270,21 @@ mod tests {
         2: eth0    inet 169.254.3.4/16 brd 169.254.255.255 scope link eth0\\       valid_lft forever preferred_lft forever\n\
         2: eth0    inet 10.99.0.9/32 scope global eth0\\       valid_lft forever preferred_lft forever\n";
 
+    const MULTI_DEVICES: &str = "Inter-|   Receive                                                |  Transmit\n \
+         face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    \
+         lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n  \
+         wan0: 5000 50 0 0 0 0 0 0 5000 50 0 0 0 0 0 0\n  \
+         lan0: 5000 50 0 0 0 0 0 0 5000 50 0 0 0 0 0 0\n  \
+         docker0: 5000 50 0 0 0 0 0 0 5000 50 0 0 0 0 0 0\n";
+
+    const MULTI_ROUTES: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+        wan0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+        wan0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n\
+        lan0\t0002A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+
+    const MULTI_ADDRESSES: &str = "2: wan0    inet 198.51.100.2/24 brd 198.51.100.255 scope global wan0\\       valid_lft forever preferred_lft forever\n\
+        3: lan0    inet 192.168.10.1/24 brd 192.168.10.255 scope global lan0\\       valid_lft forever preferred_lft forever\n";
+
     struct Fake(Output);
 
     impl Executor for Fake {
@@ -183,19 +302,19 @@ mod tests {
     }
 
     #[test]
-    fn the_default_interface_has_the_lowest_metric() {
-        assert_eq!(default_interface(ROUTES).as_deref(), Some("eth0"));
+    fn default_routes_are_collected_for_every_interface() {
+        assert_eq!(default_interfaces(ROUTES), ["eth0", "wlan0"]);
     }
 
     #[test]
-    fn no_default_route_means_no_interface() {
+    fn no_or_down_default_route_is_not_a_default_interface() {
         let only_local = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
             eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
-        assert_eq!(default_interface(only_local), None);
-        assert_eq!(default_interface(""), None);
+        assert_eq!(default_interfaces(only_local), Vec::<String>::new());
+        assert_eq!(default_interfaces(""), Vec::<String>::new());
         let down = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
             eth0\t00000000\t0101A8C0\t0002\t0\t0\t100\t00000000\t0\t0\t0\n";
-        assert_eq!(default_interface(down), None);
+        assert_eq!(default_interfaces(down), Vec::<String>::new());
     }
 
     #[test]
@@ -220,6 +339,56 @@ mod tests {
     }
 
     #[test]
+    fn a_private_interface_without_default_route_wins_over_wan() {
+        let fake = listing(MULTI_ADDRESSES);
+        let lan = resolve_with(&fake, None, &[], MULTI_ROUTES, MULTI_DEVICES).unwrap();
+        assert_eq!(lan.interface, "lan0");
+        assert_eq!(
+            lan.subnets,
+            vec!["192.168.10.0/24".parse::<Cidr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn several_private_candidates_require_an_explicit_interface() {
+        let addresses = format!(
+            "{MULTI_ADDRESSES}4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n"
+        );
+        let error = resolve_with(
+            &listing(addresses.as_str()),
+            None,
+            &[],
+            MULTI_ROUTES,
+            MULTI_DEVICES,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("lan_interface"), "{error}");
+        assert!(
+            error.contains("lan0") && error.contains("docker0"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn auto_detection_never_falls_back_to_a_public_wan_interface() {
+        let only_wan = "2: wan0    inet 198.51.100.2/24 brd 198.51.100.255 scope global wan0\n";
+        let error = resolve_with(&listing(only_wan), None, &[], MULTI_ROUTES, MULTI_DEVICES)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lan_interface"), "{error}");
+    }
+
+    #[test]
+    fn an_explicit_interface_still_works_on_a_multi_nic_host() {
+        let fake = listing(MULTI_ADDRESSES);
+        let given = vec!["198.51.100.0/24".parse::<Cidr>().unwrap()];
+        let lan = resolve_with(&fake, Some("wan0"), &given, MULTI_ROUTES, MULTI_DEVICES).unwrap();
+        assert_eq!(lan.interface, "wan0");
+        assert_eq!(lan.subnets, given);
+    }
+
+    #[test]
     fn given_values_win_and_skip_the_address_lookup() {
         let fake = Fake(Output {
             success: false,
@@ -235,8 +404,15 @@ mod tests {
     #[test]
     fn problems_are_explained_in_russian() {
         let ok = listing(ADDRESSES);
-        let error = resolve_with(&ok, None, &[], "", DEVICES).unwrap_err();
-        assert!(error.to_string().contains("lan_interface"), "{error}");
+        // Единственный частный интерфейс годится и без маршрута по умолчанию.
+        let lan = resolve_with(&ok, None, &[], "", DEVICES).unwrap();
+        assert_eq!(lan.interface, "eth0");
+
+        let empty_routes = listing("");
+        let error = resolve_with(&empty_routes, None, &[], "", DEVICES)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lan_interface"), "{error}");
 
         let error = resolve_with(&ok, Some("eth9"), &[], ROUTES, DEVICES).unwrap_err();
         assert!(error.to_string().contains("нет в системе"), "{error}");

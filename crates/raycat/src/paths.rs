@@ -69,6 +69,15 @@ pub(crate) fn state_dir(env: &Env, root: bool) -> Result<PathBuf> {
     bail!("не удалось выбрать каталог состояния: задайте {STATE_VAR}")
 }
 
+/// Файл блокировки правил перехвата: рядом с состоянием, потому что в Docker `/run`
+/// часто только для чтения. Без каталога состояния — рядом с сокетом службы.
+pub(crate) fn netfilter_lock(env: &Env, root: bool) -> PathBuf {
+    state_dir(env, root).map_or_else(
+        |_| PathBuf::from(ROOT_SOCKET).with_file_name("netfilter.lock"),
+        |dir| dir.join("netfilter.lock"),
+    )
+}
+
 /// Сокет API: `RAYCAT_SOCKET`, иначе `/run/raycat/raycat.sock` для root, иначе
 /// `$XDG_RUNTIME_DIR/raycat.sock`, а без него — `raycat.sock` в каталоге состояния.
 pub(crate) fn socket_path(env: &Env, root: bool, state: &Path) -> PathBuf {

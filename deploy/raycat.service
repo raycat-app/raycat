@@ -30,6 +30,9 @@ RestartSec=5s
 # SIGTERM получает только демон: он сам останавливает xray и снимает правила шлюза.
 KillMode=mixed
 TimeoutStopSec=20s
+# Последний рубеж: если демон убит или не успел снять правила, убираем их без xray.
+# Минус в начале: остановка службы не должна падать из-за этой попытки.
+ExecStopPost=-/usr/local/bin/raycat netfilter cleanup
 LimitNOFILE=65536
 
 StateDirectory=raycat

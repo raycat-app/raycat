@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use raycat_config::{Config, Mode, ProxyAuth, Subscription};
-use raycat_netfilter::Rules;
+use raycat_netfilter::{NetfilterLock, Rules};
 use raycat_proto::{
     Event, Mode as ApiMode, Status, Tunnel, UpdateResult, Updates, XrayState, XrayStatus,
 };
@@ -267,6 +267,12 @@ where
     }
 }
 
+fn lock_netfilter(store: &Store) -> Result<NetfilterLock> {
+    let path = store.root().join("netfilter.lock");
+    NetfilterLock::acquire(&path)
+        .with_context(|| format!("не удалось получить блокировку {}", path.display()))
+}
+
 async fn install_gateway(rules: &Rules) -> Result<()> {
     let rules = rules.clone();
     netfilter_task(
@@ -376,10 +382,14 @@ struct Daemon {
     gather_until: Option<Instant>,
     /// Правила перехвата в режиме шлюза и время следующей проверки, что они на месте.
     gateway: Option<Rules>,
+    /// Один хост — один владелец правил: блокировка живёт столько же, сколько демон.
+    _netfilter_lock: Option<NetfilterLock>,
     /// Тест: замена правил перехвата отказывает с этим текстом, как если бы netfilter молчал.
     #[cfg(test)]
     rules_refusal: Option<&'static str>,
     next_guard: Instant,
+    /// Когда в следующий раз пересчитать автоматическую локальную сеть.
+    next_lan_check: Instant,
     /// Проверка правил уже идёт в blocking-задаче: вторую не запускаем.
     guard_busy: Arc<AtomicBool>,
     shared: Arc<Shared>,
@@ -429,6 +439,10 @@ impl Daemon {
     ) -> Result<Self> {
         let now = Instant::now();
         let gateway = plan::gateway_rules(&config)?;
+        let netfilter_lock = gateway
+            .as_ref()
+            .map(|_| lock_netfilter(&store))
+            .transpose()?;
         let pin = stored_pin(&store, &config);
         let selector = Selector::new(selection::settings(&config, pin), Vec::new());
         let resumed_at = now_unix();
@@ -486,9 +500,11 @@ impl Daemon {
             port_retries: 0,
             gather_until: None,
             gateway,
+            _netfilter_lock: netfilter_lock,
             #[cfg(test)]
             rules_refusal: None,
             next_guard: now + gateway::GUARD_INTERVAL,
+            next_lan_check: now + gateway::LAN_REFRESH_INTERVAL,
             guard_busy: Arc::new(AtomicBool::new(false)),
             shared,
             selector,
@@ -647,7 +663,11 @@ impl Daemon {
                 self.next_guard = now + GUARD_RETRY;
             } else if let Some(rules) = self.gateway.clone() {
                 self.next_guard = now + gateway::GUARD_INTERVAL;
-                self.guard_gateway(rules).await;
+                let refresh_lan = self.next_lan_check <= now;
+                if refresh_lan {
+                    self.next_lan_check = now + gateway::LAN_REFRESH_INTERVAL;
+                }
+                self.guard_gateway(rules, refresh_lan).await;
             }
         }
         self.restart_process().await;
@@ -670,19 +690,37 @@ impl Daemon {
 
     /// Проверяет правила в blocking-задаче. Latch возвращается из задачи, поэтому
     /// повторное предупреждение не появится из-за самого факта проверки; при таймауте
-    /// прежний latch остаётся как есть.
-    async fn guard_gateway(&mut self, rules: Rules) {
+    /// прежний latch остаётся как есть. Раз в [`gateway::LAN_REFRESH_INTERVAL`]
+    /// пересчитывает автоопределённую локальную сеть: при смене подсети правила
+    /// заменяются, а не только проверяются.
+    async fn guard_gateway(&mut self, rules: Rules, refresh_lan: bool) {
         let latch = self.guard_problem.clone();
         let busy = Arc::clone(&self.guard_busy);
+        let config = self.config.clone();
         self.guard_busy.store(true, Ordering::SeqCst);
         let task = tokio::task::spawn_blocking(move || {
             let _busy = GuardBusy(busy);
             let mut latch = latch;
+            let mut rules = rules;
+            let mut detection = None;
+            if refresh_lan {
+                match gateway::refresh_lan(&config, &rules) {
+                    Ok(Some(next)) => rules = next,
+                    Ok(None) => {}
+                    Err(error) => detection = Some(format!("{error:#}")),
+                }
+            }
             gateway::guard(&rules, &mut latch);
-            latch
+            (latch, rules, detection)
         });
         match tokio::time::timeout(NETFILTER_TIMEOUT, task).await {
-            Ok(Ok(latch)) => self.guard_problem = latch,
+            Ok(Ok((latch, rules, detection))) => {
+                self.guard_problem = latch;
+                self.gateway = Some(rules);
+                if let Some(error) = detection {
+                    error!("не удалось пересчитать локальную сеть: {error}");
+                }
+            }
             Ok(Err(error)) => {
                 error!("проверка правил перехвата: задача не выполнена: {error}");
             }

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::ArgMatches;
 use raycat_config::{Config, Env, Routing, Subscription};
 use raycat_http::{Response, Url, redact};
+use raycat_netfilter::{NetfilterLock, Rules};
 use raycat_subscription::{ProviderInfo, analyze, redact as redact_text, redact_in};
 use raycat_xray::Node;
 use serde_json::Value;
@@ -380,6 +381,49 @@ pub(crate) fn show_config(sub: &ArgMatches, env: &Env) -> Result<()> {
     Ok(())
 }
 
+/// `raycat netfilter cleanup`: идемпотентно снимает правила перехвата без xray и
+/// подписок. Если файл настроек есть, метки и таблица берутся из него; битый или
+/// недоступный файл не мешает аварийной очистке — тогда действуют значения по
+/// умолчанию.
+pub(crate) fn netfilter_cleanup(sub: &ArgMatches, env: &Env) -> Result<()> {
+    let file = paths::config_file(
+        cli::config_path(sub).map(PathBuf::as_path),
+        env,
+        Path::exists,
+    );
+    let lock = paths::netfilter_lock(env, paths::is_root());
+    let _lock = NetfilterLock::acquire(&lock)
+        .with_context(|| format!("не удалось получить блокировку {}", lock.display()))?;
+    let rules = match file.as_deref() {
+        Some(path) => cleanup_rules(path, env),
+        None => Rules::default(),
+    };
+    raycat_netfilter::remove(&rules).context("не удалось снять правила перехвата")?;
+    say!("Правила перехвата сняты (или их не было).");
+    Ok(())
+}
+
+fn cleanup_rules(path: &Path, env: &Env) -> Rules {
+    let config = match Config::load(Some(path), env, paths::is_root()) {
+        Ok(config) => config,
+        Err(error) => {
+            say!(
+                "Предупреждение: настройки {} не прочитаны ({error}); использую значения по умолчанию",
+                path.display()
+            );
+            return Rules::default();
+        }
+    };
+    match plan::gateway_rules(&config) {
+        Ok(Some(rules)) => rules,
+        Ok(None) => Rules::default(),
+        Err(error) => {
+            say!("Предупреждение: {error:#}; снимаю правила со значениями по умолчанию");
+            Rules::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use raycat_config::{Action, Rule};
@@ -387,6 +431,12 @@ mod tests {
     use super::*;
 
     const HWID: &str = "a1b2c3d4e5f6a7b8";
+
+    #[test]
+    fn cleanup_falls_back_to_default_rules_without_a_readable_config() {
+        let rules = cleanup_rules(Path::new("/nonexistent/raycat/config.toml"), &Env::new());
+        assert_eq!(rules, Rules::default());
+    }
 
     #[test]
     fn hidden_values_keep_only_the_edges() {
