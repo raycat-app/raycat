@@ -62,9 +62,12 @@ services:
     restart: unless-stopped
     cap_add: [NET_ADMIN]
     dns: [1.1.1.1]
+    environment:
+      XDG_CONFIG_HOME: /root/.config   # where the TUI writes tui.toml
     volumes:
       - ./raycat:/etc/raycat
       - raycat-state:/var/lib/raycat
+      - raycat-tui:/root/.config/raycat   # TUI appearance: icons and hidden nodes
 
   app:
     image: your-application
@@ -76,6 +79,7 @@ services:
 
 volumes:
   raycat-state:
+  raycat-tui:
 ```
 
 ```sh
@@ -115,22 +119,26 @@ Builds are available for x86_64, arm64 and armv7, including Raspberry Pi.
 
 `raycat tui` shows the status, nodes, subscriptions, log and settings on one screen and supports a mouse. The main settings can be changed directly in the interface.
 
+The interface appearance (country icons and hidden masks) is stored separately from the daemon settings: `$XDG_CONFIG_HOME/raycat/tui.toml`, by default `~/.config/raycat/tui.toml`, or `/root/.config/raycat/tui.toml` when run via `sudo`. In Docker this file is lost without a separate volume; one is added to the `compose.yml` example.
+
 <p align="center">
   <img src="assets/tui-nodes.png" alt="raycat tui: nodes" width="49%">
   <img src="assets/tui-settings.png" alt="raycat tui: settings" width="49%">
 </p>
 
-The main actions are available both in the interface and from the command line:
+The main actions are available both in the interface and from the command line. The commands in the table are for a server: client commands talk to the root socket, so run them with `sudo`; in Docker use `docker compose exec raycat …`.
 
 <table>
-<tr><th width="360">Action</th><th width="300">In <code>raycat tui</code></th><th width="340">Command</th></tr>
-<tr><td>Tunnel and subscription status</td><td>tab <kbd>1</kbd></td><td><code>raycat status</code></td></tr>
-<tr><td>List of nodes</td><td>tab <kbd>2</kbd></td><td><code>raycat nodes</code></td></tr>
-<tr><td>Pin a node</td><td><kbd>p</kbd></td><td><code>raycat use &lt;node&gt;</code></td></tr>
-<tr><td>Return to automatic selection</td><td><kbd>a</kbd></td><td><code>raycat use auto</code></td></tr>
-<tr><td>Update subscriptions</td><td><kbd>u</kbd></td><td><code>raycat update</code></td></tr>
-<tr><td>Speed test</td><td><kbd>s</kbd>, for the selected node <kbd>t</kbd></td><td><code>raycat speedtest</code></td></tr>
-<tr><td>Exclude a node from automatic selection</td><td><kbd>x</kbd></td><td>a <code>deny</code> mask in the settings file</td></tr>
+<tr><th width="360">Action</th><th width="340">In <code>raycat tui</code></th><th width="320">Command</th></tr>
+<tr><td>Tunnel and subscription status</td><td>tab <kbd>1</kbd> "Overview"</td><td><code>raycat status</code></td></tr>
+<tr><td>List of nodes</td><td>tab <kbd>2</kbd> "Nodes"</td><td><code>raycat nodes</code></td></tr>
+<tr><td>Pin a node</td><td>tab <kbd>2</kbd> "Nodes", <kbd>p</kbd></td><td><code>raycat use &lt;node&gt;</code></td></tr>
+<tr><td>Return to automatic selection</td><td><kbd>a</kbd> from any tab</td><td><code>raycat use auto</code></td></tr>
+<tr><td>Update subscriptions</td><td><kbd>u</kbd> from any tab</td><td><code>raycat update</code></td></tr>
+<tr><td>Speed test</td><td>tab <kbd>1</kbd> "Overview", <kbd>s</kbd>; for the selected node — tab <kbd>2</kbd> "Nodes", <kbd>t</kbd></td><td><code>raycat speedtest</code></td></tr>
+<tr><td>Filter nodes by subscription</td><td>tab <kbd>2</kbd> "Nodes", <kbd>s</kbd></td><td><code>raycat nodes --subscription &lt;name&gt;</code></td></tr>
+<tr><td>Exclude a node from automatic selection</td><td>tab <kbd>2</kbd> "Nodes", <kbd>x</kbd></td><td>a <code>deny</code> mask in the subscription settings</td></tr>
+<tr><td>Change subscription masks</td><td>tab <kbd>3</kbd> "Subscriptions", <kbd>m</kbd></td><td><code>allow</code>, <code>deny</code> and <code>priority</code> in the settings file</td></tr>
 <tr><td>Change settings</td><td>tab <kbd>5</kbd></td><td>the settings file and <code>raycat reload</code></td></tr>
 <tr><td>Check the settings file</td><td>—</td><td><code>raycat check</code></td></tr>
 </table>
@@ -228,7 +236,7 @@ These override values from the settings file, which is convenient in Docker.
 
 <br>
 
-Releases are published on two channels. `dev` is built from every change, and `stable` is released automatically after a build has spent its holding period on dev. Xray-core updates and vulnerability fixes are released without a holding period. To update a server installation, run the install command again; settings are kept. To uninstall: `sudo sh install.sh --uninstall`.
+Releases are published on two channels. `dev` is built from every change, and `stable` is released automatically after a build has spent its holding period on dev. Xray-core updates and vulnerability fixes are released without a holding period. To update a server installation, run the install command again; settings are kept. To uninstall: `curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh -s -- --uninstall` (or download `install.sh` and run `sudo sh install.sh --uninstall`).
 
 Archives and images are signed with GitHub attestations:
 
