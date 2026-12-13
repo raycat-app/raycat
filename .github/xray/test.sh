@@ -134,19 +134,19 @@ update() {
 }
 
 check "запись: несовпавший sha256 — ошибка и файл не меняется" error "$(
-  rm -rf "$work/bad" && cp -r "$dl" "$work/bad"
+  rm -rf "$work/bad" && cp -R "$dl" "$work/bad"
   printf 'SHA2-256= %s\n' "$zeros" >"$work/bad/Xray-linux-64.zip.dgst"
   failed update 1.3.0 "$work/bad" "$newcommit"
 )"
 
 check "запись: .dgst без строки SHA2-256 — ошибка" error "$(
-  rm -rf "$work/bad" && cp -r "$dl" "$work/bad"
+  rm -rf "$work/bad" && cp -R "$dl" "$work/bad"
   printf 'MD5= 00\n' >"$work/bad/Xray-linux-arm64-v8a.zip.dgst"
   failed update 1.3.0 "$work/bad" "$newcommit"
 )"
 
 check "запись: нет архива — ошибка" error "$(
-  rm -rf "$work/bad" && cp -r "$dl" "$work/bad"
+  rm -rf "$work/bad" && cp -R "$dl" "$work/bad"
   rm "$work/bad/Xray-linux-arm32-v7a.zip"
   failed update 1.3.0 "$work/bad" "$newcommit"
 )"
