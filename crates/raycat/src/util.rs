@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3_600;
@@ -27,11 +27,11 @@ pub(crate) fn is_utc(zone: &TimeZone) -> bool {
     *zone == TimeZone::UTC || matches!(zone.iana_name(), Some("UTC" | "Etc/UTC"))
 }
 
-fn local(unix: u64, zone: &TimeZone) -> Zoned {
+fn local(unix: u64, zone: &TimeZone) -> ZonedDateTime {
     let secs = i64::try_from(unix).unwrap_or(i64::MAX);
     Timestamp::from_second(secs)
         .unwrap_or(Timestamp::MAX)
-        .to_zoned(zone.clone())
+        .to_zoned_datetime(zone.clone())
 }
 
 /// Момент в местном времени: `16:43:05` сегодня, `08.10 16:43` в этом году,
