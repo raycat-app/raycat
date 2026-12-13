@@ -5,7 +5,9 @@
 //! на loopback, где правило `prerouting` отдаёт его прозрачному сокету xray
 //! (TPROXY). Собственные сокеты xray и демона несут другую метку и идут мимо.
 //! Если xray не слушает, помеченный пакет всё равно попадает на loopback и получает
-//! отказ от локального стека: наружу он не выходит. Kill switch дополнительно не
+//! отказ от локального стека: наружу он не выходит. Запасное blackhole-правило
+//! отбрасывает помеченный пакет, если пропало правило перехвата или маршрут в его
+//! таблице, поэтому перехват не открывается сам. Kill switch дополнительно не
 //! выпускает то, что перехват не затрагивает (ICMP, другие протоколы, IPv6).
 //!
 //! Шлюз для локальной сети ([`Lan`]) работает так же: пакеты устройств помечаются
@@ -28,8 +30,8 @@ pub use dns::{dns_leak, dns_leak_message, docker_dns_via_host};
 pub use install::{install, is_installed, remove, replace};
 pub use lan::resolve_lan;
 pub use rules::{
-    DEFAULT_BYPASS, DEFAULT_INTERCEPT_MARK, DEFAULT_OWN_MARK, DEFAULT_ROUTE_TABLE,
-    DEFAULT_RULE_PRIORITY, DEFAULT_TPROXY_PORT, Lan, MAX_LAN_SUBNETS, Rules,
+    DEFAULT_BLACKHOLE_PRIORITY, DEFAULT_BYPASS, DEFAULT_INTERCEPT_MARK, DEFAULT_OWN_MARK,
+    DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY, DEFAULT_TPROXY_PORT, Lan, MAX_LAN_SUBNETS, Rules,
     interface_name_problem, lan_subnet_problem,
 };
 pub use ruleset::ruleset;

@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 
 use crate::exec::{Executor, Output, System};
-use crate::rules::Rules;
+use crate::rules::{DEFAULT_BLACKHOLE_PRIORITY, Rules};
 use crate::ruleset::{FAMILY, TABLE, removal, ruleset};
 
 const MAX_RULE_COPIES: usize = 16;
@@ -17,6 +17,15 @@ impl Family {
         match self {
             Self::V4 => "-4",
             Self::V6 => "-6",
+        }
+    }
+
+    /// Адрес из TEST-NET: заведомо не принадлежит хосту, поэтому успешный
+    /// `route get` может быть только локальным маршрутом таблицы перехвата.
+    fn canary(self) -> &'static str {
+        match self {
+            Self::V4 => "203.0.113.1",
+            Self::V6 => "2001:db8::1",
         }
     }
 }
@@ -36,18 +45,21 @@ pub fn remove(rules: &Rules) -> Result<()> {
     remove_with(&System, rules)
 }
 
-/// Всё ли, что поставил [`install`], на месте: таблица nftables, правило `ip rule` и
-/// локальный маршрут в таблице перехвата. Kill switch опирается на правило
-/// маршрутизации, поэтому без него схема не держит. Любая ошибка команд означает «нет».
+/// Всё ли, что поставил [`install`], на месте и работает: в таблице nftables есть
+/// ключевые цепочки и правила, стоят оба правила `ip rule` (перехват и запасной
+/// blackhole) и маршрут в таблице перехвата. Маршрут проверяется функционально:
+/// `ip route get` с меткой должен привести в таблицу перехвата. Любая ошибка
+/// команд означает «нет».
 pub fn is_installed(rules: &Rules) -> bool {
     installed_with(&System, rules)
 }
 
 /// Заменяет перехват `old` на `new` без окна, в котором трафик идёт мимо. Сначала
 /// ставятся новые правила: таблица nftables меняется одной транзакцией. Потом снимаются
-/// маршруты старых правил, которых в новых нет. Если новые правила не встали, старые
-/// остаются как были, и это ошибка. Неудачное снятие старых маршрутов замену не
-/// отменяет: его текст возвращается в списке предупреждений.
+/// маршруты старых правил, которых в новых нет; общее запасное blackhole-правило
+/// остаётся. Если новые правила не встали, старые остаются как были, и это ошибка.
+/// Неудачное снятие старых маршрутов замену не отменяет: его текст возвращается в
+/// списке предупреждений.
 pub fn replace(old: &Rules, new: &Rules) -> Result<Vec<String>> {
     replace_with(&System, old, new)
 }
@@ -61,11 +73,13 @@ fn replace_with(exec: &dyn Executor, old: &Rules, new: &Rules) -> Result<Vec<Str
     for family in [Family::V4, Family::V6] {
         let before = family_enabled(old, family);
         let after = family_enabled(new, family);
-        if before
-            && (routing_changed || !after)
-            && let Err(error) = teardown_routing(exec, old, family)
-        {
-            warnings.push(format!("{error:#}"));
+        if before && (routing_changed || !after) {
+            // Blackhole-правило зависит только от метки. Если она не менялась,
+            // новое правило уже использует то же самое, и снимать его нельзя.
+            let remove_blackhole = !after || old.intercept_mark != new.intercept_mark;
+            if let Err(error) = teardown_routing(exec, old, family, remove_blackhole) {
+                warnings.push(format!("{error:#}"));
+            }
         }
     }
     Ok(warnings)
@@ -81,7 +95,7 @@ fn family_enabled(rules: &Rules, family: Family) -> bool {
 fn installed_with(exec: &dyn Executor, rules: &Rules) -> bool {
     let table = exec
         .run("nft", &["list", "table", FAMILY, TABLE], None)
-        .is_ok_and(|output| output.success);
+        .is_ok_and(|output| output.success && table_matches(&output.stdout, rules));
     if !table {
         return false;
     }
@@ -97,17 +111,194 @@ fn installed_with(exec: &dyn Executor, rules: &Rules) -> bool {
 
 fn routing_present(exec: &dyn Executor, rules: &Rules, family: Family) -> bool {
     let routing = Routing::new(rules, family);
-    let rule = exec
+    let listed = exec
         .run("ip", &[routing.flag, "rule", "show"], None)
-        .is_ok_and(|output| output.success && routing.count(&output.stdout) > 0);
-    let route = exec
-        .run(
-            "ip",
-            &[routing.flag, "route", "show", "table", &routing.table],
-            None,
-        )
-        .is_ok_and(|output| output.success && output.stdout.contains("local"));
-    rule && route
+        .is_ok_and(|output| {
+            output.success
+                && routing.count(&output.stdout) > 0
+                && routing.blackhole_count(&output.stdout) > 0
+        });
+    if !listed {
+        return false;
+    }
+    exec.run(
+        "ip",
+        &[
+            routing.flag,
+            "route",
+            "get",
+            family.canary(),
+            "mark",
+            &routing.mark,
+        ],
+        None,
+    )
+    .is_ok_and(|output| {
+        output.success && output.stdout.contains("local") && output.stdout.contains(&routing.table)
+    })
+}
+
+/// Таблица nftables, разобранная на цепочки и строки их правил. Разбор не зависит
+/// от отступов: пробелы и табы между версиями nft расходятся, а каждое правило
+/// `nft list table` печатает одной строкой.
+struct TableContent {
+    chains: Vec<(String, Vec<Vec<String>>)>,
+}
+
+impl TableContent {
+    fn parse(text: &str) -> Self {
+        let mut chains = Vec::new();
+        let mut current: Option<(String, Vec<Vec<String>>)> = None;
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if current.is_none() {
+                let mut header = line.split_whitespace();
+                if header.next() == Some("chain")
+                    && let Some(name) = header.next()
+                    && header.next() == Some("{")
+                {
+                    current = Some((name.to_owned(), Vec::new()));
+                }
+                continue;
+            }
+            if line == "}" {
+                if let Some(chain) = current.take() {
+                    chains.push(chain);
+                }
+                continue;
+            }
+            if let Some((_, body)) = current.as_mut() {
+                body.push(tokens(line));
+            }
+        }
+        Self { chains }
+    }
+
+    fn chain(&self, name: &str) -> Option<&[Vec<String>]> {
+        self.chains
+            .iter()
+            .find(|(chain, _)| chain == name)
+            .map(|(_, body)| body.as_slice())
+    }
+}
+
+fn tokens(line: &str) -> Vec<String> {
+    line.split_whitespace()
+        .map(|token| token.trim_end_matches(';').to_owned())
+        .collect()
+}
+
+/// Совпадает ли содержимое таблицы с тем, что ставит [`install`]. Проверяются
+/// ключевые цепочки и правила, без которых перехват или kill switch не работают.
+fn table_matches(text: &str, rules: &Rules) -> bool {
+    let table = TableContent::parse(text);
+    let Some(output) = table.chain("output") else {
+        return false;
+    };
+    if !chain_has(
+        output,
+        &["type", "route", "hook", "output", "priority", "mangle"],
+    ) || !has_mark(output, rules.intercept_mark)
+    {
+        return false;
+    }
+    let Some(prerouting) = table.chain("prerouting") else {
+        return false;
+    };
+    let port = format!(":{}", rules.tproxy_port);
+    if !chain_has(
+        prerouting,
+        &["type", "filter", "hook", "prerouting", "priority", "mangle"],
+    ) || !chain_has(prerouting, &["tproxy", "ip", "to", port.as_str()])
+        || (rules.intercept_ipv6 && !chain_has(prerouting, &["tproxy", "ip6", "to", port.as_str()]))
+    {
+        return false;
+    }
+    let guard = table.chain("guard");
+    if guard.is_some() != (rules.kill_switch || !rules.intercept_ipv6) {
+        return false;
+    }
+    if let Some(guard) = guard
+        && !guard_matches(guard, rules)
+    {
+        return false;
+    }
+    lan_matches(&table, rules)
+}
+
+fn guard_matches(chain: &[Vec<String>], rules: &Rules) -> bool {
+    let Some(last) = chain.last() else {
+        return false;
+    };
+    chain_has(
+        chain,
+        &["type", "filter", "hook", "output", "priority", "filter"],
+    ) && has_mark(chain, rules.intercept_mark)
+        && (last.first().is_some_and(|token| token == "reject")
+            || contains_run(last, &["meta", "nfproto", "ipv6", "reject"]))
+}
+
+fn lan_matches(table: &TableContent, rules: &Rules) -> bool {
+    let Some(lan) = &rules.lan else {
+        return table.chain("input").is_none() && table.chain("forward").is_none();
+    };
+    let interface = format!("\"{}\"", lan.interface);
+    let input = table.chain("input");
+    let forward = table.chain("forward");
+    input.is_some_and(|chain| {
+        chain_has(
+            chain,
+            &["type", "filter", "hook", "input", "priority", "filter"],
+        ) && chain_has(chain, &["iifname", interface.as_str()])
+    }) && forward.is_some_and(|chain| {
+        chain_has(
+            chain,
+            &["type", "filter", "hook", "forward", "priority", "filter"],
+        ) && chain_has(chain, &["iifname", interface.as_str()])
+    })
+}
+
+/// Есть ли в цепочке строка с заданной последовательностью токенов.
+fn chain_has(chain: &[Vec<String>], needle: &[&str]) -> bool {
+    chain.iter().any(|tokens| contains_run(tokens, needle))
+}
+
+/// Идёт ли в токенах подряд заданная последовательность.
+fn contains_run(tokens: &[String], needle: &[&str]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    tokens.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(token, want)| token.as_str() == *want)
+    })
+}
+
+/// Есть ли в цепочке правило `meta mark <mark>` или `meta mark set <mark>`.
+fn has_mark(chain: &[Vec<String>], mark: u32) -> bool {
+    chain.iter().any(|tokens| {
+        tokens.iter().enumerate().any(|(index, token)| {
+            token == "meta"
+                && tokens.get(index + 1).is_some_and(|next| next == "mark")
+                && match tokens.get(index + 2) {
+                    Some(value) if value == "set" => tokens
+                        .get(index + 3)
+                        .is_some_and(|value| parse_mark(value) == Some(mark)),
+                    Some(value) => parse_mark(value) == Some(mark),
+                    None => false,
+                }
+        })
+    })
+}
+
+/// nft печатает метки шестнадцатеричными с ведущими нулями; сравнение идёт по числу.
+fn parse_mark(token: &str) -> Option<u32> {
+    let value = token.split('/').next()?;
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    }
 }
 
 fn install_with(exec: &dyn Executor, rules: &Rules) -> Result<()> {
@@ -131,7 +322,7 @@ fn remove_with(exec: &dyn Executor, rules: &Rules) -> Result<()> {
         Err(error) => problems.push(format!("{error:#}")),
     }
     for family in [Family::V4, Family::V6] {
-        if let Err(error) = teardown_routing(exec, rules, family) {
+        if let Err(error) = teardown_routing(exec, rules, family, true) {
             problems.push(format!("{error:#}"));
         }
     }
@@ -150,6 +341,7 @@ struct Routing {
     mark: String,
     table: String,
     priority: String,
+    blackhole: String,
 }
 
 impl Routing {
@@ -159,6 +351,7 @@ impl Routing {
             mark: format!("{:#x}", rules.intercept_mark),
             table: rules.route_table.to_string(),
             priority: rules.rule_priority.to_string(),
+            blackhole: DEFAULT_BLACKHOLE_PRIORITY.to_string(),
         }
     }
 
@@ -173,6 +366,19 @@ impl Routing {
             &self.table,
             "priority",
             &self.priority,
+        ]
+    }
+
+    fn blackhole_args<'a>(&'a self, action: &'a str) -> [&'a str; 8] {
+        [
+            self.flag,
+            "rule",
+            action,
+            "fwmark",
+            &self.mark,
+            "blackhole",
+            "priority",
+            &self.blackhole,
         ]
     }
 
@@ -205,6 +411,37 @@ impl Routing {
         }
         mark && table
     }
+
+    /// Сколько запасных blackhole-правил для нашей метки уже есть.
+    fn blackhole_count(&self, listing: &str) -> usize {
+        listing
+            .lines()
+            .filter(|line| self.is_blackhole(line))
+            .count()
+    }
+
+    fn is_blackhole(&self, line: &str) -> bool {
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        if first.strip_suffix(':') != Some(self.blackhole.as_str()) {
+            return false;
+        }
+        let (mut mark, mut blackhole) = (false, false);
+        while let Some(token) = tokens.next() {
+            match token {
+                "fwmark" => {
+                    mark = tokens
+                        .next()
+                        .is_some_and(|value| value.split('/').next() == Some(self.mark.as_str()));
+                }
+                "blackhole" => blackhole = true,
+                _ => {}
+            }
+        }
+        mark && blackhole
+    }
 }
 
 fn ip(exec: &dyn Executor, args: &[&str]) -> Result<Output> {
@@ -236,14 +473,30 @@ fn setup_routing(exec: &dyn Executor, rules: &Rules, family: Family) -> Result<(
         ],
     )?;
     let listing = ip(exec, &[routing.flag, "rule", "show"])?;
-    match routing.count(&listing.stdout) {
+    ensure_rule(
+        exec,
+        routing.count(&listing.stdout),
+        &routing.rule_args("add"),
+        &routing.rule_args("del"),
+    )?;
+    ensure_rule(
+        exec,
+        routing.blackhole_count(&listing.stdout),
+        &routing.blackhole_args("add"),
+        &routing.blackhole_args("del"),
+    )
+}
+
+/// Оставляет одно правило: добавляет недостающее или убирает лишние копии.
+fn ensure_rule(exec: &dyn Executor, copies: usize, add: &[&str], delete: &[&str]) -> Result<()> {
+    match copies {
         0 => {
-            ip(exec, &routing.rule_args("add"))?;
+            ip(exec, add)?;
         }
         1 => {}
         copies => {
             for _ in 1..copies {
-                ip(exec, &routing.rule_args("del"))?;
+                ip(exec, delete)?;
             }
         }
     }
@@ -251,19 +504,34 @@ fn setup_routing(exec: &dyn Executor, rules: &Rules, family: Family) -> Result<(
 }
 
 /// Ошибки `ip` здесь игнорируются: команды падают, когда снимать уже нечего, а
-/// для IPv6 — и когда его нет в ядре.
-fn teardown_routing(exec: &dyn Executor, rules: &Rules, family: Family) -> Result<()> {
+/// для IPv6 — и когда его нет в ядре. Правило перехвата снимается первым: пока
+/// blackhole на месте, помеченный пакет отбрасывается, а не уходит напрямую.
+/// `remove_blackhole` выключается, когда запасное правило общее с новыми.
+fn teardown_routing(
+    exec: &dyn Executor,
+    rules: &Rules,
+    family: Family,
+    remove_blackhole: bool,
+) -> Result<()> {
     let routing = Routing::new(rules, family);
-    for _ in 0..MAX_RULE_COPIES {
-        if !exec.run("ip", &routing.rule_args("del"), None)?.success {
-            break;
-        }
+    delete_rule_copies(exec, &routing.rule_args("del"))?;
+    if remove_blackhole {
+        delete_rule_copies(exec, &routing.blackhole_args("del"))?;
     }
     exec.run(
         "ip",
         &[routing.flag, "route", "flush", "table", &routing.table],
         None,
     )?;
+    Ok(())
+}
+
+fn delete_rule_copies(exec: &dyn Executor, args: &[&str]) -> Result<()> {
+    for _ in 0..MAX_RULE_COPIES {
+        if !exec.run("ip", args, None)?.success {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -324,12 +592,51 @@ mod tests {
 
     const DEFAULT_RULES: &str = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n32767:\tfrom all lookup default\n";
     const OURS: &str = "7263:\tfrom all fwmark 0x52540000 lookup 7263\n";
+    const BLACKHOLE: &str = "32765:\tfrom all fwmark 0x52540000 blackhole\n";
 
     fn listing(ours: usize) -> String {
         format!(
             "0:\tfrom all lookup local\n{}32766:\tfrom all lookup main\n",
             OURS.repeat(ours)
         )
+    }
+
+    fn installed_listing() -> String {
+        format!("{}{BLACKHOLE}", listing(1))
+    }
+
+    /// Вывод `nft list table` для установленных правил: без IPv6 цепочка guard
+    /// завершается запретом IPv6, с IPv6 её нет, а в prerouting есть tproxy ip6.
+    fn table(ipv6: bool) -> String {
+        let mut text = String::from(
+            "table inet raycat {\n\
+             \tchain output {\n\
+             \t\ttype route hook output priority mangle; policy accept;\n\
+             \t\tmeta mark set 0x52540000\n\
+             \t}\n\
+             \tchain prerouting {\n\
+             \t\ttype filter hook prerouting priority mangle; policy accept;\n\
+             \t\tmeta nfproto ipv4 meta l4proto tcp meta mark 0x52540000 tproxy ip to :12345 accept\n",
+        );
+        if ipv6 {
+            text.push_str(
+                "\t\tmeta nfproto ipv6 meta l4proto tcp meta mark 0x52540000 \
+                 tproxy ip6 to :12345 accept\n",
+            );
+        }
+        text.push_str("\t}\n");
+        if !ipv6 {
+            text.push_str(
+                "\tchain guard {\n\
+                 \t\ttype filter hook output priority filter; policy accept;\n\
+                 \t\tmeta mark 0x52430000 accept\n\
+                 \t\tmeta mark 0x52540000 accept\n\
+                 \t\treject with icmpv6 port-unreachable\n\
+                 \t}\n",
+            );
+        }
+        text.push_str("}\n");
+        text
     }
 
     #[test]
@@ -349,6 +656,7 @@ mod tests {
                 "ip -4 route replace local default dev lo table 7263",
                 "ip -4 rule show",
                 "ip -4 rule add fwmark 0x52540000 lookup 7263 priority 7263",
+                "ip -4 rule add fwmark 0x52540000 blackhole priority 32765",
                 "nft -f -",
             ]
         );
@@ -359,7 +667,7 @@ mod tests {
     fn install_is_idempotent_and_collapses_duplicates() {
         let once = Fake::new(|line| {
             if line == "ip -4 rule show" {
-                ok(&listing(1))
+                ok(&installed_listing())
             } else {
                 ok("")
             }
@@ -374,19 +682,26 @@ mod tests {
 
         let thrice = Fake::new(|line| {
             if line == "ip -4 rule show" {
-                ok(&listing(3))
+                ok(&format!("{}{}", listing(3), BLACKHOLE.repeat(3)))
             } else {
                 ok("")
             }
         });
         install_with(&thrice, &Rules::default()).unwrap();
-        let dels = thrice
-            .calls()
-            .iter()
-            .filter(|call| call.contains("rule del"))
-            .count();
-        assert_eq!(dels, 2);
-        assert!(!thrice.calls().iter().any(|call| call.contains("rule add")));
+        let dels = thrice.calls();
+        assert_eq!(
+            dels.iter()
+                .filter(|call| call.contains("lookup 7263") && call.contains("rule del"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            dels.iter()
+                .filter(|call| call.contains("blackhole") && call.contains("rule del"))
+                .count(),
+            2
+        );
+        assert!(!dels.iter().any(|call| call.contains("rule add")));
     }
 
     #[test]
@@ -401,6 +716,19 @@ mod tests {
         assert_eq!(
             routing.count("7263:\tfrom all fwmark 0x52540000/0xffffffff lookup 7263\n"),
             1
+        );
+        assert_eq!(routing.blackhole_count(BLACKHOLE), 1);
+        assert_eq!(
+            routing.blackhole_count("32765:\tfrom all fwmark 0x52540000 lookup 7263\n"),
+            0
+        );
+        assert_eq!(
+            routing.blackhole_count("32765:\tfrom all fwmark 0x1 blackhole\n"),
+            0
+        );
+        assert_eq!(
+            routing.blackhole_count("100:\tfrom all fwmark 0x52540000 blackhole\n"),
+            0
         );
     }
 
@@ -422,6 +750,9 @@ mod tests {
             calls
                 .contains(&"ip -6 rule add fwmark 0x52540000 lookup 7263 priority 7263".to_owned())
         );
+        assert!(
+            calls.contains(&"ip -6 rule add fwmark 0x52540000 blackhole priority 32765".to_owned())
+        );
         assert_eq!(calls.last().unwrap(), "nft -f -");
     }
 
@@ -438,6 +769,10 @@ mod tests {
         assert!(
             fake.calls()
                 .contains(&"ip -4 rule add fwmark 0x10000002 lookup 4711 priority 99".to_owned())
+        );
+        assert!(
+            fake.calls()
+                .contains(&"ip -4 rule add fwmark 0x10000002 blackhole priority 32765".to_owned())
         );
     }
 
@@ -521,6 +856,65 @@ mod tests {
             .position(|call| call.contains(" del "))
             .unwrap();
         assert!(loaded < removed, "{calls:?}");
+        assert!(
+            calls.iter().any(|call| call.contains("0x52540000")
+                && call.contains("blackhole")
+                && call.contains("rule del")),
+            "blackhole старой метки должен сниматься: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_shared_blackhole() {
+        let fake = Fake::new(|line| {
+            if line == "ip -4 rule show" {
+                ok(DEFAULT_RULES)
+            } else {
+                ok("")
+            }
+        });
+        let old = Rules::default();
+        let new = Rules {
+            route_table: 4711,
+            ..Rules::default()
+        };
+        replace_with(&fake, &old, &new).unwrap();
+        let calls = fake.calls();
+        assert!(
+            calls.iter().any(|call| {
+                call == "ip -4 rule del fwmark 0x52540000 lookup 7263 priority 7263"
+            }),
+            "старое правило перехвата должно сниматься: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains("blackhole") && call.contains("rule del")),
+            "blackhole с прежней меткой ещё нужен новым правилам: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn turning_ipv6_off_removes_its_blackhole() {
+        let fake = Fake::new(|line| {
+            if line == "ip -6 rule show" {
+                ok(DEFAULT_RULES)
+            } else {
+                ok("")
+            }
+        });
+        let old = Rules {
+            intercept_ipv6: true,
+            ..Rules::default()
+        };
+        replace_with(&fake, &old, &Rules::default()).unwrap();
+        let calls = fake.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("ip -6 rule del") && call.contains("blackhole")),
+            "при выключении IPv6 его blackhole должен сниматься: {calls:?}"
+        );
     }
 
     #[test]
@@ -556,34 +950,59 @@ mod tests {
                 .iter()
                 .filter(|call| call.starts_with("ip -4 rule del"))
                 .count(),
-            3
+            4
         );
         assert_eq!(
             calls
                 .iter()
                 .filter(|call| call.starts_with("ip -6 rule del"))
                 .count(),
-            1
+            2
+        );
+        let lookup = calls
+            .iter()
+            .position(|call| call.contains("lookup 7263") && call.contains("rule del"))
+            .unwrap();
+        let blackhole = calls
+            .iter()
+            .position(|call| call.contains("blackhole") && call.contains("rule del"))
+            .unwrap();
+        assert!(
+            lookup < blackhole,
+            "сначала снимается перехват, потом blackhole: {calls:?}"
         );
         assert!(calls.contains(&"ip -4 route flush table 7263".to_owned()));
         assert!(calls.contains(&"ip -6 route flush table 7263".to_owned()));
     }
 
-    fn healthy(line: &str) -> Output {
+    fn healthy_with(line: &str, ipv6: bool) -> Output {
         match line {
-            "ip -4 rule show" | "ip -6 rule show" => ok(&listing(1)),
-            "ip -4 route show table 7263" | "ip -6 route show table 7263" => {
-                ok("local default dev lo scope host\n")
+            "ip -4 rule show" | "ip -6 rule show" => ok(&installed_listing()),
+            "ip -4 route get 203.0.113.1 mark 0x52540000" => {
+                ok("local 203.0.113.1 dev lo table 7263 src 203.0.113.1 mark 0x52540000 uid 0\n")
             }
+            "ip -6 route get 2001:db8::1 mark 0x52540000" => {
+                ok("local 2001:db8::1 from :: dev lo table 7263 src ::1 metric 1024 pref medium\n")
+            }
+            "nft list table inet raycat" => ok(&table(ipv6)),
             _ => ok(""),
         }
+    }
+
+    fn healthy(line: &str) -> Output {
+        healthy_with(line, false)
     }
 
     #[test]
     fn a_complete_installation_is_recognised() {
         let fake = Fake::new(healthy);
         assert!(installed_with(&fake, &Rules::default()));
-        assert_eq!(fake.calls()[0], "nft list table inet raycat");
+        let calls = fake.calls();
+        assert_eq!(calls[0], "nft list table inet raycat");
+        assert!(
+            calls.contains(&"ip -4 route get 203.0.113.1 mark 0x52540000".to_owned()),
+            "маршрут проверяется функционально: {calls:?}"
+        );
     }
 
     #[test]
@@ -597,23 +1016,105 @@ mod tests {
         });
         assert!(!installed_with(&no_table, &Rules::default()));
 
-        let no_rule = Fake::new(|line| {
-            if line == "ip -4 rule show" {
-                ok(DEFAULT_RULES)
+        let flushed = Fake::new(|line| {
+            if line == "nft list table inet raycat" {
+                ok("table inet raycat {\n}\n")
             } else {
                 healthy(line)
             }
         });
-        assert!(!installed_with(&no_rule, &Rules::default()));
+        assert!(!installed_with(&flushed, &Rules::default()));
+
+        let no_lookup = Fake::new(|line| {
+            if line == "ip -4 rule show" {
+                ok(&format!("{DEFAULT_RULES}{BLACKHOLE}"))
+            } else {
+                healthy(line)
+            }
+        });
+        assert!(!installed_with(&no_lookup, &Rules::default()));
+
+        let no_blackhole = Fake::new(|line| {
+            if line == "ip -4 rule show" {
+                ok(&listing(1))
+            } else {
+                healthy(line)
+            }
+        });
+        assert!(!installed_with(&no_blackhole, &Rules::default()));
 
         let no_route = Fake::new(|line| {
-            if line.contains("route show") {
-                ok("")
+            if line.contains("route get") {
+                failed("RTNETLINK answers: Invalid argument")
             } else {
                 healthy(line)
             }
         });
         assert!(!installed_with(&no_route, &Rules::default()));
+
+        let foreign_route = Fake::new(|line| {
+            if line == "ip -4 route get 203.0.113.1 mark 0x52540000" {
+                ok("203.0.113.1 via 192.0.2.1 dev eth0 src 192.0.2.2\n")
+            } else {
+                healthy(line)
+            }
+        });
+        assert!(!installed_with(&foreign_route, &Rules::default()));
+    }
+
+    #[test]
+    fn a_flushed_chain_is_noticed_by_its_content() {
+        let text = table(false);
+        assert!(table_matches(&text, &Rules::default()));
+        assert!(table_matches(
+            &text.replace('\t', "    ").replace(" {", "  {"),
+            &Rules::default()
+        ));
+
+        let guard_without_accept = text.replace("\t\tmeta mark 0x52540000 accept\n", "");
+        assert!(!table_matches(&guard_without_accept, &Rules::default()));
+
+        let without_tproxy = text.replace("tproxy ip to :12345", "accept");
+        assert!(!table_matches(&without_tproxy, &Rules::default()));
+
+        // `nft flush table` оставляет таблицу и base-цепочки, но без правил.
+        let flushed = "table inet raycat {\n\
+                       \tchain output {\n\
+                       \t\ttype route hook output priority mangle; policy accept;\n\
+                       \t}\n\
+                       \tchain prerouting {\n\
+                       \t\ttype filter hook prerouting priority mangle; policy accept;\n\
+                       \t}\n\
+                       \tchain guard {\n\
+                       \t\ttype filter hook output priority filter; policy accept;\n\
+                       \t}\n\
+                       }\n";
+        assert!(!table_matches(flushed, &Rules::default()));
+    }
+
+    #[test]
+    fn table_check_uses_configured_marks_and_port() {
+        let rules = Rules {
+            tproxy_port: 7893,
+            intercept_mark: 0x99,
+            ..Rules::default()
+        };
+        let text = table(false)
+            .replace("0x52540000", "0x00000099")
+            .replace(":12345", ":7893");
+        assert!(table_matches(&text, &rules));
+        assert!(!table_matches(&table(false), &rules));
+    }
+
+    #[test]
+    fn kill_switch_guard_must_end_with_reject() {
+        let rules = Rules {
+            kill_switch: true,
+            ..Rules::default()
+        };
+        let text = table(false).replace("reject with icmpv6 port-unreachable", "reject");
+        assert!(table_matches(&text, &rules));
+        assert!(!table_matches(&text.replace("\t\treject\n", ""), &rules));
     }
 
     #[test]
@@ -631,7 +1132,10 @@ mod tests {
             ..Rules::default()
         };
         assert!(!installed_with(&Fake::new(broken_v6), &rules));
-        assert!(installed_with(&Fake::new(healthy), &rules));
+        assert!(installed_with(
+            &Fake::new(|line| healthy_with(line, true)),
+            &rules
+        ));
     }
 
     #[test]

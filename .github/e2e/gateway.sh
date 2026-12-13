@@ -143,6 +143,7 @@ wait_for "сайт через шлюз" 60 fetch "$site"
 expect_via_node "$site" "${nodes_inet[@]}"
 expect_via_node "$canary" "${nodes_wan[@]}"
 log_has "$gateway" "правила перехвата установлены, kill switch включён" || fail "в журнале нет строки об установке правил"
+grep -q blackhole <(gateway_run ip -4 rule show) || fail "нет запасного blackhole-правила"
 [ "$(docker logs "$gateway" 2>&1 | grep -c 'xray запущен')" -eq 1 ] || fail "xray запускался не один раз"
 gateway_log=$(docker logs "$gateway" 2>&1)
 first_event=$(grep -m 1 -e 'правила перехвата установлены' -e 'xray запущен' <<<"$gateway_log")
@@ -205,6 +206,7 @@ if [ "$mode" != main ]; then
   if rule_present docker exec "$gateway"; then
     fail "правило маршрутизации не удалилось"
   fi
+  grep -q blackhole <(gateway_run ip -4 rule show) || fail "blackhole-правило пропало вместе с перехватом"
   # Демон проверяет правила раз в 30 с: ожидание вынесено в отдельный запуск.
   wait_for "правило маршрутизации вернулось" 50 rule_present docker exec "$gateway"
   log_has "$gateway" "правила перехвата пропали" || fail "в журнале нет предупреждения о пропаже правил"

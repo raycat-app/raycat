@@ -9,8 +9,9 @@ use std::env;
 
 use anyhow::{Context, Result, anyhow, bail};
 use raycat_netfilter::{
-    Cidr, DEFAULT_INTERCEPT_MARK, DEFAULT_OWN_MARK, DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY,
-    DEFAULT_TPROXY_PORT, Lan, Rules, install, remove, ruleset,
+    Cidr, DEFAULT_BLACKHOLE_PRIORITY, DEFAULT_INTERCEPT_MARK, DEFAULT_OWN_MARK,
+    DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY, DEFAULT_TPROXY_PORT, Lan, Rules, install, remove,
+    ruleset,
 };
 
 fn number(text: &str) -> Result<u32> {
@@ -38,6 +39,7 @@ fn main() -> Result<()> {
         println!("intercept_mark {DEFAULT_INTERCEPT_MARK:#x}");
         println!("table {DEFAULT_ROUTE_TABLE}");
         println!("priority {DEFAULT_RULE_PRIORITY}");
+        println!("blackhole_priority {DEFAULT_BLACKHOLE_PRIORITY}");
         println!("port {DEFAULT_TPROXY_PORT}");
         return Ok(());
     }
