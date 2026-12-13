@@ -17,7 +17,6 @@ use toml_edit::Value;
 
 use super::{Daemon, Sub, stored_pin};
 use crate::api::Refusal;
-use crate::gateway;
 use crate::log;
 use crate::paths;
 use crate::plan;
@@ -326,7 +325,7 @@ fn item(text: &str, target: Target, key: &'static str, value: SettingValue) -> S
 
 impl Daemon {
     /// Применяет проверенный конфиг. Ключи на лету — сразу; остальные попадают в ответ.
-    pub(super) fn apply_config(&mut self, next: &Config) -> Result<Reloaded, Refusal> {
+    pub(super) async fn apply_config(&mut self, next: &Config) -> Result<Reloaded, Refusal> {
         let restart_required = restart_keys(&self.config, next);
         let effective = effective(&self.config, next);
         if effective == self.config {
@@ -364,12 +363,9 @@ impl Daemon {
                 }
             }
             let changed = match (&self.gateway, &rules) {
-                (Some(old), Some(new)) => gateway::replace(old, new),
-                (None, Some(new)) => gateway::install(new),
-                (Some(old), None) => {
-                    gateway::remove(old);
-                    Ok(())
-                }
+                (Some(old), Some(new)) => super::replace_gateway(old, new).await,
+                (None, Some(new)) => super::install_gateway(new).await,
+                (Some(old), None) => super::remove_gateway(old).await,
                 (None, None) => Ok(()),
             };
             changed.map_err(|error| Refusal::Unavailable(format!("{error:#}")))?;
@@ -401,15 +397,15 @@ impl Daemon {
 
     /// `POST /v1/reload`: перечитывает файл. Битый файл — ошибка, демон остаётся на старом
     /// конфиге.
-    pub(super) fn reload(&mut self) -> Result<Reloaded, Refusal> {
+    pub(super) async fn reload(&mut self) -> Result<Reloaded, Refusal> {
         let next = self.file.load()?;
-        self.apply_config(&next)
+        self.apply_config(&next).await
     }
 
     /// `PATCH /v1/settings`: проверяет новый текст, пишет файл атомарно и применяет его.
     /// Если проверка не прошла, файл не трогается. С `dry_run` файл не пишется и конфиг не
     /// применяется: ответ говорит, что изменилось бы.
-    pub(super) fn patch(&mut self, patch: SettingsPatch) -> Result<Reloaded, Refusal> {
+    pub(super) async fn patch(&mut self, patch: SettingsPatch) -> Result<Reloaded, Refusal> {
         let (target, source) = self.file.text()?;
         let (places, changes): (Vec<SettingChange>, Vec<SettingChange>) = patch
             .changes
@@ -431,7 +427,7 @@ impl Daemon {
             return self.preview(&next);
         }
         edit::write(&target, &edited).map_err(|error| Refusal::Unavailable(error.to_string()))?;
-        self.apply_config(&next).map_err(unapplied)
+        self.apply_config(&next).await.map_err(unapplied)
     }
 
     /// Что сделал бы `apply_config(next)`, без записи и применения.

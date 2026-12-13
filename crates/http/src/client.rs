@@ -3,7 +3,8 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -118,10 +119,7 @@ impl Client {
             Some(mark) if dns::needs_marked_lookup(host) => {
                 dns::resolve(host, port, mark, deadline)?
             }
-            _ => (host, port)
-                .to_socket_addrs()
-                .with_context(|| format!("разрешение имени {host}"))?
-                .collect(),
+            _ => resolve_system(host, port, deadline)?,
         };
         let mut last_err = None;
         for addr in addrs {
@@ -193,6 +191,44 @@ impl Client {
             Inner::Tcp(tcp) => Ok(tcp),
             Inner::Tls(_) => bail!("внутренняя ошибка: туннель к прокси построен поверх TLS"),
         }
+    }
+}
+
+/// Системный резолвер (`getaddrinfo`) не умеет тайм-аут: его вызов уходит в отдельный
+/// поток, а общий срок запроса остаётся ограниченным.
+fn resolve_system(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>> {
+    let name = host.to_owned();
+    let addrs = bounded(
+        deadline,
+        &format!("разрешение имени {host}"),
+        move || {
+            (name.as_str(), port)
+                .to_socket_addrs()
+                .map(std::iter::Iterator::collect::<Vec<SocketAddr>>)
+        },
+    )?;
+    if addrs.is_empty() {
+        bail!("у {host} нет адресов");
+    }
+    Ok(addrs)
+}
+
+/// Ждёт результат блокирующего вызова не дольше срока; сам вызов не отменяется, но
+/// его результат уже никому не нужен.
+fn bounded<T: Send + 'static>(
+    deadline: Instant,
+    what: &str,
+    job: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T> {
+    let left = remaining(deadline)?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    match rx.recv_timeout(left) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error).with_context(|| what.to_owned()),
+        Err(_) => Err(anyhow!("{what}: не уложилось в срок")),
     }
 }
 
@@ -414,6 +450,23 @@ mod tests {
         let long = Duration::from_secs(5);
         assert_eq!(read(short, long), "истёк общий срок запроса");
         assert_eq!(read(long, short), "сервер не отвечает уже 100ms");
+    }
+
+    #[test]
+    fn a_slow_lookup_is_bounded_by_the_deadline() {
+        let started = Instant::now();
+        let error = bounded(
+            Instant::now() + Duration::from_millis(50),
+            "разрешение имени",
+            || {
+                thread::sleep(Duration::from_millis(500));
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 1))])
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(error.contains("не уложилось в срок"), "{error}");
     }
 
     #[test]

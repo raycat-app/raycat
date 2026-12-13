@@ -100,7 +100,7 @@ impl Dedup {
 
 /// Помнит последнюю проблему: о новой пишет предупреждением, о той же самой при
 /// повторе — на уровне debug, чтобы журнал не рос от цикла к циклу.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Latch {
     problem: Option<String>,
 }

@@ -1,12 +1,16 @@
 use std::io::{ErrorKind, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 const MAX_STDOUT: u64 = 256 * 1024;
 const MAX_STDERR: usize = 400;
 const MAX_STDERR_READ: u64 = 1600;
+/// `nft` и `ip` не должны вешать демон: зависшая команда убивается.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Output {
@@ -56,9 +60,17 @@ impl Executor for System {
         let stderr_pipe = child.stderr.take();
         let stdout_reader = thread::spawn(move || read_capped(stdout_pipe, MAX_STDOUT));
         let stderr_reader = thread::spawn(move || read_capped(stderr_pipe, MAX_STDERR_READ));
-        let status = child
-            .wait()
-            .with_context(|| format!("ожидание `{program}`"))?;
+        let status = match wait_with_timeout(&mut child, program, COMMAND_TIMEOUT) {
+            Ok(status) => status,
+            Err(error) => {
+                // Читателей не ждём: у команды могли остаться потомки с теми же каналами,
+                // и join снова сделал бы ожидание неограниченным.
+                drop(writer);
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(error);
+            }
+        };
         if let Some(writer) = writer
             && let Ok(Err(error)) = writer.join()
             && error.kind() != ErrorKind::BrokenPipe
@@ -72,6 +84,30 @@ impl Executor for System {
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
             stderr: sanitize(&String::from_utf8_lossy(&stderr)),
         })
+    }
+}
+
+/// Ждёт завершения не дольше `timeout`; по истечении убивает процесс и возвращает
+/// ошибку. Без этого `nft` или `ip`, застрявшие на блокировке ядра, остановили бы
+/// единственный поток демона.
+fn wait_with_timeout(child: &mut Child, program: &str, timeout: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("ожидание `{program}`"))?
+        {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "команда `{program}` не завершилась за {} с и была остановлена",
+                timeout.as_secs()
+            );
+        }
+        thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -137,5 +173,33 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("не удалось запустить"), "{error}");
+    }
+
+    #[test]
+    fn a_command_that_finishes_is_read_normally() {
+        let output = System
+            .run("sh", &["-c", "printf ok; printf err >&2"], None)
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, "ok");
+        assert_eq!(output.stderr, "err");
+    }
+
+    #[test]
+    fn a_hanging_command_is_killed_and_reported() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let error = wait_with_timeout(&mut child, "sh", Duration::from_millis(100))
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(error.contains("не завершилась за"), "{error}");
+        assert!(child.try_wait().unwrap().is_some(), "процесс не убит");
     }
 }
