@@ -19,7 +19,7 @@ use raycat_config::{Pattern, escape_literal};
 
 use crate::names::{NameStyle, display_name};
 use crate::render;
-use crate::term::{Term, Tone, truncate};
+use crate::term::{Term, Tone, char_width, truncate};
 use crate::util::sanitize;
 
 use super::prefs::{Prefs, split_masks};
@@ -195,7 +195,14 @@ pub(super) enum ListKind {
 
 impl ListKind {
     /// Порядок переключения клавишей Tab.
-    const ALL: [Self; 3] = [Self::Allow, Self::Deny, Self::Priority];
+    pub(super) const ALL: [Self; 3] = [Self::Allow, Self::Deny, Self::Priority];
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|kind| *kind == self)
+            .unwrap_or_default()
+    }
 
     /// Ключ подписки в API и в файле.
     pub(super) fn key(self) -> &'static str {
@@ -226,11 +233,30 @@ impl ListKind {
     }
 }
 
-/// Правка масок подписки: список через запятую, Tab переключает список.
+/// Правка масок подписки: у каждого из трёх списков свой черновик, Tab переключает
+/// список и не теряет введённое.
 pub(super) struct SubEdit {
     pub(super) subscription: String,
     pub(super) kind: ListKind,
-    pub(super) text: String,
+    /// Текст текущего списка.
+    pub(super) text: LineEdit,
+    /// Черновики всех списков в порядке `ListKind::ALL`.
+    drafts: [String; 3],
+    /// Маски, как они сохранены: по ним видно, какие списки изменены.
+    originals: [Vec<String>; 3],
+}
+
+impl SubEdit {
+    /// Изменён ли список относительно сохранённого. Текущий список сравнивается по
+    /// живому тексту, остальные — по черновику.
+    pub(super) fn dirty(&self, kind: ListKind) -> bool {
+        let text = if kind == self.kind {
+            self.text.text()
+        } else {
+            self.drafts[kind.index()].as_str()
+        };
+        split_masks(text) != self.originals[kind.index()]
+    }
 }
 
 /// Изменение настроек демона: проверяется, при необходимости спрашивает подтверждение и
@@ -497,22 +523,214 @@ pub(super) struct UpdateRun {
     pub(super) since: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Focus {
+    /// Клавиши двигают таблицу.
+    #[default]
+    Table,
+    /// Клавиши прокручивают панель подробностей.
+    Details,
+}
+
+/// Настройки демона: загружаются при входе на вкладку.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum SettingsState {
+    /// Ответа ещё нет.
+    #[default]
+    Loading,
+    Ready,
+    /// Демон не отдал настройки; текст ошибки показывается на вкладке.
+    Failed(String),
+}
+
+/// Строка ввода с курсором: текст правится в позиции курсора, а показывается
+/// прокрученным так, чтобы курсор оставался в поле.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct LineEdit {
+    text: String,
+    /// Позиция курсора в символах от начала строки.
+    cursor: usize,
+}
+
+impl LineEdit {
+    pub(super) fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let cursor = text.chars().count();
+        Self { text, cursor }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn chars(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub(super) fn push(&mut self, c: char) {
+        let at = self.byte_at(self.cursor);
+        self.text.insert(at, c);
+        self.cursor += 1;
+    }
+
+    pub(super) fn backspace(&mut self) {
+        if let Some(at) = self.cursor.checked_sub(1) {
+            let start = self.byte_at(at);
+            let end = self.byte_at(self.cursor);
+            self.text.replace_range(start..end, "");
+            self.cursor = at;
+        }
+    }
+
+    pub(super) fn delete(&mut self) {
+        if self.cursor < self.chars() {
+            let start = self.byte_at(self.cursor);
+            let end = self.byte_at(self.cursor + 1);
+            self.text.replace_range(start..end, "");
+        }
+    }
+
+    pub(super) fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub(super) fn end(&mut self) {
+        self.cursor = self.chars();
+    }
+
+    pub(super) fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub(super) fn right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.chars());
+    }
+
+    fn byte_at(&self, index: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(index)
+            .map_or(self.text.len(), |(at, _)| at)
+    }
+
+    /// Видимая часть поля шириной `width` вместе с курсором `█`. Курсор всегда
+    /// остаётся в поле; у длинного текста виден его конец, а слева стоит «…».
+    pub(super) fn display(&self, width: usize) -> String {
+        let width = width.max(2);
+        let content = width.saturating_sub(1);
+        let cursor_cell: usize = self.text.chars().take(self.cursor).map(char_width).sum();
+        let start = cursor_cell.saturating_sub(content.saturating_sub(1));
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut out = String::new();
+        let mut used = 0;
+        let mut cell = 0;
+        if start > 0 {
+            out.push('…');
+            used = 1;
+        }
+        for (index, c) in chars.iter().enumerate() {
+            let cells = char_width(*c);
+            if index == self.cursor && used < width {
+                out.push('█');
+                used += 1;
+            }
+            if cell + cells > start {
+                if used + cells > width {
+                    break;
+                }
+                out.push(*c);
+                used += cells;
+            }
+            cell += cells;
+        }
+        if self.cursor >= chars.len() && used < width {
+            out.push('█');
+        }
+        out
+    }
+}
+
+/// Фильтры вкладок: поиск и маски узлов, предупреждения журнала. Сортировка — порядок
+/// списка, а не фильтр, поэтому Esc её не сбрасывает.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
-pub(super) struct Filter {
-    pub(super) text: String,
+pub(super) struct Filters {
+    pub(super) text: LineEdit,
     pub(super) subscription: Option<String>,
     /// Мёртвые узлы скрыты; выбранный узел остаётся видимым.
     pub(super) hide_dead: bool,
     /// Исключённые узлы скрыты (`deny` подписки).
     pub(super) hide_excluded: bool,
+    /// Маски скрытых узлов (вид TUI); `*` — любая часть имени.
+    pub(super) hidden: Vec<String>,
+    /// Журнал: только предупреждения и ошибки.
+    pub(super) warnings: bool,
     /// Порядок таблицы узлов; сортировка относится к виду списка, как и фильтры.
     pub(super) sort: SortBy,
     pub(super) descending: bool,
 }
 
-impl Filter {
-    pub(super) fn is_active(&self) -> bool {
-        !self.text.trim().is_empty() || self.subscription.is_some()
+impl Filters {
+    pub(super) fn is_active(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Nodes => {
+                !self.text.text().trim().is_empty()
+                    || self.subscription.is_some()
+                    || self.hide_dead
+                    || self.hide_excluded
+                    || !self.hidden.is_empty()
+            }
+            Tab::Journal => self.warnings,
+            Tab::Overview | Tab::Subscriptions | Tab::Settings => false,
+        }
+    }
+
+    /// Сбрасывает фильтры вкладки. `true` — очищены маски узлов: их надо сохранить
+    /// в настройках вида.
+    pub(super) fn clear_all(&mut self, tab: Tab) -> bool {
+        match tab {
+            Tab::Nodes => {
+                let prefs = !self.hidden.is_empty();
+                self.text.clear();
+                self.subscription = None;
+                self.hide_dead = false;
+                self.hide_excluded = false;
+                self.hidden.clear();
+                prefs
+            }
+            Tab::Journal => {
+                self.warnings = false;
+                false
+            }
+            Tab::Overview | Tab::Subscriptions | Tab::Settings => false,
+        }
+    }
+
+    /// Что сейчас отсекает таблица узлов, одной строкой для заголовка.
+    pub(super) fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let search = self.text.text().trim();
+        if !search.is_empty() {
+            parts.push(format!("поиск: {search}"));
+        }
+        if let Some(name) = &self.subscription {
+            parts.push(format!("подписка: {name}"));
+        }
+        if self.hide_dead {
+            parts.push("мёртвые скрыты".to_owned());
+        }
+        if self.hide_excluded {
+            parts.push("исключённые скрыты".to_owned());
+        }
+        if !self.hidden.is_empty() {
+            parts.push(format!("маски: {}", self.hidden.join(", ")));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 
@@ -688,11 +906,14 @@ pub(super) struct App {
     pub(super) nodes: Vec<Node>,
     /// Индексы в `nodes` тех узлов, что прошли фильтр.
     pub(super) visible: Vec<usize>,
-    pub(super) filter: Filter,
+    pub(super) filters: Filters,
     pub(super) input: InputMode,
     pub(super) tab: Tab,
-    /// Открыта панель подробностей узла или подписки.
+    /// Открыта панель подробностей узла или подписки; на широком экране «Узлы» это
+    /// отдельный фокус, на узком — окно поверх таблицы.
     pub(super) details: bool,
+    /// Какая панель вкладки «Узлы» принимает стрелки: таблица или подробности.
+    pub(super) focus: Focus,
     /// Ширина экрана при последней отрисовке вкладки «Узлы»: ниже `NODE_SPLIT` подробности
     /// показаны окном поверх таблицы, и клик мимо закрывает его.
     pub(super) screen_width: usize,
@@ -706,28 +927,37 @@ pub(super) struct App {
     pub(super) offset: usize,
     /// Выбранная строка на вкладке «Подписки».
     pub(super) sub_cursor: usize,
+    /// Первая показанная строка списка подписок.
+    pub(super) sub_offset: usize,
+    /// Сколько строк списка подписок помещается: задаёт отрисовка.
+    pub(super) sub_rows: usize,
+    /// Сколько строк прокручено в подробностях подписки.
+    pub(super) sub_details_offset: usize,
     /// Сколько строк журнала прокручено от конца; 0 — самые свежие.
     pub(super) journal_back: usize,
-    pub(super) journal_warnings: bool,
+    /// Сколько строк справки прокручено от начала.
+    pub(super) help_offset: usize,
+    /// Сколько строк справки помещается: задаёт отрисовка.
+    pub(super) help_page: usize,
     pub(super) names: NameStyle,
-    /// Маски скрытых узлов (вид TUI); `*` — любая часть имени.
-    pub(super) hidden: Vec<String>,
     /// Маски `deny` подписок, как их отдаёт демон: подписка и её маски.
     pub(super) deny: Vec<(String, Vec<String>)>,
     pub(super) exclude: Option<ExcludeDialog>,
     /// Текст поля правки масок.
-    pub(super) mask_edit: String,
+    pub(super) mask_edit: LineEdit,
     pub(super) speed: Option<SpeedRun>,
     /// Файл настроек демона, показывается на вкладке «Настройки».
     pub(super) settings_path: String,
     /// Настройки демона из `GET /v1/settings`; `None`, пока их не получили.
     pub(super) view: Option<SettingsView>,
+    /// Состояние загрузки настроек: ошибка видна на вкладке, `r` повторяет запрос.
+    pub(super) settings_state: SettingsState,
     /// Выбранная строка вкладки «Настройки».
     pub(super) setting_cursor: usize,
     /// Первая видимая строка «Настроек».
     pub(super) setting_offset: usize,
     /// Текст поля, которое правят на вкладке «Настройки».
-    pub(super) field: String,
+    pub(super) field: LineEdit,
     /// Изменение ждёт подтверждения.
     pub(super) confirm: Option<Confirm>,
     /// Запрос на проверку или сохранение настроек идёт с этой секунды.
@@ -792,6 +1022,27 @@ fn split_lines(text: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Общие клавиши строки ввода: курсор, Home/End и ввод символа. `true` — клавиша
+/// обработана. Символы сверх `max` не принимаются.
+fn edit_key(edit: &mut LineEdit, key: &KeyEvent, max: usize) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Backspace => edit.backspace(),
+        KeyCode::Delete => edit.delete(),
+        KeyCode::Left => edit.left(),
+        KeyCode::Right => edit.right(),
+        KeyCode::Home => edit.home(),
+        KeyCode::End => edit.end(),
+        KeyCode::Char('u') if ctrl => edit.clear(),
+        KeyCode::Char(c) if !ctrl && !alt && !c.is_control() && edit.chars() < max => {
+            edit.push(c);
+        }
+        _ => return false,
+    }
+    true
+}
+
 impl App {
     pub(super) fn new(now: u64) -> Self {
         Self {
@@ -801,29 +1052,34 @@ impl App {
             status_at: now,
             nodes: Vec::new(),
             visible: Vec::new(),
-            filter: Filter::default(),
+            filters: Filters::default(),
             input: InputMode::Normal,
             tab: Tab::Overview,
             details: false,
+            focus: Focus::Table,
             screen_width: 0,
             speeds: VecDeque::new(),
             details_offset: 0,
             cursor: 0,
             offset: 0,
             sub_cursor: 0,
+            sub_offset: 0,
+            sub_rows: DEFAULT_ROWS,
+            sub_details_offset: 0,
             journal_back: 0,
-            journal_warnings: false,
+            help_offset: 0,
+            help_page: 1,
             names: NameStyle::default(),
-            hidden: Vec::new(),
             deny: Vec::new(),
             exclude: None,
-            mask_edit: String::new(),
+            mask_edit: LineEdit::default(),
             speed: None,
             settings_path: String::new(),
             view: None,
+            settings_state: SettingsState::default(),
             setting_cursor: 0,
             setting_offset: 0,
-            field: String::new(),
+            field: LineEdit::default(),
             confirm: None,
             saving: None,
             setting_error: None,
@@ -889,9 +1145,16 @@ impl App {
         self.log
             .iter()
             .filter(|entry| {
-                !self.journal_warnings || matches!(entry.tone, Tone::Yellow | Tone::Red)
+                !self.filters.warnings || matches!(entry.tone, Tone::Yellow | Tone::Red)
             })
             .collect()
+    }
+
+    /// Есть ли у демона хоть одна подписка; до первого снимка считаем, что нет.
+    pub(super) fn no_subscriptions(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_none_or(|status| status.subscriptions.is_empty())
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<Effect> {
@@ -915,13 +1178,10 @@ impl App {
         }
         match self.input {
             InputMode::Help => {
-                self.input = InputMode::Normal;
+                self.help_key(key);
                 None
             }
-            InputMode::Filter => {
-                self.filter_key(key);
-                None
-            }
+            InputMode::Filter => self.filter_key(key),
             InputMode::Masks => self.masks_key(key),
             InputMode::Field => self.field_key(key),
             InputMode::SubMasks => self.sub_masks_key(key),
@@ -982,8 +1242,9 @@ impl App {
             self.input = InputMode::Normal;
         } else if self.sub_edit.is_some() {
             self.close_sub_edit();
-        } else if self.details && self.screen_width < NODE_SPLIT {
+        } else if self.details && (self.tab != Tab::Nodes || self.screen_width < NODE_SPLIT) {
             self.details = false;
+            self.sub_details_offset = 0;
         }
     }
 
@@ -995,12 +1256,16 @@ impl App {
         match target {
             Target::Tab(tab) => return self.switch(tab),
             Target::NodeRow(index) => {
+                self.focus = Focus::Table;
                 self.move_to(index);
                 if double {
                     return self.pin_current();
                 }
             }
-            Target::SubRow(index) => self.sub_cursor = index.min(self.last_sub()),
+            Target::SubRow(index) => {
+                self.sub_cursor = index.min(self.subscription_count().saturating_sub(1));
+                self.sub_details_offset = 0;
+            }
             Target::Pin => return self.pin_current(),
             Target::Autoselect => return self.unpin(),
             Target::DeadToggle => self.toggle_dead(),
@@ -1038,6 +1303,14 @@ impl App {
             KeyCode::Char('3') => return self.switch(Tab::Subscriptions),
             KeyCode::Char('4') => return self.switch(Tab::Journal),
             KeyCode::Char('5') => return self.switch(Tab::Settings),
+            KeyCode::Tab | KeyCode::BackTab
+                if self.tab == Tab::Nodes && self.screen_width >= NODE_SPLIT =>
+            {
+                self.focus = match self.focus {
+                    Focus::Table => Focus::Details,
+                    Focus::Details => Focus::Table,
+                };
+            }
             KeyCode::Tab | KeyCode::Right => return self.step_tab(true),
             KeyCode::BackTab | KeyCode::Left => return self.step_tab(false),
             KeyCode::Char('m') if self.tab == Tab::Subscriptions => self.start_sub_edit(),
@@ -1050,7 +1323,10 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.jump(false),
             KeyCode::End | KeyCode::Char('G') => self.jump(true),
             KeyCode::Char('/') if self.tab == Tab::Nodes => self.input = InputMode::Filter,
-            KeyCode::Char('?') | KeyCode::F(1) => self.input = InputMode::Help,
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                self.help_offset = 0;
+                self.input = InputMode::Help;
+            }
             KeyCode::Enter => return self.enter(),
             KeyCode::Char('p') if self.tab == Tab::Nodes => return self.pin_current(),
             KeyCode::Char('a') => return self.unpin(),
@@ -1058,8 +1334,9 @@ impl App {
             KeyCode::Char('d') if self.tab == Tab::Nodes => self.toggle_dead(),
             KeyCode::Char('s') if self.tab == Tab::Nodes => self.next_subscription(),
             KeyCode::Char('w') if self.tab == Tab::Journal => {
-                self.journal_warnings = !self.journal_warnings;
+                self.filters.warnings = !self.filters.warnings;
             }
+            KeyCode::Char('r') if self.tab == Tab::Settings => return Some(self.retry_settings()),
             KeyCode::Char('o') if self.tab == Tab::Nodes => self.cycle_sort(),
             KeyCode::Char('x') if self.tab == Tab::Nodes => return self.start_exclude(),
             KeyCode::Char('e') if self.tab == Tab::Nodes => self.toggle_excluded(),
@@ -1074,94 +1351,72 @@ impl App {
         None
     }
 
+    fn help_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.help_offset = self.help_offset.saturating_sub(1),
+            KeyCode::Down => self.help_offset = self.help_offset.saturating_add(1),
+            KeyCode::PageUp => self.help_offset = self.help_offset.saturating_sub(self.help_page),
+            KeyCode::PageDown => {
+                self.help_offset = self.help_offset.saturating_add(self.help_page);
+            }
+            KeyCode::Home => self.help_offset = 0,
+            KeyCode::End => self.help_offset = usize::MAX,
+            _ => self.input = InputMode::Normal,
+        }
+    }
+
     fn field_key(&mut self, key: KeyEvent) -> Option<Effect> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.input = InputMode::Normal,
             KeyCode::Enter => return self.commit_field(),
-            KeyCode::Backspace => {
-                self.field.pop();
+            _ => {
+                edit_key(&mut self.field, &key, FILTER_MAX);
             }
-            KeyCode::Char('u') if ctrl => self.field.clear(),
-            KeyCode::Char(c)
-                if !ctrl && !alt && !c.is_control() && self.field.chars().count() < FILTER_MAX =>
-            {
-                self.field.push(c);
-            }
-            _ => {}
         }
         None
     }
 
     fn masks_key(&mut self, key: KeyEvent) -> Option<Effect> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.input = InputMode::Normal,
             KeyCode::Enter => {
                 self.input = InputMode::Normal;
-                self.hidden = split_masks(&self.mask_edit);
+                self.filters.hidden = split_masks(self.mask_edit.text());
                 self.mask_edit.clear();
                 self.refilter();
-                let text = if self.hidden.is_empty() {
+                let text = if self.filters.hidden.is_empty() {
                     "Скрытых узлов нет".to_owned()
                 } else {
-                    format!("Скрыто масками: {}", self.hidden.join(", "))
+                    format!("Скрыто масками: {}", self.filters.hidden.join(", "))
                 };
                 self.notify(Tone::Green, &text, NOTICE_SECS);
                 return Some(Effect::SavePrefs(self.prefs()));
             }
-            KeyCode::Backspace => {
-                self.mask_edit.pop();
+            _ => {
+                edit_key(&mut self.mask_edit, &key, FILTER_MAX);
             }
-            KeyCode::Char('u') if ctrl => self.mask_edit.clear(),
-            KeyCode::Char(c)
-                if !ctrl
-                    && !alt
-                    && !c.is_control()
-                    && self.mask_edit.chars().count() < FILTER_MAX =>
-            {
-                self.mask_edit.push(c);
-            }
-            _ => {}
         }
         None
     }
 
-    fn filter_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+    fn filter_key(&mut self, key: KeyEvent) -> Option<Effect> {
         match key.code {
             KeyCode::Esc => {
-                self.filter.text.clear();
                 self.input = InputMode::Normal;
-                self.refilter();
+                return self.clear_filters();
             }
             KeyCode::Enter => self.input = InputMode::Normal,
-            KeyCode::Backspace => {
-                self.filter.text.pop();
-                self.refilter();
-            }
             KeyCode::Up => self.move_up(1),
             KeyCode::Down => self.move_down(1),
             KeyCode::PageUp => self.move_up(self.page()),
             KeyCode::PageDown => self.move_down(self.page()),
-            KeyCode::Char('u') if ctrl => {
-                self.filter.text.clear();
-                self.refilter();
+            _ => {
+                if edit_key(&mut self.filters.text, &key, FILTER_MAX) {
+                    self.refilter();
+                }
             }
-            KeyCode::Char(c)
-                if !ctrl
-                    && !alt
-                    && !c.is_control()
-                    && self.filter.text.chars().count() < FILTER_MAX =>
-            {
-                self.filter.text.push(c);
-                self.refilter();
-            }
-            _ => {}
         }
+        None
     }
 
     /// Применяет ответ. Если после ответа нужен ещё один запрос к демону, возвращает его.
@@ -1412,32 +1667,32 @@ impl App {
     fn prefs(&self) -> Prefs {
         Prefs {
             names: self.names,
-            hidden: self.hidden.clone(),
+            hidden: self.filters.hidden.clone(),
         }
     }
 
     /// Щелчок по заголовку: тот же столбец меняет направление, другой — выбирает порядок.
     fn sort_click(&mut self, by: SortBy) {
-        if self.filter.sort == by {
-            self.filter.descending = !self.filter.descending;
+        if self.filters.sort == by {
+            self.filters.descending = !self.filters.descending;
         } else {
-            self.filter.sort = by;
-            self.filter.descending = false;
+            self.filters.sort = by;
+            self.filters.descending = false;
         }
         self.refilter();
     }
 
     fn cycle_sort(&mut self) {
-        self.filter.sort = self.filter.sort.next();
-        self.filter.descending = false;
+        self.filters.sort = self.filters.sort.next();
+        self.filters.descending = false;
         self.refilter();
-        let text = format!("Сортировка: {}", self.filter.sort.label());
+        let text = format!("Сортировка: {}", self.filters.sort.label());
         self.notify(Tone::Green, &text, NOTICE_SECS);
     }
 
     fn start_masks(&mut self) {
         if self.tab == Tab::Nodes {
-            self.mask_edit = self.hidden.join(", ");
+            self.mask_edit = LineEdit::new(self.filters.hidden.join(", "));
             self.input = InputMode::Masks;
         }
     }
@@ -1496,7 +1751,7 @@ impl App {
 
     fn toggle_dead(&mut self) {
         if self.tab == Tab::Nodes {
-            self.filter.hide_dead = !self.filter.hide_dead;
+            self.filters.hide_dead = !self.filters.hide_dead;
             self.refilter();
         }
     }
@@ -1507,37 +1762,47 @@ impl App {
             return;
         }
         let current = self
-            .filter
+            .filters
             .subscription
             .as_ref()
             .and_then(|name| names.iter().position(|candidate| candidate == name))
             .map_or(0, |index| index + 1);
         let next = (current + 1) % (names.len() + 1);
-        self.filter.subscription = next
+        self.filters.subscription = next
             .checked_sub(1)
             .and_then(|index| names.get(index))
             .cloned();
         self.refilter();
     }
 
-    fn clear_filter(&mut self) {
-        if self.filter.is_active() {
-            self.filter.text.clear();
-            self.filter.subscription = None;
-            self.refilter();
+    /// Сбрасывает все фильтры вкладки. Если очищены маски узлов, их надо сохранить
+    /// в настройках вида.
+    fn clear_filters(&mut self) -> Option<Effect> {
+        if !self.filters.is_active(self.tab) {
+            return None;
         }
+        let save = self.filters.clear_all(self.tab);
+        self.refilter();
+        self.notify(Tone::Green, "Фильтры сброшены", NOTICE_SECS);
+        save.then(|| Effect::SavePrefs(self.prefs()))
     }
 
-    /// Esc отменяет тест скорости первым: запрос к демону прерывается.
+    /// Esc: сначала фильтры вкладки, потом подробности, на верхнем уровне — выход.
+    /// Тест скорости отменяется первым: запрос к демону прерывается.
     fn escape(&mut self) -> Option<Effect> {
         if self.speed.take().is_some() {
             self.notify(Tone::Yellow, "Тест скорости отменён", NOTICE_SECS);
             return Some(Effect::CancelSpeedTest);
         }
+        if self.filters.is_active(self.tab) {
+            return self.clear_filters();
+        }
         if self.details {
             self.details = false;
-        } else if self.tab == Tab::Nodes && self.filter.is_active() {
-            self.clear_filter();
+            self.sub_details_offset = 0;
+            self.focus = Focus::Table;
+        } else if self.tab == Tab::Nodes && self.focus == Focus::Details {
+            self.focus = Focus::Table;
         } else {
             self.quit = true;
         }
@@ -1547,14 +1812,30 @@ impl App {
     fn enter(&mut self) -> Option<Effect> {
         match self.tab {
             Tab::Nodes => {
-                if self.current().is_some() {
-                    self.details = !self.details;
-                    self.details_offset = 0;
-                } else {
+                if self.current().is_none() {
                     self.notify(Tone::Yellow, "Нет узла для подробностей", NOTICE_SECS);
+                } else if self.screen_width >= NODE_SPLIT {
+                    self.focus = match self.focus {
+                        Focus::Table => Focus::Details,
+                        Focus::Details => Focus::Table,
+                    };
+                } else {
+                    self.details = !self.details;
+                    self.focus = if self.details {
+                        Focus::Details
+                    } else {
+                        Focus::Table
+                    };
                 }
             }
-            Tab::Subscriptions => self.details = !self.details,
+            Tab::Subscriptions => {
+                if self.details {
+                    self.details = false;
+                    self.sub_details_offset = 0;
+                } else {
+                    self.details = true;
+                }
+            }
             Tab::Settings => return self.activate(self.setting_cursor),
             Tab::Overview | Tab::Journal => {}
         }
@@ -1566,8 +1847,13 @@ impl App {
         let entering = self.tab != tab;
         if entering {
             self.details = false;
+            self.focus = Focus::Table;
+            self.sub_details_offset = 0;
         }
         self.tab = tab;
+        if entering && tab == Tab::Settings && self.view.is_none() {
+            self.settings_state = SettingsState::Loading;
+        }
         (entering && tab == Tab::Settings).then_some(Effect::LoadSettings)
     }
 
@@ -1587,11 +1873,17 @@ impl App {
 
     fn scroll_up(&mut self, by: usize) {
         match self.tab {
-            Tab::Nodes if self.details => {
+            Tab::Nodes if self.details_focused() => {
                 self.details_offset = self.details_offset.saturating_sub(by);
             }
             Tab::Nodes => self.move_up(by),
-            Tab::Subscriptions => self.sub_cursor = self.sub_cursor.saturating_sub(by),
+            Tab::Subscriptions if self.details => {
+                self.sub_details_offset = self.sub_details_offset.saturating_sub(by);
+            }
+            Tab::Subscriptions => {
+                self.sub_cursor = self.sub_cursor.saturating_sub(by);
+                self.keep_sub_visible(self.sub_rows);
+            }
             Tab::Journal => self.journal_back = self.journal_back.saturating_add(by),
             Tab::Settings => self.select_setting(self.setting_cursor.saturating_sub(by)),
             Tab::Overview => {}
@@ -1600,12 +1892,19 @@ impl App {
 
     fn scroll_down(&mut self, by: usize) {
         match self.tab {
-            Tab::Nodes if self.details => {
+            Tab::Nodes if self.details_focused() => {
                 self.details_offset = self.details_offset.saturating_add(by);
             }
             Tab::Nodes => self.move_down(by),
+            Tab::Subscriptions if self.details => {
+                self.sub_details_offset = self.sub_details_offset.saturating_add(by);
+            }
             Tab::Subscriptions => {
-                self.sub_cursor = self.sub_cursor.saturating_add(by).min(self.last_sub());
+                self.sub_cursor = self
+                    .sub_cursor
+                    .saturating_add(by)
+                    .min(self.subscription_count().saturating_sub(1));
+                self.keep_sub_visible(self.sub_rows);
             }
             Tab::Journal => self.journal_back = self.journal_back.saturating_sub(by),
             Tab::Settings => self.select_setting(self.setting_cursor.saturating_add(by)),
@@ -1616,15 +1915,28 @@ impl App {
     /// Home и End: в начало или в конец списка текущей вкладки.
     fn jump(&mut self, end: bool) {
         match self.tab {
-            Tab::Nodes if self.details => {
+            Tab::Nodes if self.details_focused() => {
                 self.details_offset = if end { usize::MAX } else { 0 };
             }
             Tab::Nodes => self.move_to(if end { usize::MAX } else { 0 }),
-            Tab::Subscriptions => self.sub_cursor = if end { self.last_sub() } else { 0 },
+            Tab::Subscriptions if self.details => {
+                self.sub_details_offset = if end { usize::MAX } else { 0 };
+            }
+            Tab::Subscriptions => {
+                let last = self.subscription_count().saturating_sub(1);
+                self.sub_cursor = if end { last } else { 0 };
+                self.keep_sub_visible(self.sub_rows);
+            }
             Tab::Journal => self.journal_back = if end { 0 } else { usize::MAX },
             Tab::Settings => self.select_setting(if end { usize::MAX } else { 0 }),
             Tab::Overview => {}
         }
+    }
+
+    /// Прокручиваются ли сейчас подробности узла: окно на узком экране или фокус
+    /// на панели справа.
+    fn details_focused(&self) -> bool {
+        self.details || (self.focus == Focus::Details && self.screen_width >= NODE_SPLIT)
     }
 
     /// Маска `deny` подписки, которая исключает узел; `None`, если узел в автовыборе.
@@ -1744,9 +2056,14 @@ impl App {
 
     fn on_settings(&mut self, result: Result<SettingsView, String>) {
         match result {
-            Ok(view) => self.set_view(view),
+            Ok(view) => {
+                self.settings_state = SettingsState::Ready;
+                self.set_view(view);
+            }
             Err(error) => {
                 let (cause, _) = split_lines(&error);
+                let cause = clip(cause);
+                self.settings_state = SettingsState::Failed(cause.clone());
                 self.push_log(
                     Tone::Yellow,
                     &format!("настройки демона не получены: {cause}"),
@@ -1755,21 +2072,25 @@ impl App {
         }
     }
 
+    /// `r` на «Настройках»: повторить запрос после ошибки.
+    fn retry_settings(&mut self) -> Effect {
+        if self.view.is_none() {
+            self.settings_state = SettingsState::Loading;
+        }
+        Effect::LoadSettings
+    }
+
     fn toggle_excluded(&mut self) {
         if self.tab == Tab::Nodes {
-            self.filter.hide_excluded = !self.filter.hide_excluded;
+            self.filters.hide_excluded = !self.filters.hide_excluded;
             self.refilter();
-            let text = if self.filter.hide_excluded {
+            let text = if self.filters.hide_excluded {
                 "Исключённые узлы скрыты"
             } else {
                 "Исключённые узлы показаны"
             };
             self.notify(Tone::Green, text, NOTICE_SECS);
         }
-    }
-
-    fn last_sub(&self) -> usize {
-        self.subscription_names().len().saturating_sub(1)
     }
 
     fn page(&self) -> usize {
@@ -1811,11 +2132,17 @@ impl App {
     /// Пересчитывает видимые узлы; курсор остаётся на том же узле, а если его нет,
     /// на той же позиции. Пока курсор не двигали, он стоит на выбранном узле.
     fn refilter(&mut self) {
-        let needle = self.filter.text.trim().to_lowercase();
-        let subscription = self.filter.subscription.as_deref();
-        let hide_dead = self.filter.hide_dead;
-        let masks: Vec<Pattern> = self.hidden.iter().map(|mask| Pattern::new(mask)).collect();
-        let hide_excluded = self.filter.hide_excluded;
+        let needle = self.filters.text.text().trim().to_lowercase();
+        let subscription = self.filters.subscription.as_deref();
+        let hide_dead = self.filters.hide_dead;
+        let masks: Vec<Pattern> = self
+            .filters
+            .hidden
+            .iter()
+            .map(|mask| Pattern::new(mask))
+            .collect();
+        let hide_excluded = self.filters.hide_excluded;
+        let names = self.names;
         self.visible = self
             .nodes
             .iter()
@@ -1823,16 +2150,22 @@ impl App {
             .filter(|(_, node)| {
                 let alive = node.selected || node.status != NodeStatus::Dead;
                 let masked = masks.iter().any(|mask| mask.matches(&node.name));
+                let searchable = |text: &str| text.to_lowercase().contains(&needle);
+                let found = needle.is_empty()
+                    || searchable(&node.id)
+                    || searchable(&node.subscription)
+                    || searchable(&node.name)
+                    || searchable(&display_name(&node.name, names));
                 (!hide_dead || alive)
                     && !masked
                     && (!hide_excluded || !node.excluded)
                     && subscription.is_none_or(|name| node.subscription == name)
-                    && (needle.is_empty() || node.id.to_lowercase().contains(&needle))
+                    && found
             })
             .map(|(index, _)| index)
             .collect();
-        let by = self.filter.sort;
-        let descending = self.filter.descending;
+        let by = self.filters.sort;
+        let descending = self.filters.descending;
         let nodes = &self.nodes;
         self.visible
             .sort_by(|a, b| order(&nodes[*a], &nodes[*b], by, descending));
@@ -1843,6 +2176,12 @@ impl App {
         self.cursor = found.unwrap_or(self.cursor);
         self.cursor = self.cursor.min(self.visible.len().saturating_sub(1));
         self.cursor_id = self.current().map(|node| node.id.clone());
+        if self.tab == Tab::Nodes && self.current().is_none() {
+            self.focus = Focus::Table;
+            if self.screen_width < NODE_SPLIT {
+                self.details = false;
+            }
+        }
         self.scroll_to_cursor();
     }
 }
@@ -1917,6 +2256,27 @@ impl App {
         }
     }
 
+    /// Держит выбранную подписку на экране и запоминает, сколько строк помещается.
+    pub(super) fn keep_sub_visible(&mut self, rows: usize) {
+        let rows = rows.max(1);
+        self.sub_rows = rows;
+        let count = self.subscription_count();
+        self.sub_cursor = self.sub_cursor.min(count.saturating_sub(1));
+        if self.sub_cursor < self.sub_offset {
+            self.sub_offset = self.sub_cursor;
+        } else if self.sub_cursor >= self.sub_offset + rows {
+            self.sub_offset = self.sub_cursor + 1 - rows;
+        }
+        self.sub_offset = self.sub_offset.min(count.saturating_sub(rows));
+    }
+
+    fn subscription_count(&self) -> usize {
+        self.status.as_ref().map_or_else(
+            || self.subscription_names().len(),
+            |status| status.subscriptions.len(),
+        )
+    }
+
     /// `m` на вкладке «Подписки»: правка масок выбранной подписки, сначала `allow`.
     fn start_sub_edit(&mut self) {
         let Some(name) = self.subscription_names().get(self.sub_cursor).cloned() else {
@@ -1927,11 +2287,18 @@ impl App {
     }
 
     fn open_sub_edit(&mut self, subscription: String, kind: ListKind) {
-        let text = self.sub_masks(&subscription, kind).join(", ");
+        let mut originals: [Vec<String>; 3] = Default::default();
+        for list in ListKind::ALL {
+            originals[list.index()] = self.sub_masks(&subscription, list);
+        }
+        let drafts = originals.clone();
+        let text = LineEdit::new(drafts[kind.index()].join(", "));
         self.sub_edit = Some(SubEdit {
             subscription,
             kind,
             text,
+            drafts: drafts.map(|masks| masks.join(", ")),
+            originals,
         });
         self.input = InputMode::SubMasks;
     }
@@ -1964,43 +2331,30 @@ impl App {
     }
 
     fn sub_masks_key(&mut self, key: KeyEvent) -> Option<Effect> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.close_sub_edit(),
             KeyCode::Enter => return self.save_sub_edit(),
             KeyCode::Tab => self.switch_sub_list(true),
             KeyCode::BackTab => self.switch_sub_list(false),
-            KeyCode::Backspace => {
+            _ => {
                 if let Some(edit) = self.sub_edit.as_mut() {
-                    edit.text.pop();
+                    edit_key(&mut edit.text, &key, MASKS_MAX);
                 }
             }
-            KeyCode::Char('u') if ctrl => {
-                if let Some(edit) = self.sub_edit.as_mut() {
-                    edit.text.clear();
-                }
-            }
-            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
-                if let Some(edit) = self.sub_edit.as_mut()
-                    && edit.text.chars().count() < MASKS_MAX
-                {
-                    edit.text.push(c);
-                }
-            }
-            _ => {}
         }
         None
     }
 
-    /// Tab переключает список. Несохранённый текст при этом сбрасывается к сохранённому.
+    /// Tab переключает список: введённое остаётся в черновике и возвращается обратно.
     fn switch_sub_list(&mut self, forward: bool) {
-        let Some(edit) = self.sub_edit.as_ref() else {
+        let Some(edit) = self.sub_edit.as_mut() else {
             return;
         };
+        let draft = edit.text.text().to_owned();
+        edit.drafts[edit.kind.index()] = draft;
         let kind = edit.kind.step(forward);
-        let subscription = edit.subscription.clone();
-        self.open_sub_edit(subscription, kind);
+        edit.kind = kind;
+        edit.text = LineEdit::new(edit.drafts[kind.index()].clone());
     }
 
     fn close_sub_edit(&mut self) {
@@ -2009,23 +2363,45 @@ impl App {
         self.notify(Tone::Yellow, "Маски не изменены", NOTICE_SECS);
     }
 
-    /// Enter: маски уходят на проверку, дальше как у остальных изменений.
+    /// Enter: изменённые списки уходят на проверку, дальше как у остальных изменений.
     fn save_sub_edit(&mut self) -> Option<Effect> {
         if self.saving.is_some() {
             self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
             return None;
         }
-        let edit = self.sub_edit.take()?;
+        let mut edit = self.sub_edit.take()?;
+        let draft = edit.text.text().to_owned();
+        edit.drafts[edit.kind.index()] = draft;
         self.input = InputMode::Normal;
-        let done = format!("«{}»: {} сохранены", edit.subscription, edit.kind.title());
-        let change = SettingChange {
-            table: None,
-            subscription: Some(edit.subscription),
-            key: edit.kind.key().to_owned(),
-            value: SettingValue::Texts(split_masks(&edit.text)),
+        let mut changes = Vec::new();
+        let mut names = Vec::new();
+        for kind in ListKind::ALL {
+            if !edit.dirty(kind) {
+                continue;
+            }
+            changes.push(SettingChange {
+                table: None,
+                subscription: Some(edit.subscription.clone()),
+                key: kind.key().to_owned(),
+                value: SettingValue::Texts(split_masks(&edit.drafts[kind.index()])),
+            });
+            names.push(kind.title());
+        }
+        if changes.is_empty() {
+            self.notify(Tone::Yellow, "Маски не изменены", NOTICE_SECS);
+            return None;
+        }
+        let done = if names.len() == 1 {
+            format!("«{}»: {} сохранены", edit.subscription, names[0])
+        } else {
+            format!(
+                "«{}»: обновлены списки {}",
+                edit.subscription,
+                names.join(", ")
+            )
         };
         self.begin_check(Edit {
-            changes: vec![change],
+            changes,
             done,
             row: None,
             warn: None,
@@ -2084,6 +2460,11 @@ impl App {
             self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
             return None;
         }
+        if let SettingsState::Failed(error) = &self.settings_state {
+            let text = format!("Настройки не загрузились: {error}; r — повторить");
+            self.notify(Tone::Yellow, &text, NOTICE_SECS);
+            return None;
+        }
         let Some(item) = self.setting_item(setting) else {
             let text = if self.view.is_none() {
                 "Настройки демона ещё не получены"
@@ -2112,6 +2493,11 @@ impl App {
     /// Клик по уровню журнала: сразу выбранный уровень, без перебора.
     fn choose_level(&mut self, level: &'static str) -> Option<Effect> {
         self.select_setting(Setting::LogLevel.row());
+        if let SettingsState::Failed(error) = &self.settings_state {
+            let text = format!("Настройки не загрузились: {error}; r — повторить");
+            self.notify(Tone::Yellow, &text, NOTICE_SECS);
+            return None;
+        }
         if self.view.is_none() {
             self.notify(
                 Tone::Yellow,
@@ -2154,9 +2540,10 @@ impl App {
         let Some(setting) = Setting::ALL.get(index).copied() else {
             return;
         };
-        self.field = self
+        let text = self
             .setting_item(setting)
             .map_or_else(String::new, |item| value_text(&item.value, setting));
+        self.field = LineEdit::new(text);
         self.input = InputMode::Field;
     }
 
@@ -2165,7 +2552,7 @@ impl App {
     fn commit_field(&mut self) -> Option<Effect> {
         let index = self.setting_cursor;
         let setting = *Setting::ALL.get(index)?;
-        match parse_field(setting, self.field.trim()) {
+        match parse_field(setting, self.field.text().trim()) {
             Ok(value) => {
                 self.input = InputMode::Normal;
                 self.begin_edit(setting, value)
@@ -2567,13 +2954,13 @@ mod tests {
         typed(&mut app, "-1");
         press(&mut app, KeyCode::Backspace);
         press(&mut app, KeyCode::Backspace);
-        assert_eq!(app.filter.text, "NL");
+        assert_eq!(app.filters.text.text(), "NL");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.input, InputMode::Normal);
         assert_eq!(visible_ids(&app).len(), 2);
         press(&mut app, KeyCode::Esc);
         assert_eq!(visible_ids(&app).len(), 5);
-        assert!(!app.filter.is_active());
+        assert!(!app.filters.is_active(Tab::Nodes));
     }
 
     #[test]
@@ -2584,7 +2971,7 @@ mod tests {
         assert_eq!(visible_ids(&app), ["backup/NL-1", "backup/FI-5"]);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.input, InputMode::Normal);
-        assert_eq!(app.filter.text, "");
+        assert_eq!(app.filters.text.text(), "");
         assert_eq!(visible_ids(&app).len(), 5);
     }
 
@@ -2594,7 +2981,7 @@ mod tests {
         press(&mut app, KeyCode::Char('/'));
         typed(&mut app, "quaUa?");
         assert!(!app.quit);
-        assert_eq!(app.filter.text, "quaUa?");
+        assert_eq!(app.filters.text.text(), "quaUa?");
         assert_eq!(app.visible, Vec::<usize>::new());
         assert_eq!(press(&mut app, KeyCode::Enter), None);
     }
@@ -2605,24 +2992,24 @@ mod tests {
         press(&mut app, KeyCode::Char('/'));
         typed(&mut app, "abc");
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert_eq!(app.filter.text, "");
+        assert_eq!(app.filters.text.text(), "");
         typed(&mut app, &"x".repeat(FILTER_MAX + 20));
-        assert_eq!(app.filter.text.chars().count(), FILTER_MAX);
+        assert_eq!(app.filters.text.chars(), FILTER_MAX);
     }
 
     #[test]
     fn s_cycles_through_subscriptions_and_back_to_all() {
         let mut app = nodes_app(sample());
         press(&mut app, KeyCode::Char('s'));
-        assert_eq!(app.filter.subscription.as_deref(), Some("main"));
+        assert_eq!(app.filters.subscription.as_deref(), Some("main"));
         assert_eq!(visible_ids(&app).len(), 3);
         press(&mut app, KeyCode::Char('s'));
-        assert_eq!(app.filter.subscription.as_deref(), Some("backup"));
+        assert_eq!(app.filters.subscription.as_deref(), Some("backup"));
         assert_eq!(visible_ids(&app).len(), 2);
         press(&mut app, KeyCode::Char('s'));
-        assert_eq!(app.filter.subscription, None);
+        assert_eq!(app.filters.subscription, None);
         press(&mut app, KeyCode::Esc);
-        assert_eq!(app.filter.subscription, None);
+        assert_eq!(app.filters.subscription, None);
         assert_eq!(visible_ids(&app).len(), 5);
     }
 
@@ -2641,7 +3028,7 @@ mod tests {
         nodes[2].selected = true;
         let mut app = nodes_app(nodes);
         press(&mut app, KeyCode::Char('d'));
-        assert!(app.filter.hide_dead);
+        assert!(app.filters.hide_dead);
         assert!(!visible_ids(&app).contains(&"main/Германия 3") || app.nodes[2].selected);
         assert_eq!(visible_ids(&app).len(), 5);
         let mut plain = nodes_app(sample());
@@ -3011,7 +3398,7 @@ mod tests {
             version: "0.1.0".to_owned(),
         }));
         assert_eq!(app.journal_entries().len(), LOG_CAP);
-        app.journal_warnings = true;
+        app.filters.warnings = true;
         assert_eq!(app.journal_entries().len(), LOG_CAP - 1);
     }
 
@@ -3218,7 +3605,7 @@ mod tests {
         nodes[1].latency_ms = Some(20);
         let mut app = nodes_app(nodes);
         press(&mut app, KeyCode::Char('o'));
-        assert_eq!(app.filter.sort, SortBy::Latency);
+        assert_eq!(app.filters.sort, SortBy::Latency);
         assert_eq!(
             visible_ids(&app),
             [
@@ -3236,7 +3623,7 @@ mod tests {
         let mut app = nodes_app(sample());
         press(&mut app, KeyCode::Char('o'));
         press(&mut app, KeyCode::Char('o'));
-        assert_eq!(app.filter.sort, SortBy::Name);
+        assert_eq!(app.filters.sort, SortBy::Name);
         assert_eq!(
             visible_ids(&app),
             [
@@ -3248,11 +3635,11 @@ mod tests {
             ]
         );
         app.click(Target::Sort(SortBy::Name), Instant::now());
-        assert!(app.filter.descending);
+        assert!(app.filters.descending);
         assert_eq!(visible_ids(&app)[0], "main/Германия 3");
         app.click(Target::Sort(SortBy::Status), Instant::now());
         assert_eq!(
-            (app.filter.sort, app.filter.descending),
+            (app.filters.sort, app.filters.descending),
             (SortBy::Status, false)
         );
     }
@@ -3573,7 +3960,7 @@ mod tests {
         app.setting_cursor = Setting::Failures.row();
         assert_eq!(press(&mut app, KeyCode::Enter), None);
         assert_eq!(app.input, InputMode::Field);
-        assert_eq!(app.field, "3");
+        assert_eq!(app.field.text(), "3");
         press(&mut app, KeyCode::Backspace);
         typed(&mut app, "x");
         assert_eq!(press(&mut app, KeyCode::Enter), None);
@@ -3608,7 +3995,7 @@ mod tests {
         let mut app = settings_app(true);
         app.setting_cursor = Setting::Xhttp.row();
         assert_eq!(press(&mut app, KeyCode::Enter), None);
-        assert_eq!(app.field, "как у провайдера");
+        assert_eq!(app.field.text(), "как у провайдера");
         let edit = checked_edit(press(&mut app, KeyCode::Enter));
         assert_eq!(
             edit.changes,
@@ -3619,7 +4006,7 @@ mod tests {
             result: Err("тест".to_owned()),
         });
         press(&mut app, KeyCode::Enter);
-        app.field = String::from("4");
+        app.field = LineEdit::new("4");
         let edit = checked_edit(press(&mut app, KeyCode::Enter));
         assert_eq!(
             edit.changes,
@@ -3902,11 +4289,11 @@ mod tests {
         let edit = app.sub_edit.as_ref().unwrap();
         assert_eq!(edit.subscription, "main");
         assert_eq!(edit.kind, ListKind::Allow);
-        assert_eq!(edit.text, "DE*");
+        assert_eq!(edit.text.text(), "DE*");
         press(&mut app, KeyCode::Tab);
         let edit = app.sub_edit.as_ref().unwrap();
         assert_eq!(edit.kind, ListKind::Deny);
-        assert_eq!(edit.text, "");
+        assert_eq!(edit.text.text(), "");
     }
 
     #[test]
@@ -3975,5 +4362,237 @@ mod tests {
         assert_eq!(app.subscription_names(), ["main", "backup"]);
         app.status = None;
         assert_eq!(app.subscription_names(), ["main", "backup"]);
+    }
+
+    #[test]
+    fn tab_and_enter_move_focus_between_the_node_table_and_details() {
+        let mut app = nodes_app(sample());
+        app.screen_width = 160;
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Details);
+        assert!(!app.details, "на широком экране подробности не окно");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::Table);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::Details);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Focus::Table);
+        assert!(!app.quit);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn arrows_scroll_only_the_focused_panel() {
+        let mut app = nodes_app(sample());
+        app.screen_width = 160;
+        let cursor = app.cursor;
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.cursor, cursor);
+        assert!(app.details_offset > 0);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Down);
+        assert_ne!(app.cursor, cursor);
+        assert_eq!(app.details_offset, 0);
+    }
+
+    #[test]
+    fn escape_clears_each_node_filter_before_it_quits() {
+        let mut app = nodes_app(sample());
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.filters.hide_dead);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.filters.hide_dead);
+        assert!(!app.quit);
+
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.filters.hide_excluded);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.filters.hide_excluded);
+        assert!(!app.quit);
+
+        press(&mut app, KeyCode::Char('h'));
+        typed(&mut app, "FI*");
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Some(Effect::SavePrefs(_))
+        ));
+        assert_eq!(app.filters.hidden, ["FI*"]);
+        assert!(matches!(
+            press(&mut app, KeyCode::Esc),
+            Some(Effect::SavePrefs(_))
+        ));
+        assert_eq!(app.filters.hidden, Vec::<String>::new());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn escape_clears_filters_before_it_closes_details() {
+        let mut app = nodes_app(sample());
+        app.screen_width = 100;
+        press(&mut app, KeyCode::Enter);
+        assert!(app.details);
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.filters.hide_dead);
+        assert!(app.details, "фильтр сброшен, окно ещё открыто");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.details);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn escape_clears_the_journal_warnings_filter() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.filters.warnings);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.filters.warnings);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn the_help_scrolls_without_closing_on_arrow_keys() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.input, InputMode::Help);
+        press(&mut app, KeyCode::PageDown);
+        assert!(app.help_offset > 0);
+        assert_eq!(app.input, InputMode::Help);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.help_offset, 0);
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.input, InputMode::Normal);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn tab_keeps_the_draft_of_each_mask_list_and_saves_all_changed_ones() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('m'));
+        typed(&mut app, "NL*");
+        assert!(app.sub_edit.as_ref().unwrap().dirty(ListKind::Allow));
+        press(&mut app, KeyCode::Tab);
+        let edit = app.sub_edit.as_ref().unwrap();
+        assert_eq!(edit.kind, ListKind::Deny);
+        assert_eq!(edit.text.text(), "");
+        typed(&mut app, "DE*");
+        press(&mut app, KeyCode::BackTab);
+        let edit = app.sub_edit.as_ref().unwrap();
+        assert_eq!(edit.kind, ListKind::Allow);
+        assert_eq!(edit.text.text(), "NL*");
+        assert!(edit.dirty(ListKind::Allow));
+        assert!(edit.dirty(ListKind::Deny));
+        let Some(Effect::Check(change)) = press(&mut app, KeyCode::Enter) else {
+            panic!("ожидалась проверка масок");
+        };
+        let keys: Vec<&str> = change
+            .changes
+            .iter()
+            .map(|change| change.key.as_str())
+            .collect();
+        assert_eq!(keys, ["allow", "deny"]);
+    }
+
+    #[test]
+    fn escape_is_not_needed_to_leave_a_single_changed_mask_list() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert_eq!(app.input, InputMode::Normal);
+        assert!(app.notice.as_ref().unwrap().text.contains("не изменены"));
+    }
+
+    #[test]
+    fn the_subscription_list_scrolls_to_the_selection_and_counts_it() {
+        let mut app = app_with(sample());
+        let names: Vec<String> = (0..12).map(|index| format!("sub{index}")).collect();
+        if let Some(status) = app.status.as_mut() {
+            let template = status.subscriptions[0].clone();
+            status.subscriptions = names
+                .iter()
+                .map(|name| SubscriptionStatus {
+                    name: name.clone(),
+                    ..template.clone()
+                })
+                .collect();
+        }
+        press(&mut app, KeyCode::Char('3'));
+        app.keep_sub_visible(5);
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.sub_cursor, 11);
+        assert_eq!(app.sub_offset, 7);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.sub_cursor, 0);
+        assert_eq!(app.sub_offset, 0);
+    }
+
+    #[test]
+    fn the_search_matches_the_visible_name_the_id_and_the_subscription() {
+        let mut nodes = vec![
+            node("main", "x1", NodeStatus::Alive),
+            node("main", "x2", NodeStatus::Alive),
+        ];
+        nodes[0].name = "🇩🇪 Берлин".to_owned();
+        nodes[1].name = "Прага".to_owned();
+        let mut app = nodes_app(nodes);
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "Берлин");
+        assert_eq!(visible_ids(&app), ["main/x1"]);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "Прага");
+        assert_eq!(visible_ids(&app), ["main/x2"]);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "main");
+        assert_eq!(visible_ids(&app).len(), 2);
+    }
+
+    #[test]
+    fn a_failed_settings_load_is_visible_and_retried_with_r() {
+        let mut app = App::new(NOW);
+        press(&mut app, KeyCode::Char('5'));
+        app.apply(Msg::Settings(Err("демон не ответил\nдетали".to_owned())));
+        assert_eq!(
+            app.settings_state,
+            SettingsState::Failed("демон не ответил".to_owned())
+        );
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert!(app.notice.as_ref().unwrap().text.contains("не загрузились"));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('r')),
+            Some(Effect::LoadSettings)
+        );
+        assert_eq!(app.settings_state, SettingsState::Loading);
+        app.apply(Msg::Settings(Ok(settings_view(true))));
+        assert_eq!(app.settings_state, SettingsState::Ready);
+    }
+
+    #[test]
+    fn a_long_line_edit_scrolls_to_its_cursor_and_home_end_move_it() {
+        let mut edit = LineEdit::new("x".repeat(60));
+        let shown = edit.display(20);
+        assert!(shown.starts_with('…'), "{shown}");
+        assert!(shown.ends_with('█'), "{shown}");
+        assert_eq!(crate::term::display_width(&shown), 20);
+        edit.home();
+        assert!(edit.display(20).starts_with('█'));
+        edit.end();
+        edit.left();
+        edit.push('!');
+        let text = edit.text();
+        assert!(text.ends_with("x!x"), "{text}");
+        for width in [44, 80] {
+            let shown = LineEdit::new("д".repeat(200)).display(width);
+            assert!(crate::term::display_width(&shown) <= width, "{width}");
+            assert!(shown.ends_with('█'), "{width}");
+        }
     }
 }

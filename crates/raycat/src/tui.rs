@@ -267,7 +267,7 @@ async fn session(socket: PathBuf, palette: Palette, setup: Setup) -> Result<()> 
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut app = App::new(now_unix());
     app.names = setup.prefs.names;
-    app.hidden = setup.prefs.hidden;
+    app.filters.hidden = setup.prefs.hidden;
     app.settings_path = setup.settings;
     while !app.quit {
         screen

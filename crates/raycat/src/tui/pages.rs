@@ -5,7 +5,10 @@
 use jiff::tz::TimeZone;
 use raycat_proto::{CurrentNode, Node, NodeStatus, SubscriptionStatus, XrayStatus};
 
-use super::app::{App, Hit, InputMode, LEVELS, NODE_SPLIT, Setting, Shown, SortBy, Speed, Target};
+use super::app::{
+    App, Focus, Hit, InputMode, LEVELS, NODE_SPLIT, Setting, SettingsState, Shown, SortBy, Speed,
+    Tab, Target,
+};
 use super::canvas::{Canvas, GAP, Seg, fit, wrap};
 use super::view::{
     BAR_CELLS, brief_phrase, delay_tone, is_expired, speed_label, speed_part, sub_phrase,
@@ -89,6 +92,30 @@ const FIELD_HINT: &str = "Enter — сохранить · Esc — отмена �
 
 pub(super) type Chip = (String, Tone, Option<Target>);
 
+/// Первый запуск: реальный следующий шаг, а не обещание добавить подписку из TUI.
+/// Текст переносится по ширине панели.
+fn setup_lines(app: &App, width: usize) -> Vec<String> {
+    let path = if app.settings_path.is_empty() {
+        "/etc/raycat/config.toml"
+    } else {
+        app.settings_path.as_str()
+    };
+    let text = format!(
+        "Подписок нет. Добавьте её: sudo raycat init --subscription <url> или блок [[subscription]] в {path}, затем raycat reload"
+    );
+    wrap(&text, width.max(1), 8)
+}
+
+/// Рисует подсказку первого запуска от строки `row`; возвращает число занятых строк.
+fn draw_setup(inner: &mut Canvas<'_>, row: usize, app: &App, tone: Tone) -> usize {
+    let lines = setup_lines(app, inner.width);
+    let count = lines.len();
+    for (index, text) in lines.into_iter().enumerate() {
+        inner.line(row + index, 0, vec![Seg::new(text, tone, 0)]);
+    }
+    count
+}
+
 /// Кнопки и переключатели в одну строку; каждый становится областью нажатия.
 pub(super) fn chips(canvas: &mut Canvas<'_>, app: &mut App, y: usize, items: Vec<Chip>) {
     let mut x = 0;
@@ -114,7 +141,8 @@ pub(super) fn overview(
         .status
         .as_ref()
         .map_or(0, |status| status.subscriptions.len());
-    let sub_rows = FRAME + count.max(1);
+    // Пустой панели подписок нужно место на подсказку первого запуска.
+    let sub_rows = FRAME + if count == 0 { 5 } else { count };
     let wide = canvas.width >= SPLIT_MIN;
     // На широком экране «Туннель» и «Подписки» рядом и одной высоты.
     let row = if wide {
@@ -182,8 +210,20 @@ fn tunnel_panel(
             0,
             vec![Seg::new("данных от демона ещё нет", Tone::Dim, 0)],
         );
+        if inner.height > 1 {
+            draw_setup(&mut inner, 1, app, Tone::Dim);
+        }
         return;
     };
+    if status.subscriptions.is_empty() && status.node.is_none() {
+        inner.line(
+            0,
+            0,
+            vec![Seg::new("Узел не выбран: подписок нет", Tone::Yellow, 0)],
+        );
+        draw_setup(&mut inner, 1, app, Tone::Plain);
+        return;
+    }
     if let Some(node) = &status.node {
         node_row(&mut inner, app, node, &status.xray);
     } else {
@@ -372,7 +412,7 @@ fn overview_subs(
     ];
     let mut inner = canvas.boxed(x, y, width, height, title, border);
     if subs.is_empty() {
-        inner.line(0, 0, vec![Seg::new("подписок нет", Tone::Dim, 0)]);
+        draw_setup(&mut inner, 0, app, Tone::Plain);
         return;
     }
     let rows = inner.height;
@@ -499,15 +539,25 @@ pub(super) fn nodes(canvas: &mut Canvas<'_>, app: &mut App, top: usize, end: usi
     }
     let room = end - top;
     if wide {
-        // Подробности выбранного узла всегда справа: Enter для них не нужен, скорость
-        // показана там, поэтому в таблице колонки скорости нет.
+        // Подробности выбранного узла всегда справа: Enter (или Tab) переключает фокус,
+        // а не скрытый флаг. Скорость показана там, поэтому в таблице колонки скорости нет.
         let table = canvas.width * NODE_TABLE_PERCENT / 100;
-        nodes_table(canvas, app, top, end, table, false);
+        let table_focus = app.focus == Focus::Table || app.current().is_none();
+        nodes_table(canvas, app, top, end, table, false, table_focus);
         if app.current().is_some() {
-            node_details(canvas, app, table, top, canvas.width - table, room);
+            let details_focus = app.focus == Focus::Details;
+            node_details(
+                canvas,
+                app,
+                table,
+                top,
+                canvas.width - table,
+                room,
+                details_focus,
+            );
         }
     } else {
-        nodes_table(canvas, app, top, end, canvas.width, true);
+        nodes_table(canvas, app, top, end, canvas.width, true, !app.details);
         if app.details && app.current().is_some() {
             node_window(canvas, app, top, room);
         }
@@ -515,20 +565,21 @@ pub(super) fn nodes(canvas: &mut Canvas<'_>, app: &mut App, top: usize, end: usi
 }
 
 /// Фильтры одной строкой внутри панели узлов: включённые акцентом, выключенные серым,
-/// клавиша в плашке. Каждый фильтр — область нажатия. Не умещающиеся справа пропускаются.
+/// клавиша в плашке. Каждый фильтр — область нажатия; последний чип на узком экране
+/// усекается, а не пропускается.
 fn filter_row(canvas: &mut Canvas<'_>, app: &mut App, x0: usize, y: usize, limit: usize) {
-    let subscription = app.filter.subscription.clone();
-    let search = app.filter.text.trim().to_owned();
-    let hidden = app.hidden.join(", ");
+    let subscription = app.filters.subscription.clone();
+    let search = app.filters.text.text().trim().to_owned();
+    let hidden = app.filters.hidden.join(", ");
     let items = vec![
         (
             "d",
-            if app.filter.hide_dead {
+            if app.filters.hide_dead {
                 "мёртвые скрыты".to_owned()
             } else {
                 "мёртвые".to_owned()
             },
-            app.filter.hide_dead,
+            app.filters.hide_dead,
             Target::DeadToggle,
         ),
         (
@@ -537,7 +588,7 @@ fn filter_row(canvas: &mut Canvas<'_>, app: &mut App, x0: usize, y: usize, limit
                 Some(name) => format!("подписка: {name}"),
                 None => "подписка".to_owned(),
             },
-            app.filter.subscription.is_some(),
+            app.filters.subscription.is_some(),
             Target::SubFilter,
         ),
         (
@@ -562,12 +613,12 @@ fn filter_row(canvas: &mut Canvas<'_>, app: &mut App, x0: usize, y: usize, limit
         ),
         (
             "e",
-            if app.filter.hide_excluded {
+            if app.filters.hide_excluded {
                 "исключённые скрыты".to_owned()
             } else {
                 "исключённые показаны".to_owned()
             },
-            app.filter.hide_excluded,
+            app.filters.hide_excluded,
             Target::ExcludedToggle,
         ),
     ];
@@ -576,15 +627,24 @@ fn filter_row(canvas: &mut Canvas<'_>, app: &mut App, x0: usize, y: usize, limit
     for (key, label, active, target) in items {
         let text = format!(" {label}");
         let key_width = display_width(key);
-        let width = key_width + display_width(&text);
-        if x + width > limit {
+        if x >= limit {
             break;
         }
+        let room = limit - x;
+        if room <= key_width {
+            break;
+        }
+        // Последний чип на узком экране усекается, а не исчезает целиком.
+        let shown = truncate(&text, room - key_width);
+        let width = key_width + display_width(&shown);
         canvas.put_style(x, y, key, key_width, key_style);
         let tone = if active { Tone::Header } else { Tone::Dim };
-        canvas.put(x + key_width, y, &text, width - key_width, tone);
+        canvas.put(x + key_width, y, &shown, width - key_width, tone);
         app.hits.push(Hit::new(x, y, width, target));
         x += width + 2 * GAP;
+        if key_width + display_width(&text) > room {
+            break;
+        }
     }
 }
 
@@ -597,6 +657,7 @@ fn nodes_table(
     end: usize,
     panel: usize,
     show_speed: bool,
+    focused: bool,
 ) {
     let room = end - y0;
     let sub_title = if canvas.width < SUB_TITLE_SCREEN {
@@ -614,7 +675,7 @@ fn nodes_table(
     } else {
         String::new()
     };
-    let (sort, descending) = (app.filter.sort, app.filter.descending);
+    let (sort, descending) = (app.filters.sort, app.filters.descending);
     let width = panel.saturating_sub(4);
     let mut found = Vec::new();
     // Выделенная строка закрашивается от края до края панели, рамку не трогает.
@@ -632,18 +693,45 @@ fn nodes_table(
             .iter()
             .filter_map(|index| app.nodes.get(*index))
             .collect();
-        let border = canvas.chrome();
+        let border = if focused {
+            canvas.active_frame()
+        } else {
+            canvas.chrome()
+        };
         let mut inner = canvas.boxed(0, y0, panel, room, title, border);
         if shown.is_empty() {
-            let (text, tone) = if app.nodes.is_empty() {
-                (
-                    "Узлов нет: подписки ещё не получены или в них нет узлов",
-                    Tone::Dim,
-                )
+            if app.nodes.is_empty() && app.no_subscriptions() {
+                inner.line(
+                    1,
+                    0,
+                    vec![Seg::new(
+                        "Узлов нет: подписки ещё не получены",
+                        Tone::Dim,
+                        0,
+                    )],
+                );
+                draw_setup(&mut inner, 2, app, Tone::Plain);
+            } else if app.filters.is_active(Tab::Nodes) {
+                inner.line(
+                    1,
+                    0,
+                    vec![Seg::new(
+                        "Под фильтр ничего не подошло: Esc — сбросить",
+                        Tone::Yellow,
+                        0,
+                    )],
+                );
             } else {
-                ("Под фильтр ничего не подошло: Esc — сбросить", Tone::Yellow)
-            };
-            inner.line(1, 0, vec![Seg::new(text, tone, 0)]);
+                inner.line(
+                    1,
+                    0,
+                    vec![Seg::new(
+                        "В подписках нет узлов: обновите их клавишей u",
+                        Tone::Dim,
+                        0,
+                    )],
+                );
+            }
         } else {
             let cols = columns(&shown, &speed, width, app.names, sub_title);
             for (x, col_width, by) in draw_titles(&mut inner, 1, &cols, sort, descending) {
@@ -683,6 +771,9 @@ fn nodes_title(app: &App) -> Vec<Seg> {
             2,
         ));
     }
+    if let Some(summary) = app.filters.summary() {
+        segs.push(Seg::new(summary, Tone::Dim, 2));
+    }
     segs
 }
 
@@ -695,7 +786,7 @@ fn node_window(canvas: &mut Canvas<'_>, app: &mut App, y0: usize, room: usize) {
     canvas.clear_rect(x, y, width, height);
     // Таблица под окном не принимает нажатий, кнопки окна остаются.
     app.hits.clear();
-    node_details(canvas, app, x, y, width, height);
+    node_details(canvas, app, x, y, width, height, true);
 }
 
 /// Подробности выбранного узла в рамке по заданному прямоугольнику: справа от таблицы или
@@ -707,6 +798,7 @@ fn node_details(
     y: usize,
     width: usize,
     height: usize,
+    focused: bool,
 ) {
     let Some(node) = app.current() else {
         return;
@@ -715,7 +807,11 @@ fn node_details(
     let lines = node_lines(node, app, speed, width.saturating_sub(4));
     let pin_width = display_width("[p] закрепить");
     let speed_width = display_width("[t] тест скорости");
-    let border = canvas.chrome();
+    let border = if focused {
+        canvas.active_frame()
+    } else {
+        canvas.chrome()
+    };
     let mut inner = canvas.boxed(
         x,
         y,
@@ -1118,7 +1214,8 @@ fn sort_of(kind: Kind) -> Option<SortBy> {
 }
 
 /// Подписка в списке и её подробности справа: как во вкладке «Настройки», пары «подпись —
-/// значение». От 90 колонок список и подробности рядом; ниже — друг под другом.
+/// значение». От 90 колонок список и подробности рядом; ниже — друг под другом, а Enter
+/// открывает подробности окном.
 pub(super) fn subscriptions(
     canvas: &mut Canvas<'_>,
     app: &mut App,
@@ -1134,30 +1231,62 @@ pub(super) fn subscriptions(
         .status
         .as_ref()
         .map_or(0, |status| status.subscriptions.len());
-    app.sub_cursor = app.sub_cursor.min(count.saturating_sub(1));
+    let wide = canvas.width >= SPLIT_MIN;
+    let list_rows = if wide {
+        room
+    } else {
+        // Пустому списку нужно место на подсказку первого запуска.
+        let rows = count.max(if count == 0 { 5 } else { 1 });
+        (rows + FRAME).min(room)
+    };
+    let inner_rows = list_rows.saturating_sub(FRAME);
+    app.keep_sub_visible(inner_rows);
     let selected = app.sub_cursor;
-    if canvas.width >= SPLIT_MIN {
+    if wide {
         let left = canvas.width * 55 / 100;
-        let found = sub_list(canvas, app, (0, top, left, room), selected, zone);
+        let focused = !app.details;
+        let found = sub_list(canvas, app, (0, top, left, room), selected, focused, zone);
         app.hits.extend(found);
         let details = (left, top, canvas.width - left, room);
-        sub_details(canvas, app, details, selected, zone);
+        sub_details(canvas, app, details, selected, app.details, zone);
     } else {
-        let list_rows = (count.max(1) + FRAME).min(room);
         let found = sub_list(
             canvas,
             app,
             (0, top, canvas.width, list_rows),
             selected,
+            !app.details,
             zone,
         );
         app.hits.extend(found);
-        let panel_top = top + list_rows;
-        if end > panel_top + FRAME {
-            let details = (0, panel_top, canvas.width, end - panel_top);
-            sub_details(canvas, app, details, selected, zone);
+        if app.details {
+            sub_window(canvas, app, top, room, selected, zone);
+        } else {
+            let panel_top = top + list_rows;
+            if end > panel_top + FRAME {
+                let details = (0, panel_top, canvas.width, end - panel_top);
+                sub_details(canvas, app, details, selected, false, zone);
+            }
         }
     }
+}
+
+/// Подробности подписки окном на узком экране: прокручиваются стрелками, Esc закрывает.
+fn sub_window(
+    canvas: &mut Canvas<'_>,
+    app: &mut App,
+    y0: usize,
+    room: usize,
+    selected: usize,
+    zone: &TimeZone,
+) {
+    let height = if room > 6 { room - 2 } else { room };
+    let width = canvas.width.saturating_sub(4).min(WINDOW_MAX);
+    let x = (canvas.width - width) / 2;
+    let y = y0 + (room - height) / 2;
+    canvas.clear_rect(x, y, width, height);
+    app.hits.clear();
+    sub_details(canvas, app, (x, y, width, height), selected, true, zone);
 }
 
 /// Список подписок: имя слева, состояние одним словом цветом и число живых узлов справа;
@@ -1167,6 +1296,7 @@ fn sub_list(
     app: &App,
     area: (usize, usize, usize, usize),
     selected: usize,
+    focused: bool,
     zone: &TimeZone,
 ) -> Vec<Hit> {
     let (x, y, width, height) = area;
@@ -1174,15 +1304,20 @@ fn sub_list(
         Some(status) => &status.subscriptions,
         None => &[],
     };
-    let border = canvas.active_frame();
-    let title = subscription_title(subs.len());
+    let border = if focused {
+        canvas.active_frame()
+    } else {
+        canvas.chrome()
+    };
+    let title = subscription_title(selected, subs.len());
     let inner_rows = height.saturating_sub(FRAME);
-    if selected < inner_rows && !subs.is_empty() {
+    let offset = app.sub_offset.min(subs.len().saturating_sub(inner_rows));
+    if selected >= offset && selected < offset + inner_rows && !subs.is_empty() {
         let blank = " ".repeat(width.saturating_sub(2));
         let style = canvas.selected();
         canvas.put_style(
             x + 1,
-            y + 1 + selected,
+            y + 1 + selected - offset,
             &blank,
             width.saturating_sub(2),
             style,
@@ -1190,12 +1325,13 @@ fn sub_list(
     }
     let mut inner = canvas.boxed(x, y, width, height, title, border);
     if subs.is_empty() {
-        inner.line(0, 0, vec![Seg::new("подписок нет", Tone::Dim, 0)]);
+        draw_setup(&mut inner, 0, app, Tone::Plain);
         return Vec::new();
     }
     let inner_width = inner.width;
-    let rows: Vec<(&SubscriptionStatus, String, (String, Tone))> = subs
+    let rows: Vec<(&SubscriptionStatus, String, String, Tone)> = subs
         .iter()
+        .skip(offset)
         .take(inner_rows)
         .map(|sub| {
             let alive = app
@@ -1204,24 +1340,26 @@ fn sub_list(
                 .filter(|node| node.subscription == sub.name && node.status == NodeStatus::Alive)
                 .count();
             let value = format!("узлов {alive}/{}", sub.nodes);
-            (sub, value, list_status(sub, app.now, zone))
+            let (status, tone) = list_status(sub, app.now, zone);
+            (sub, value, status, tone)
         })
         .collect();
     let value_width = rows
         .iter()
-        .map(|(_, value, _)| display_width(value))
+        .map(|(_, value, _, _)| display_width(value))
         .max()
         .unwrap_or(0);
     let status_width = rows
         .iter()
-        .map(|(_, _, (status, _))| display_width(status))
+        .map(|(_, _, status, _)| display_width(status))
         .max()
         .unwrap_or(0);
     // Состояние стоит колонкой левее чисел узлов; если на имя не остаётся места, его нет.
     let status_x = inner_width.saturating_sub(value_width + GAP + status_width);
     let show_status = status_x >= SUB_LIST_NAME_MIN + GAP;
     let mut found = Vec::new();
-    for (index, (sub, value, (status, status_tone))) in rows.iter().enumerate() {
+    for (row, (sub, value, status, status_tone)) in rows.iter().enumerate() {
+        let index = offset + row;
         let is_selected = index == selected;
         let row_width = display_width(value);
         let value_x = inner_width.saturating_sub(row_width);
@@ -1244,12 +1382,12 @@ fn sub_list(
                 inner.style(*status_tone),
             )
         };
-        inner.put_style(0, index, &name, name_room, name_style);
+        inner.put_style(0, row, &name, name_room, name_style);
         if show_status {
-            inner.put_style(status_x, index, status, status_width, status_style);
+            inner.put_style(status_x, row, status, status_width, status_style);
         }
-        inner.put_style(value_x, index, value, row_width, value_style);
-        found.push(Hit::new(x, y + 1 + index, width, Target::SubRow(index)));
+        inner.put_style(value_x, row, value, row_width, value_style);
+        found.push(Hit::new(x, y + 1 + row, width, Target::SubRow(index)));
     }
     found
 }
@@ -1266,23 +1404,15 @@ fn list_status(sub: &SubscriptionStatus, now: u64, zone: &TimeZone) -> (String, 
     }
 }
 
-/// Подробности выбранной подписки: пары «подпись — значение», затем объявление провайдера
-/// и ошибка. Полный текст ошибки — когда открыт (Enter). `area` — x, y, ширина и высота.
-fn sub_details(
-    canvas: &mut Canvas<'_>,
+/// Строки подробностей подписки: пары «подпись — значение», объявление провайдера и
+/// ошибка целиком, если она открыта.
+fn sub_detail_lines(
     app: &App,
-    area: (usize, usize, usize, usize),
-    selected: usize,
+    sub: &SubscriptionStatus,
     zone: &TimeZone,
-) {
-    let (x, y, width, height) = area;
-    let Some(sub) = app
-        .status
-        .as_ref()
-        .and_then(|status| status.subscriptions.get(selected))
-    else {
-        return;
-    };
+    inner_width: usize,
+    full_error: bool,
+) -> Vec<Vec<Seg>> {
     let now = app.now;
     let alive = app
         .nodes
@@ -1320,44 +1450,125 @@ fn sub_details(
         None => "ещё не получена".to_owned(),
     };
     let (phrase, phrase_tone) = sub_phrase(sub, now, zone);
-    let border = canvas.chrome();
-    let title = vec![Seg::new(format!("Подписка «{}»", sub.name), Tone::Bold, 0)];
-    let mut inner = canvas.boxed(x, y, width, height, title, border);
-    let inner_width = inner.width;
     let emulation = format!("{} · {}", sub.app, sub.platform);
     let cut = sub.cut.to_string();
     let alive_text = format!("{alive} из {}", sub.nodes);
-    let mut row = 0;
-    row += detail(&mut inner, row, "Провайдер", &provider, Tone::Plain);
-    row += detail(&mut inner, row, "Эмуляция", &emulation, Tone::Dim);
-    row += detail(&mut inner, row, "Трафик", &traffic, traffic_tone);
-    row += detail(&mut inner, row, "Срок", &expiry, expiry_tone);
-    row += detail(&mut inner, row, "Обновление", &interval, Tone::Plain);
-    row += detail(&mut inner, row, "Обновлена", &updated, Tone::Plain);
-    row += detail(&mut inner, row, "Узлов живых", &alive_text, Tone::Plain);
-    row += detail(&mut inner, row, "Отсечено масками", &cut, Tone::Plain);
-    row += detail(&mut inner, row, "Ссылка", &sub.url, Tone::Dim);
-    row += detail(&mut inner, row, "Состояние", &phrase, phrase_tone);
-    let mut rest: Vec<Vec<Seg>> = match &sub.announce {
-        Some(announce) => announce_lines(&display_name(announce, app.names), inner_width),
-        None => Vec::new(),
-    };
+    let mut lines: Vec<Vec<Seg>> = Vec::new();
+    lines.extend(detail_lines(
+        "Провайдер",
+        &provider,
+        Tone::Plain,
+        inner_width,
+    ));
+    lines.extend(detail_lines("Эмуляция", &emulation, Tone::Dim, inner_width));
+    lines.extend(detail_lines("Трафик", &traffic, traffic_tone, inner_width));
+    lines.extend(detail_lines("Срок", &expiry, expiry_tone, inner_width));
+    lines.extend(detail_lines(
+        "Обновление",
+        &interval,
+        Tone::Plain,
+        inner_width,
+    ));
+    lines.extend(detail_lines(
+        "Обновлена",
+        &updated,
+        Tone::Plain,
+        inner_width,
+    ));
+    lines.extend(detail_lines(
+        "Узлов живых",
+        &alive_text,
+        Tone::Plain,
+        inner_width,
+    ));
+    lines.extend(detail_lines(
+        "Отсечено масками",
+        &cut,
+        Tone::Plain,
+        inner_width,
+    ));
+    lines.extend(detail_lines("Ссылка", &sub.url, Tone::Dim, inner_width));
+    lines.extend(detail_lines("Состояние", &phrase, phrase_tone, inner_width));
+    if let Some(announce) = &sub.announce {
+        lines.extend(announce_lines(
+            &display_name(announce, app.names),
+            inner_width,
+        ));
+    }
     match &sub.last_error {
-        Some(error) if app.details => {
-            rest.push(vec![Seg::new("Ошибка полностью:", Tone::Red, 0)]);
-            for line in wrap(error, inner_width, 4) {
-                rest.push(vec![Seg::new(line, Tone::Red, 0)]);
+        Some(error) if full_error => {
+            lines.push(vec![Seg::new("Ошибка полностью:", Tone::Red, 0)]);
+            for line in wrap(error, inner_width, usize::MAX) {
+                lines.push(vec![Seg::new(line, Tone::Red, 0)]);
             }
         }
-        Some(_) => rest.push(vec![Seg::new(
+        Some(_) => lines.push(vec![Seg::new(
             "Ошибка при обновлении: Enter покажет текст полностью",
             Tone::Red,
             0,
         )]),
-        None => rest.push(vec![Seg::new("Ошибок нет", Tone::Dim, 0)]),
+        None => lines.push(vec![Seg::new("Ошибок нет", Tone::Dim, 0)]),
     }
-    for (offset, segs) in rest.into_iter().enumerate() {
-        inner.line(row + offset, 0, segs);
+    lines
+}
+
+/// Подробности выбранной подписки: пары «подпись — значение», затем объявление провайдера
+/// и ошибка. Полный текст ошибки — когда открыт (Enter) и прокручивается без предела.
+fn sub_details(
+    canvas: &mut Canvas<'_>,
+    app: &mut App,
+    area: (usize, usize, usize, usize),
+    selected: usize,
+    active: bool,
+    zone: &TimeZone,
+) {
+    let (x, y, width, height) = area;
+    let Some(sub) = app
+        .status
+        .as_ref()
+        .and_then(|status| status.subscriptions.get(selected))
+    else {
+        return;
+    };
+    let title = vec![Seg::new(format!("Подписка «{}»", sub.name), Tone::Bold, 0)];
+    let lines = sub_detail_lines(app, sub, zone, width.saturating_sub(4), app.details);
+    let border = if active {
+        canvas.active_frame()
+    } else {
+        canvas.chrome()
+    };
+    let mut inner = canvas.boxed(x, y, width, height, title, border);
+    let mut offset = if active { app.sub_details_offset } else { 0 };
+    scroll_plain(&mut inner, lines, &mut offset);
+    if active {
+        app.sub_details_offset = offset;
+    }
+}
+
+/// Строки подробностей подписки: подпись и значение, длинное значение переносится под
+/// себя с тем же отступом.
+fn detail_lines(label: &str, value: &str, tone: Tone, width: usize) -> Vec<Vec<Seg>> {
+    let room = width.saturating_sub(LABEL).max(1);
+    value_parts(value, room)
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let lead = if index == 0 {
+                pad(label, LABEL)
+            } else {
+                " ".repeat(LABEL)
+            };
+            vec![Seg::new(lead, Tone::Dim, 0), Seg::new(part, tone, 0)]
+        })
+        .collect()
+}
+
+/// Выводит строки с прокруткой: смещение ужимается до конца текста.
+fn scroll_plain(inner: &mut Canvas<'_>, lines: Vec<Vec<Seg>>, offset: &mut usize) {
+    let rows = inner.height;
+    *offset = (*offset).min(lines.len().saturating_sub(rows));
+    for (row, segs) in lines.into_iter().skip(*offset).take(rows).enumerate() {
+        inner.line(row, 0, segs);
     }
 }
 
@@ -1388,12 +1599,12 @@ pub(super) fn journal(
     if is_utc(zone) {
         title.push(Seg::new("время UTC", Tone::Dim, 1));
     }
-    if app.journal_warnings {
+    if app.filters.warnings {
         title.push(Seg::new("только предупреждения", Tone::Header, 0));
     }
     let mut inner = canvas.framed(top, room, title);
     if lines.is_empty() {
-        let text = if app.journal_warnings {
+        let text = if app.filters.warnings {
             "предупреждений нет"
         } else {
             "пока пусто"
@@ -1638,6 +1849,19 @@ fn settings_details(
         inner.line(row, 0, vec![Seg::new(line, Tone::Plain, 0)]);
         row += 1;
     }
+    if let SettingsState::Failed(error) = &app.settings_state {
+        row += 1;
+        for line in wrap(&format!("Ошибка загрузки: {error}"), inner_width, 3) {
+            inner.line(row, 0, vec![Seg::new(line, Tone::Red, 0)]);
+            row += 1;
+        }
+        inner.line(
+            row,
+            0,
+            vec![Seg::new("r — повторить запрос", Tone::Yellow, 0)],
+        );
+        row += 1;
+    }
     row += 1;
     let (value, tone) = list_value(setting, &shown);
     row += detail(&mut inner, row, "Сейчас", &value, tone);
@@ -1652,7 +1876,8 @@ fn settings_details(
     row += detail(&mut inner, row, "В файле", in_file, Tone::Plain);
     row += 1;
     if app.input == InputMode::Field {
-        let text = format!("[{}█]", app.field);
+        let edit = app.field.display(inner_width.saturating_sub(2));
+        let text = format!("[{edit}]");
         row += detail(&mut inner, row, "Новое значение", &text, Tone::Bold);
         inner.line(row, 0, vec![Seg::new(FIELD_HINT, Tone::Dim, 0)]);
         row += 1;
@@ -1762,13 +1987,22 @@ fn settings_text(canvas: &mut Canvas<'_>, app: &App, top: usize) {
         .as_ref()
         .filter(|(index, _)| *index == app.setting_cursor)
         .map(|(_, text)| text.clone());
-    let (first, first_tone) = match error {
-        Some(text) => (text, Tone::Red),
-        None => (setting.hint().to_owned(), Tone::Dim),
+    let (first, first_tone) = match &app.settings_state {
+        SettingsState::Failed(error) => (
+            format!("Ошибка загрузки: {error} · r — повторить"),
+            Tone::Red,
+        ),
+        _ => match error {
+            Some(text) => (text, Tone::Red),
+            None => (setting.hint().to_owned(), Tone::Dim),
+        },
     };
     let (action, action_tone) = if app.input == InputMode::Field {
         (
-            format!("Новое значение: [{}█] · {FIELD_HINT}", app.field),
+            format!(
+                "Новое значение: [{}] · {FIELD_HINT}",
+                app.field.display(canvas.width.saturating_sub(30))
+            ),
             Tone::Bold,
         )
     } else {
