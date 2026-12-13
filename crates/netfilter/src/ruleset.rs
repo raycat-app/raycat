@@ -25,8 +25,12 @@ const ALWAYS_DIRECT: [Cidr; 4] = [
 ///   заново выбирает маршрут и отправляет пакет на loopback;
 /// * `prerouting` — отдаёт помеченные пакеты прозрачному сокету xray (TPROXY); для
 ///   шлюза локальной сети сама метит пакеты устройств;
-/// * `input` и `forward` (только для локальной сети) — не пускают устройства
-///   напрямую к порту xray и не пересылают их наружу;
+/// * `input` (только для локальной сети) — не пускает устройства напрямую к порту
+///   xray;
+/// * `forward` (при kill switch или с локальной сетью) — при kill switch не
+///   выпускает пересылаемый трафик (bridge-контейнеры, ВМ, чужие netns) наружу,
+///   кроме ответов на входящие соединения и приватных сетей; без kill switch с
+///   локальной сетью не пересылает IPv6 устройств;
 /// * `guard` (есть при kill switch или без перехвата IPv6) — не выпускает наружу
 ///   то, что не попало в перехват.
 ///
@@ -69,8 +73,13 @@ pub fn ruleset(rules: &Rules) -> Result<String> {
     if let Some(lan) = &parts.lan {
         push(0, String::new());
         input_chain(&mut push, &parts, lan);
+    }
+    // Без kill switch и без локальной сети пересылка остаётся как была: forward
+    // не нужен. В Docker это значит, что bridge-контейнеры идут наружу напрямую,
+    // мимо VPN; им нужен network_mode: service:raycat или отдельный sidecar.
+    if parts.lan.is_some() || rules.kill_switch {
         push(0, String::new());
-        forward_chain(&mut push, &parts, lan, rules.kill_switch);
+        forward_chain(&mut push, &parts, parts.lan.as_ref(), rules.kill_switch);
     }
     if rules.kill_switch || !rules.intercept_ipv6 {
         push(0, String::new());
@@ -284,12 +293,18 @@ fn input_chain(push: Push, parts: &Parts, lan: &LanParts) {
     push(1, "}".to_owned());
 }
 
-/// Перехваченный трафик устройств до `forward` не доходит. Сюда попадает то, что
-/// перехват не затрагивает (ICMP, другие протоколы, IPv6), и пересылка
-/// на приватные адреса, например в сети Docker.
-fn forward_chain(push: Push, parts: &Parts, lan: &LanParts, kill_switch: bool) {
+/// Пересылаемый трафик не идёт через xray: TPROXY для forward не ставится.
+/// При kill switch наружу выпускаются только ответы на входящие соединения
+/// (опубликованные порты и проброс) и назначения из приватных сетей (Docker,
+/// локальная сеть); остальное отбрасывается, даже если на хосте включён
+/// `ip_forward`. Без kill switch с локальной сетью пересылка IPv4 остаётся как
+/// была, а IPv6 устройств отбрасывается: он не перехватывается.
+///
+/// В Docker правила действуют только в пространстве имён контейнера raycat;
+/// обычные bridge-контейнеры в него не попадают, им нужен
+/// `network_mode: service:raycat` или отдельный VPN-sidecar.
+fn forward_chain(push: Push, parts: &Parts, lan: Option<&LanParts>, kill_switch: bool) {
     let Parts { v4, v6, .. } = parts;
-    let interface = &lan.interface;
     push(1, "chain forward {".to_owned());
     push(
         2,
@@ -297,26 +312,33 @@ fn forward_chain(push: Push, parts: &Parts, lan: &LanParts, kill_switch: bool) {
     );
     push(
         2,
-        "# приватные сети и подсети устройств: пересылка как обычно".to_owned(),
+        "# ответы на входящие соединения: опубликованные порты и проброс".to_owned(),
     );
-    if kill_switch {
-        push(2, format!("iifname \"{interface}\" ip daddr {v4} return"));
-    }
-    push(2, format!("iifname \"{interface}\" ip6 daddr {v6} return"));
+    push(2, "ct direction reply return".to_owned());
+    push(
+        2,
+        "# приватные сети (Docker, локальная сеть), multicast и broadcast: пересылка как обычно"
+            .to_owned(),
+    );
+    push(2, format!("ip daddr {v4} return"));
+    push(2, format!("ip6 daddr {v6} return"));
     if kill_switch {
         push(
             2,
-            "# kill switch: всё остальное от устройств наружу не пересылается, \
+            "# kill switch: остальное, что пересылается, наружу не идёт, \
              даже если на хосте включён ip_forward"
                 .to_owned(),
         );
-        push(2, format!("iifname \"{interface}\" drop"));
-    } else {
+        push(2, "drop".to_owned());
+    } else if let Some(lan) = lan {
         push(
             2,
             "# IPv6 не перехватывается, наружу его не выпускаем".to_owned(),
         );
-        push(2, format!("iifname \"{interface}\" meta nfproto ipv6 drop"));
+        push(
+            2,
+            format!("iifname \"{}\" meta nfproto ipv6 drop", lan.interface),
+        );
     }
     push(1, "}".to_owned());
 }
@@ -555,14 +577,17 @@ mod tests {
     }
 
     #[test]
-    fn without_lan_there_are_no_lan_chains() {
-        let text = ruleset(&Rules {
-            kill_switch: true,
-            ..Rules::default()
-        })
-        .unwrap();
-        for chain in ["chain input", "chain forward", "iifname"] {
-            assert!(!text.contains(chain), "{chain}");
+    fn without_lan_there_are_no_lan_chains_but_the_kill_switch_still_forwards() {
+        for kill_switch in [false, true] {
+            let text = ruleset(&Rules {
+                kill_switch,
+                ..Rules::default()
+            })
+            .unwrap();
+            for chain in ["chain input", "iifname"] {
+                assert!(!text.contains(chain), "{chain}");
+            }
+            assert_eq!(text.contains("chain forward"), kill_switch);
         }
     }
 
@@ -627,14 +652,30 @@ mod tests {
     }
 
     #[test]
+    fn the_kill_switch_closes_forwarding_even_without_lan() {
+        let lines = lines_of(&Rules {
+            kill_switch: true,
+            ..Rules::default()
+        });
+        let body = chain(&lines, "forward");
+        assert_eq!(body.last().map(String::as_str), Some("drop"));
+        assert!(body.iter().any(|line| line == "ct direction reply return"));
+        assert!(
+            body.iter()
+                .any(|line| line.starts_with("ip daddr {") && line.ends_with(" return"))
+        );
+        assert!(
+            body.iter()
+                .any(|line| line.starts_with("ip6 daddr {") && line.ends_with(" return"))
+        );
+    }
+
+    #[test]
     fn the_kill_switch_stops_forwarding_from_devices() {
         let lines = lines_of(&lan_rules(true));
         let body = chain(&lines, "forward");
-        assert_eq!(body.last().unwrap(), "iifname \"eth1\" drop");
-        assert!(
-            body.iter()
-                .any(|line| line.starts_with("iifname \"eth1\" ip daddr {"))
-        );
+        assert_eq!(body.last().map(String::as_str), Some("drop"));
+        assert!(body.iter().any(|line| line.starts_with("ip daddr {")));
     }
 
     #[test]
@@ -642,9 +683,10 @@ mod tests {
         let lines = lines_of(&lan_rules(false));
         let body = chain(&lines, "forward");
         assert_eq!(
-            body.last().unwrap(),
-            "iifname \"eth1\" meta nfproto ipv6 drop"
+            body.last().map(String::as_str),
+            Some("iifname \"eth1\" meta nfproto ipv6 drop")
         );
-        assert!(!body.iter().any(|line| line.ends_with("eth1\" drop")));
+        assert!(!body.iter().any(|line| *line == "drop"));
+        assert!(body.iter().any(|line| line == "ct direction reply return"));
     }
 }

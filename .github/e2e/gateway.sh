@@ -27,6 +27,7 @@ fi
 
 gateway=raycat-e2e-gateway
 app=raycat-e2e-app
+sidecar=raycat-e2e-sidecar
 holder=raycat-e2e-holder
 gw2=raycat-e2e-gw2
 gw3=raycat-e2e-gw3
@@ -119,6 +120,11 @@ in_list() {
 # Подстановка процесса, а не конвейер: ранний выход grep не должен ронять pipefail.
 log_has() { grep -q -- "$2" <(docker logs "$1" 2>&1); }
 rule_present() { grep -q 7263 <("$@" ip -4 rule show); }
+# Пересылка закрыта: в forward есть завершающий drop.
+forward_present() {
+  gateway_run nft list chain inet raycat forward 2>/dev/null |
+    grep -Eq '^[[:space:]]+drop$'
+}
 # Неготовность raycat health — ненулевой код; для скрипта важен только текст ответа.
 health_says() { local out; out=$(gateway_run raycat health 2>&1 || true); grep -q -- "$1" <<<"$out"; }
 
@@ -169,6 +175,15 @@ if [ "$mode" = hung ]; then
   exit 0
 fi
 
+echo "== обычный bridge-контейнер: правила шлюза его не видят (ограничение)"
+# Своё сетевое пространство имён: трафик пересылает ядро хоста, а не шлюз. Это
+# ограничение из README; fail-closed для forward проверяется в netfilter.sh.
+direct_seen=$(docker exec "$sidecar" wget -q -T 5 -O - "$canary") ||
+  fail "bridge-контейнер не смог проверить прямое обращение"
+[ "$direct_seen" = 11.30.0.60 ] ||
+  fail "$canary ответил адресом $direct_seen, ожидался адрес bridge-контейнера 11.30.0.60"
+echo "  $canary: bridge-контейнер пришёл с адреса $direct_seen, мимо VPN"
+
 echo "== жёсткие настройки и готовность: read_only, HEALTHCHECK, raycat health, CLI внутри контейнера"
 [ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$gateway")" = true ] || fail "корень шлюза не только для чтения"
 if gateway_run sh -c 'touch /probe' 2>/dev/null; then
@@ -201,6 +216,8 @@ app_run sh -c 'ip -6 route show default' | grep -q '^default ' ||
 table=$(gateway_run nft list table inet raycat)
 # IPv6 не перехватывается и с kill switch попадает под завершающий reject цепочки guard.
 grep -Eq '^[[:space:]]+reject$' <<<"$table" || fail "в таблице нет завершающего reject"
+# Kill switch без локальной сети: пересылка закрыта завершающим drop цепочки forward.
+grep -Eq '^[[:space:]]+drop$' <<<"$table" || fail "в таблице нет завершающего drop forward"
 # canary в той же сети отвечает по IPv6; если guard пропустит, ответ будет виден.
 canary6=http://[2001:db8:11:30::50]/
 panel_seen=$("${compose[@]}" exec -T panel python -c "import urllib.request; print(urllib.request.urlopen('$canary6', timeout=4).read().decode().strip())") ||
@@ -222,6 +239,14 @@ if [ "$mode" != main ]; then
   wait_for "правило маршрутизации вернулось" 50 rule_present docker exec "$gateway"
   log_has "$gateway" "правила перехвата пропали" || fail "в журнале нет предупреждения о пропаже правил"
   log_has "$gateway" "правила перехвата восстановлены" || fail "в журнале нет строки о восстановлении"
+  expect_via_node "$site" "${nodes_inet[@]}"
+
+  echo "== пропавшая forward-цепочка возвращается"
+  gateway_run nft delete chain inet raycat forward
+  if forward_present; then
+    fail "forward-цепочка не удалилась"
+  fi
+  wait_for "forward-цепочка вернулась" 50 forward_present
   expect_via_node "$site" "${nodes_inet[@]}"
 fi
 if [ "$mode" = guard ]; then

@@ -82,6 +82,9 @@ volumes:
   raycat-tui:
 ```
 
+> [!WARNING]
+> A container on an ordinary bridge network (the default `network_mode`) does not go through the VPN: in Docker with the default networking shown above, raycat's rules do not see it. With `kill_switch = true`, the raycat service on the host blocks such forwarded traffic instead of routing it through the tunnel, so when run as a service, bridge containers lose internet access. This is deliberate: fail-closed is better than a leak. The supported path for containers is `network_mode: service:raycat` or a separate VPN sidecar.
+
 ```sh
 docker compose up -d
 docker compose exec raycat raycat tui
@@ -109,7 +112,7 @@ sudo raycat tui
 </table>
 
 > [!IMPORTANT]
-> The killswitch applies in `gateway` mode: without the tunnel, traffic and DNS queries do not leave. In `proxy` mode, programs that do not use the proxy connect directly.
+> The killswitch applies in `gateway` mode: without the tunnel, traffic and DNS queries do not leave. Forwarded traffic from bridge containers, VMs and other network namespaces does not go through the VPN; when raycat runs as a host service, the killswitch blocks it. Containers need `network_mode: service:raycat` or a separate VPN sidecar. In `proxy` mode, programs that do not use the proxy connect directly.
 
 Builds are available for x86_64, arm64 and armv7, including Raspberry Pi.
 

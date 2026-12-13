@@ -2,7 +2,9 @@
 # e2e правил перехвата на настоящем ядре. Сначала два сетевых пространства, соединённых
 # veth: в «клиенте» стоят правила, «сервер» изображает интернет и приватную сеть.
 # Роль xray играет прозрачный сервер netfilter_peer.py. Затем три пространства для
-# шлюза локальной сети: устройство, маршрутизатор с правилами и интернет.
+# шлюза локальной сети: устройство, маршрутизатор с правилами и интернет. В конце —
+# kill switch без локальной сети: пересылка наружу закрыта, ответы и приватные сети
+# проходят.
 #
 #   cargo build --example ctl -p raycat-netfilter && bash .github/e2e/netfilter.sh
 #
@@ -478,6 +480,22 @@ in_lrouter "$ctl" remove "${lan_flags[@]}"
 [ "$(lan_rule_count)" = 0 ] || fail "после remove осталось правило ip rule"
 expect_reply in_lclient "srv 203.0.113.1:8080" tcp 203.0.113.1 8080
 lan_streams "правила сняты"
+
+echo "== kill switch без локальной сети: пересылка наружу закрыта, ответы и приватные сети проходят"
+serve in_lclient tcp --bind 10.88.0.10 --port 9200 --label fwd
+wait_listening in_lclient t 9200
+in_lrouter "$ctl" install --kill-switch
+[ -z "$(in_lrouter nft list chain inet raycat forward | grep -E '^[[:space:]]+drop$')" ] &&
+  fail "в цепочке forward нет завершающего drop"
+lan_no_leaks "tcp 203.0.113.1 8080" "udp 203.0.113.1 9090"
+expect_reply in_lclient "srv 10.99.9.9:8080" tcp 10.99.9.9 8080
+# Ответ на входящее соединение через маршрутизатор: начальный пакет идёт в приватную
+# сеть, обратный — на публичный адрес, и его пропускает только ct direction reply.
+expect_reply in_lserver "fwd 10.88.0.10:9200" tcp 10.88.0.10 9200
+echo "  публичные назначения отброшены, приватные и ответы прошли"
+in_lrouter "$ctl" remove --kill-switch
+[ -z "$(in_lrouter nft list ruleset)" ] || fail "после remove остались правила nft"
+[ "$(lan_rule_count)" = 0 ] || fail "после remove осталось правило ip rule"
 }
 
 client_suite >"$work/client-suite.out" 2>&1 &

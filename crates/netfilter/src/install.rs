@@ -188,7 +188,8 @@ fn tokens(line: &str) -> Vec<String> {
 }
 
 /// Совпадает ли содержимое таблицы с тем, что ставит [`install`]. Проверяются
-/// ключевые цепочки и правила, без которых перехват или kill switch не работают.
+/// ключевые цепочки и правила, без которых перехват, kill switch или запрет
+/// пересылки не работают.
 fn table_matches(text: &str, rules: &Rules) -> bool {
     let table = TableContent::parse(text);
     let Some(output) = table.chain("output") else {
@@ -222,7 +223,7 @@ fn table_matches(text: &str, rules: &Rules) -> bool {
     {
         return false;
     }
-    lan_matches(&table, rules)
+    forward_matches(&table, rules) && lan_matches(&table, rules)
 }
 
 fn guard_matches(chain: &[Vec<String>], rules: &Rules) -> bool {
@@ -237,22 +238,71 @@ fn guard_matches(chain: &[Vec<String>], rules: &Rules) -> bool {
             || contains_run(last, &["meta", "nfproto", "ipv6", "reject"]))
 }
 
-fn lan_matches(table: &TableContent, rules: &Rules) -> bool {
+/// Пересылка: при kill switch обязательна цепочка `forward` с ответами на
+/// входящие соединения, приватными назначениями и завершающим `drop`. С
+/// локальной сетью без kill switch она обязана завершаться отбрасыванием IPv6
+/// устройств. Без того и другого `forward` быть не должно.
+fn forward_matches(table: &TableContent, rules: &Rules) -> bool {
+    let Some(chain) = table.chain("forward") else {
+        return !rules.kill_switch && rules.lan.is_none();
+    };
+    if !chain_has(
+        chain,
+        &["type", "filter", "hook", "forward", "priority", "filter"],
+    ) || !chain_has(chain, &["ct", "direction", "reply", "return"])
+        || !returns_to(chain, "ip")
+        || !returns_to(chain, "ip6")
+    {
+        return false;
+    }
+    if rules.kill_switch {
+        return ends_with_drop(chain);
+    }
     let Some(lan) = &rules.lan else {
-        return table.chain("input").is_none() && table.chain("forward").is_none();
+        return false;
     };
     let interface = format!("\"{}\"", lan.interface);
-    let input = table.chain("input");
-    let forward = table.chain("forward");
-    input.is_some_and(|chain| {
+    chain.last().is_some_and(|tokens| {
+        contains_run(
+            tokens,
+            &[
+                "iifname",
+                interface.as_str(),
+                "meta",
+                "nfproto",
+                "ipv6",
+                "drop",
+            ],
+        )
+    })
+}
+
+/// Есть ли правило вида `ip daddr … return` или `ip6 daddr … return`.
+fn returns_to(chain: &[Vec<String>], family: &str) -> bool {
+    chain.iter().any(|tokens| {
+        tokens.first().is_some_and(|token| token.as_str() == family)
+            && tokens.get(1).is_some_and(|token| token.as_str() == "daddr")
+            && tokens
+                .last()
+                .is_some_and(|token| token.as_str() == "return")
+    })
+}
+
+fn ends_with_drop(chain: &[Vec<String>]) -> bool {
+    chain
+        .last()
+        .is_some_and(|tokens| tokens.len() == 1 && tokens[0].as_str() == "drop")
+}
+
+fn lan_matches(table: &TableContent, rules: &Rules) -> bool {
+    let Some(lan) = &rules.lan else {
+        return table.chain("input").is_none();
+    };
+    let interface = format!("\"{}\"", lan.interface);
+    table.chain("input").is_some_and(|chain| {
         chain_has(
             chain,
             &["type", "filter", "hook", "input", "priority", "filter"],
-        ) && chain_has(chain, &["iifname", interface.as_str()])
-    }) && forward.is_some_and(|chain| {
-        chain_has(
-            chain,
-            &["type", "filter", "hook", "forward", "priority", "filter"],
         ) && chain_has(chain, &["iifname", interface.as_str()])
     })
 }
@@ -993,6 +1043,97 @@ mod tests {
         healthy_with(line, false)
     }
 
+    fn healthy_table(table: String) -> impl Fn(&str) -> Output {
+        move |line| {
+            if line == "nft list table inet raycat" {
+                ok(&table)
+            } else {
+                healthy(line)
+            }
+        }
+    }
+
+    /// Дополняет эталонную таблицу цепочками перед закрывающей скобкой.
+    fn table_with(ipv6: bool, extra: &str) -> String {
+        let base = table(ipv6);
+        let Some(without_close) = base.strip_suffix("}\n") else {
+            return base;
+        };
+        format!("{without_close}{extra}}}\n")
+    }
+
+    const FORWARD: &str = "\tchain forward {\n\
+        \t\ttype filter hook forward priority filter; policy accept;\n\
+        \t\tct direction reply return\n\
+        \t\tip daddr { 10.0.0.0/8 } return\n\
+        \t\tip6 daddr { fc00::/7 } return\n\
+        \t\tdrop\n\
+        \t}\n";
+
+    const INPUT: &str = "\tchain input {\n\
+        \t\ttype filter hook input priority filter; policy accept;\n\
+        \t\tiifname \"eth1\" meta nfproto ipv4 fib daddr type local meta l4proto { tcp, udp } th dport 12345 drop\n\
+        \t}\n";
+
+    fn lan_rules() -> Rules {
+        Rules {
+            lan: Some(crate::rules::Lan {
+                interface: "eth1".to_owned(),
+                subnets: vec!["10.77.0.0/24".parse().unwrap()],
+            }),
+            ..Rules::default()
+        }
+    }
+
+    #[test]
+    fn the_kill_switch_needs_a_forward_chain_with_a_terminal_drop() {
+        let rules = Rules {
+            kill_switch: true,
+            ..Rules::default()
+        };
+        let text = table_with(false, FORWARD);
+        assert!(installed_with(&Fake::new(healthy_table(text)), &rules));
+        assert!(!installed_with(
+            &Fake::new(healthy_table(table(false))),
+            &rules
+        ));
+        for broken in [
+            FORWARD.replace("\t\tdrop\n", ""),
+            FORWARD.replace("\t\tct direction reply return\n", ""),
+            FORWARD.replace("\t\tip daddr { 10.0.0.0/8 } return\n", ""),
+            FORWARD.replace("\t\tip6 daddr { fc00::/7 } return\n", ""),
+        ] {
+            let text = table_with(false, &broken);
+            assert!(
+                !installed_with(&Fake::new(healthy_table(text.clone())), &rules),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_forward_chain_is_not_required_without_the_kill_switch_or_lan() {
+        let fake = Fake::new(healthy_table(table(false)));
+        assert!(installed_with(&fake, &Rules::default()));
+        assert!(!table_matches(
+            &table_with(false, FORWARD),
+            &Rules::default()
+        ));
+    }
+
+    #[test]
+    fn lan_without_the_kill_switch_still_needs_the_ipv6_forward_drop() {
+        let rules = lan_rules();
+        let lan_drop = FORWARD.replace(
+            "\t\tdrop\n",
+            "\t\tiifname \"eth1\" meta nfproto ipv6 drop\n",
+        );
+        let text = table_with(false, &format!("{INPUT}{lan_drop}"));
+        assert!(installed_with(&Fake::new(healthy_table(text)), &rules));
+        let wrong = table_with(false, &format!("{INPUT}{FORWARD}"));
+        assert!(!installed_with(&Fake::new(healthy_table(wrong)), &rules));
+    }
+
     #[test]
     fn a_complete_installation_is_recognised() {
         let fake = Fake::new(healthy);
@@ -1112,7 +1253,8 @@ mod tests {
             kill_switch: true,
             ..Rules::default()
         };
-        let text = table(false).replace("reject with icmpv6 port-unreachable", "reject");
+        let text =
+            table_with(false, FORWARD).replace("reject with icmpv6 port-unreachable", "reject");
         assert!(table_matches(&text, &rules));
         assert!(!table_matches(&text.replace("\t\treject\n", ""), &rules));
     }
