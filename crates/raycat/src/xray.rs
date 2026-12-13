@@ -380,9 +380,14 @@ mod tests {
     #[tokio::test]
     async fn a_missing_binary_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let mut process = Process::new(dir.path().join("absent"), config(dir.path()), 1024 * 1024);
+        let mut process = Process::new(
+            dir.path().join("absent"),
+            config(dir.path()),
+            1024 * 1024,
+            dir.path().join("xray-api.sock"),
+        );
 
-        let text = format!("{:#}", process.start().unwrap_err());
+        let text = format!("{:#}", process.start().await.unwrap_err());
 
         assert!(text.contains("не удалось запустить xray"), "{text}");
         assert!(process.pid().is_none());
@@ -393,9 +398,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(dir.path(), "xray", "exit 0");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
-        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
+        let mut process = Process::new(
+            bin,
+            config(dir.path()),
+            1024 * 1024,
+            dir.path().join("xray-api.sock"),
+        );
 
-        let text = format!("{:#}", process.start().unwrap_err());
+        let text = format!("{:#}", process.start().await.unwrap_err());
 
         assert!(text.contains("не удалось запустить xray"), "{text}");
         assert!(process.pid().is_none());
@@ -409,8 +419,13 @@ mod tests {
             "xray",
             "env > \"${0%/*}/env.new\"\nmv \"${0%/*}/env.new\" \"${0%/*}/env.txt\"\nexec sleep 30",
         );
-        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
-        process.start().unwrap();
+        let mut process = Process::new(
+            bin,
+            config(dir.path()),
+            1024 * 1024,
+            dir.path().join("xray-api.sock"),
+        );
+        process.start().await.unwrap();
 
         let path = dir.path().join("env.txt");
         // Скрипт пишет env во временный файл и переименовывает его: иначе тест
@@ -461,8 +476,13 @@ mod tests {
                 ready.display()
             ),
         );
-        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
-        process.start().unwrap();
+        let mut process = Process::new(
+            bin,
+            config(dir.path()),
+            1024 * 1024,
+            dir.path().join("xray-api.sock"),
+        );
+        process.start().await.unwrap();
         for _ in 0..100 {
             if ready.exists() {
                 break;
@@ -486,8 +506,13 @@ mod tests {
     async fn a_clean_exit_reports_the_status() {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(dir.path(), "xray", "sleep 0.2\nexit 3");
-        let mut process = Process::new(bin, config(dir.path()), 1024 * 1024);
-        process.start().unwrap();
+        let mut process = Process::new(
+            bin,
+            config(dir.path()),
+            1024 * 1024,
+            dir.path().join("xray-api.sock"),
+        );
+        process.start().await.unwrap();
 
         let exit = process.exited().await;
 
