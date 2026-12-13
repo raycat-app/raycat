@@ -231,7 +231,7 @@ impl Daemon {
         if let Some(api) = &self.xray_api {
             return Some(api.clone());
         }
-        match XrayApi::connect(self.api_port, API_TIMEOUT).await {
+        match XrayApi::connect(self.api_socket.clone(), API_TIMEOUT).await {
             Ok(api) => {
                 self.shared.set_xray(Some(api.clone()));
                 self.xray_api = Some(api.clone());

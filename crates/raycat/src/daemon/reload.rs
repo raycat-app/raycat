@@ -465,7 +465,7 @@ impl Daemon {
         let plan = plan::compile_config(
             config,
             &inputs,
-            self.api_port,
+            &self.api_socket,
             self.speedtest.clone(),
             self.tcp_congestion.as_deref(),
         )

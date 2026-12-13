@@ -24,9 +24,17 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Каталог для сокета API: xray создаёт рядом ещё и `.lock`.
+fn socket_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("raycat-xray-api-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 // Узлы указывают на закрытые порты loopback: соединение отклоняется сразу,
 // проверка observatory заканчивается ошибкой без ожидания и без сети.
-fn config(api_port: u16) -> Value {
+fn config(api_socket: &Path) -> Value {
     let node = |tag: &str| {
         json!({
             "tag": tag,
@@ -42,8 +50,8 @@ fn config(api_port: u16) -> Value {
         "log": {"loglevel": "warning"},
         "api": {
             "tag": "api",
-            "listen": format!("127.0.0.1:{api_port}"),
-            "services": ["HandlerService", "RoutingService", "ObservatoryService", "StatsService"],
+            "listen": api_socket.to_str().unwrap(),
+            "services": ["RoutingService", "ObservatoryService", "StatsService"],
         },
         "stats": {},
         "policy": {"system": {"statsOutboundUplink": true, "statsOutboundDownlink": true}},
@@ -75,11 +83,14 @@ struct RunningXray {
 }
 
 impl RunningXray {
-    fn start(binary: &Path, api_port: u16) -> Self {
-        let dir = std::env::temp_dir().join(format!("raycat-xray-api-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn start(binary: &Path, api_socket: &Path) -> Self {
+        let dir = api_socket.parent().unwrap().to_path_buf();
         let path = dir.join("config.json");
-        std::fs::write(&path, serde_json::to_vec_pretty(&config(api_port)).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&config(api_socket)).unwrap(),
+        )
+        .unwrap();
 
         let child = Command::new(binary)
             .args(["run", "-c"])
@@ -111,13 +122,13 @@ fn xray_binary() -> Option<PathBuf> {
     )
 }
 
-async fn connect(xray: &mut RunningXray, api_port: u16) -> XrayApi {
+async fn connect(xray: &mut RunningXray, socket: &Path) -> XrayApi {
     let started = Instant::now();
     loop {
         if let Some(status) = xray.child.try_wait().unwrap() {
             panic!("xray завершился при запуске: {status}");
         }
-        match XrayApi::connect(api_port, Duration::from_secs(2)).await {
+        match XrayApi::connect(socket.to_path_buf(), Duration::from_secs(2)).await {
             Ok(api) => return api,
             Err(error) if started.elapsed() > STARTUP_TIMEOUT => {
                 panic!("API xray не поднялось за {STARTUP_TIMEOUT:?}: {error}")
@@ -195,28 +206,31 @@ async fn client_works_against_real_xray() {
         eprintln!("XRAY_BIN не задан, проверка с настоящим xray пропущена");
         return;
     };
-    let api_port = free_port();
-    let mut xray = RunningXray::start(&binary, api_port);
+    let dir = socket_dir("real");
+    let socket = dir.join("xray-api.sock");
+    let mut xray = RunningXray::start(&binary, &socket);
 
-    let api = connect(&mut xray, api_port).await;
+    let api = connect(&mut xray, &socket).await;
     check_pinning(&api).await;
     check_health(&api).await;
     check_traffic(&api).await;
 }
 
 #[tokio::test]
-async fn closed_port_is_reported_in_russian() {
-    let port = free_port();
+async fn a_missing_socket_is_reported_in_russian() {
+    let dir = socket_dir("closed");
+    let socket = dir.join("xray-api.sock");
 
-    let error = XrayApi::connect(port, Duration::from_secs(2))
+    let error = XrayApi::connect(socket.clone(), Duration::from_secs(2))
         .await
         .unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(matches!(error, ApiError::Unreachable { .. }), "{error:?}");
     assert!(
         error
             .to_string()
-            .starts_with(&format!("API xray не отвечает на 127.0.0.1:{port}")),
+            .starts_with(&format!("API xray не отвечает на {}", socket.display())),
         "{error}"
     );
 }

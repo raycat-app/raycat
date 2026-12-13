@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Как приложения попадают в xray.
@@ -81,8 +82,9 @@ pub struct Settings {
     pub mode: Mode,
     pub dns: DnsSettings,
     pub probe: ProbeSettings,
-    /// Порт API xray; слушается только `127.0.0.1`.
-    pub api_port: u16,
+    /// Путь Unix-сокета API xray. Xray считает `api.listen`, начинающийся с `/`,
+    /// Unix-сокетом; каталог должен существовать к моменту запуска.
+    pub api_socket: PathBuf,
     /// Служебный вход `speedtest-in` для теста скорости. `None` — входа нет.
     pub speedtest: Option<SpeedtestInbound>,
     /// Алгоритм управления перегрузкой для TCP-соединений к узлам. Компилятор не
@@ -138,12 +140,12 @@ pub struct Subnet {
 
 impl Settings {
     /// Настройки по умолчанию для DNS и проверки узлов; настроек производительности нет.
-    pub fn new(mode: Mode, api_port: u16) -> Self {
+    pub fn new(mode: Mode, api_socket: PathBuf) -> Self {
         Self {
             mode,
             dns: DnsSettings::default(),
             probe: ProbeSettings::default(),
-            api_port,
+            api_socket,
             speedtest: None,
             tcp_congestion: None,
             xhttp_connections: None,

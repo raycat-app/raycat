@@ -1,6 +1,7 @@
 //! Узлы подписок и настройки → конфиг xray.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use raycat_config::{Config, Mode, ProxyAuth, Subscription};
@@ -511,7 +512,7 @@ pub(crate) struct Plan {
 pub(crate) fn compile_config(
     config: &Config,
     inputs: &[(&Subscription, &[Node], Option<&Routing>)],
-    api_port: u16,
+    api_socket: &Path,
     speedtest: SpeedtestInbound,
     tcp_congestion: Option<&str>,
 ) -> Result<Plan> {
@@ -535,7 +536,7 @@ pub(crate) fn compile_config(
             }
             None => (None, Vec::new()),
         };
-    let mut settings = Settings::new(mode, api_port);
+    let mut settings = Settings::new(mode, api_socket.to_path_buf());
     settings.speedtest = Some(speedtest);
     settings.dns.resolvers.clone_from(&config.dns.resolvers);
     settings.probe.url.clone_from(&config.selection.check_url);
@@ -563,6 +564,7 @@ mod tests {
     use super::*;
 
     const LINKS: &[u8] = b"ss://aes-128-gcm:secret@203.0.113.5:8388#One\nss://aes-128-gcm:secret@203.0.113.6:8388#Two\n";
+    const API_SOCKET: &str = "/run/raycat/xray-api.sock";
 
     fn config(mode: &str, subscription_extra: &str) -> Config {
         let text = format!(
@@ -581,7 +583,7 @@ mod tests {
         compile_config(
             config,
             &[(&config.subscriptions[0], nodes, None)],
-            10_085,
+            Path::new(API_SOCKET),
             crate::speedtest::test_inbound(),
             None,
         )
@@ -703,7 +705,11 @@ mod tests {
         let plan = plan(&config, &nodes()).unwrap();
         assert_eq!((plan.nodes, plan.skipped), (2, 0));
         let json: serde_json::Value = serde_json::from_slice(&plan.json).unwrap();
-        assert_eq!(json["api"]["listen"], "127.0.0.1:10085");
+        assert_eq!(json["api"]["listen"], "/run/raycat/xray-api.sock");
+        assert_eq!(
+            json["api"]["services"],
+            serde_json::json!(["RoutingService", "ObservatoryService", "StatsService"])
+        );
         assert_eq!(json["inbounds"][0]["port"], 7891);
         assert_eq!(json["inbounds"][0]["listen"], "127.0.0.1");
         let tags = outbound_tags(&plan);
@@ -754,7 +760,7 @@ mod tests {
         let plan = compile_config(
             &config,
             &inputs,
-            10_085,
+            Path::new(API_SOCKET),
             crate::speedtest::test_inbound(),
             None,
         )
@@ -783,7 +789,7 @@ mod tests {
         let plan = compile_config(
             config,
             &[(&config.subscriptions[0], nodes.as_slice(), None)],
-            10_085,
+            Path::new(API_SOCKET),
             crate::speedtest::test_inbound(),
             tcp_congestion,
         )
@@ -930,7 +936,7 @@ mod tests {
         let plan = compile_config(
             config,
             &[(&config.subscriptions[0], nodes.as_slice(), Some(&routing))],
-            10_085,
+            Path::new(API_SOCKET),
             crate::speedtest::test_inbound(),
             None,
         )

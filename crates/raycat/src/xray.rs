@@ -1,5 +1,8 @@
 //! Процесс xray: запуск, вывод в лог, остановка.
 
+use std::fs;
+use std::io;
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -16,6 +19,11 @@ use crate::util::sanitize;
 const PASSED_ENV: [&str; 4] = ["PATH", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const CHECK_TAIL_LINES: usize = 20;
+/// Сколько ждать сокет API xray после запуска и с каким режимом его оставлять.
+/// Umask в Docker может быть 0022, поэтому права выставляются явно.
+const API_SOCKET_WAIT: Duration = Duration::from_secs(5);
+const API_SOCKET_POLL: Duration = Duration::from_millis(20);
+const API_SOCKET_MODE: u32 = 0o600;
 
 pub(crate) struct Exit {
     pub(crate) status: String,
@@ -31,15 +39,23 @@ pub(crate) struct Process {
     bin: PathBuf,
     config: PathBuf,
     memory_limit: u64,
+    /// Unix-сокет API: переживает падение xray, поэтому перед запуском он удаляется.
+    api_socket: PathBuf,
     running: Option<Running>,
 }
 
 impl Process {
-    pub(crate) fn new(bin: PathBuf, config: PathBuf, memory_limit: u64) -> Self {
+    pub(crate) fn new(
+        bin: PathBuf,
+        config: PathBuf,
+        memory_limit: u64,
+        api_socket: PathBuf,
+    ) -> Self {
         Self {
             bin,
             config,
             memory_limit,
+            api_socket,
             running: None,
         }
     }
@@ -49,8 +65,11 @@ impl Process {
         self.running.as_ref().and_then(|running| running.child.id())
     }
 
-    /// `xray run -c <файл>`; должен вызываться внутри рантайма tokio.
-    pub(crate) fn start(&mut self) -> Result<()> {
+    /// `xray run -c <файл>`; должен вызываться внутри рантайма tokio. Перед запуском
+    /// удаляет сокет прошлого процесса, после запуска ждёт новый и ограничивает права.
+    pub(crate) async fn start(&mut self) -> Result<()> {
+        // stop() уже дождался прошлого процесса, поэтому живой сокет здесь не удаляется.
+        remove_stale_socket(&self.api_socket)?;
         let mut command = Command::new(&self.bin);
         command
             .arg("run")
@@ -80,7 +99,54 @@ impl Process {
             child,
             started: Instant::now(),
         });
+        self.secure_api_socket().await;
         Ok(())
+    }
+
+    /// Ждёт появления сокета API и оставляет на нём права 0600. Проверки идут через
+    /// tokio: цикл не блокирует остальные задачи демона.
+    async fn secure_api_socket(&self) {
+        let deadline = Instant::now() + API_SOCKET_WAIT;
+        loop {
+            match tokio::fs::symlink_metadata(&self.api_socket).await {
+                Ok(meta) if meta.file_type().is_socket() => break,
+                Ok(_) => {
+                    warn!(
+                        "{} существует и не является сокетом: права API xray не выставлены",
+                        self.api_socket.display()
+                    );
+                    return;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    warn!(
+                        "не удалось проверить сокет API {}: {error}",
+                        self.api_socket.display()
+                    );
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                warn!(
+                    "xray не создал сокет API {} за {} с",
+                    self.api_socket.display(),
+                    API_SOCKET_WAIT.as_secs()
+                );
+                return;
+            }
+            tokio::time::sleep(API_SOCKET_POLL).await;
+        }
+        if let Err(error) = tokio::fs::set_permissions(
+            &self.api_socket,
+            fs::Permissions::from_mode(API_SOCKET_MODE),
+        )
+        .await
+        {
+            warn!(
+                "не удалось ограничить права сокета API {}: {error}",
+                self.api_socket.display()
+            );
+        }
     }
 
     /// Ждёт завершения процесса; пока процесса нет, не завершается никогда.
@@ -124,6 +190,43 @@ impl Process {
         }
         info!("xray остановлен");
     }
+}
+
+/// Удаляет сокет, оставшийся от упавшего xray. Файл другого вида и ссылку не трогает:
+/// подменённый путь не должен уводить запись за пределы каталога.
+fn remove_stale_socket(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("не удалось проверить сокет API {}", path.display()));
+        }
+    };
+    if !meta.file_type().is_socket() {
+        bail!(
+            "{} уже существует и не является сокетом: удалите его вручную",
+            path.display()
+        );
+    }
+    // Живой сокет не трогаем: после падения демона xray может ещё завершаться.
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => bail!(
+            "на {} уже слушает другой процесс: дождитесь его остановки или удалите сокет вручную",
+            path.display()
+        ),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("не удалось проверить сокет API {}", path.display()));
+        }
+    }
+    fs::remove_file(path)
+        .with_context(|| format!("не удалось удалить старый сокет API {}", path.display()))
 }
 
 fn pass_environment(mut set: impl FnMut(&str, std::ffi::OsString)) {
@@ -253,7 +356,78 @@ pub(crate) fn test_config(bin: &Path, config: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    use crate::testing::TempDir;
+
     use super::*;
+
+    #[test]
+    fn a_stale_socket_is_removed() {
+        let temp = TempDir::new("xray-stale-socket");
+        let path = temp.path().join("xray-api.sock");
+        drop(UnixListener::bind(&path).unwrap());
+
+        remove_stale_socket(&path).unwrap();
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_live_socket_is_not_removed() {
+        let temp = TempDir::new("xray-live-socket");
+        let path = temp.path().join("xray-api.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+
+        let error = remove_stale_socket(&path).unwrap_err();
+
+        assert!(error.to_string().contains("уже слушает"), "{error}");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_regular_file_or_symlink_is_not_removed() {
+        let temp = TempDir::new("xray-foreign-file");
+        let file = temp.path().join("xray-api.sock");
+        fs::write(&file, "not a socket").unwrap();
+        let error = remove_stale_socket(&file).unwrap_err();
+        assert!(error.to_string().contains("не является сокетом"), "{error}");
+        assert!(file.exists());
+
+        let target = temp.path().join("target");
+        fs::write(&target, "target").unwrap();
+        let link = temp.path().join("link.sock");
+        symlink(&target, &link).unwrap();
+        let error = remove_stale_socket(&link).unwrap_err();
+        assert!(error.to_string().contains("не является сокетом"), "{error}");
+        assert!(link.exists());
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn a_missing_socket_is_nothing_to_remove() {
+        let temp = TempDir::new("xray-no-socket");
+        assert!(remove_stale_socket(&temp.path().join("xray-api.sock")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_api_socket_gets_private_permissions() {
+        let temp = TempDir::new("xray-socket-mode");
+        let socket = temp.path().join("xray-api.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let process = Process::new(
+            PathBuf::from("/bin/false"),
+            temp.path().join("xray.json"),
+            0,
+            socket.clone(),
+        );
+
+        process.secure_api_socket().await;
+
+        let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, API_SOCKET_MODE);
+    }
 
     #[test]
     fn timestamps_are_stripped() {

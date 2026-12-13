@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tonic::transport::{Channel, Endpoint};
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Code, Status};
+use tower::service_fn;
 
 use crate::error::{ApiError, describe};
 use crate::pb::xray::app::router::command::routing_service_client::RoutingServiceClient;
@@ -49,29 +52,36 @@ pub struct OutboundTraffic {
     pub downlink: u64,
 }
 
-/// Клиент API xray на `127.0.0.1`.
+/// Клиент API xray на Unix-сокете рядом с демоном.
 #[derive(Debug, Clone)]
 pub struct XrayApi {
     channel: Channel,
-    addr: SocketAddr,
+    socket: PathBuf,
 }
 
 impl XrayApi {
-    /// Подключается к API на `127.0.0.1:port`. `timeout` действует и на
-    /// подключение, и на каждый запрос.
-    pub async fn connect(port: u16, timeout: Duration) -> Result<Self, ApiError> {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let unreachable = |reason: String| ApiError::Unreachable { addr, reason };
+    /// Подключается к Unix-сокету API. `timeout` действует и на подключение, и на
+    /// каждый запрос.
+    pub async fn connect(socket: PathBuf, timeout: Duration) -> Result<Self, ApiError> {
+        let unreachable = |reason: String| ApiError::Unreachable {
+            socket: socket.clone(),
+            reason,
+        };
 
-        let endpoint = Endpoint::from_shared(format!("http://{addr}"))
-            .map_err(|error| unreachable(describe(&error)))?
+        // Адрес нужен tonic только для схемы и authority: соединение даёт коннектор.
+        let endpoint = Endpoint::from_static("http://localhost")
             .connect_timeout(timeout)
             .timeout(timeout);
-        let channel = tokio::time::timeout(timeout, endpoint.connect())
+        let connect_socket = socket.clone();
+        let connector = service_fn(move |_: Uri| {
+            let path = connect_socket.clone();
+            async move { UnixStream::connect(&path).await.map(TokioIo::new) }
+        });
+        let channel = tokio::time::timeout(timeout, endpoint.connect_with_connector(connector))
             .await
             .map_err(|_| unreachable("тайм-аут подключения".into()))?
             .map_err(|error| unreachable(describe(&error)))?;
-        Ok(Self { channel, addr })
+        Ok(Self { channel, socket })
     }
 
     /// Состояние всех узлов, за которыми следит observatory, по тегам. Узла нет
@@ -159,7 +169,7 @@ impl XrayApi {
         match status.code() {
             // Тайм-аут запроса tonic сообщает кодом Cancelled.
             Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled => ApiError::Unreachable {
-                addr: self.addr,
+                socket: self.socket.clone(),
                 reason: status.message().to_owned(),
             },
             code => ApiError::Request {
