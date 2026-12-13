@@ -15,11 +15,21 @@ const MAX_RESOLV_CONF: u64 = 64 * 1024;
 /// пространства контейнера, там их перехватывают правила. Docker отмечает случай
 /// комментарием: `# ExtServers: [host(192.168.0.1)]` и `# ExtServers: [1.1.1.1]`.
 pub fn docker_dns_via_host(resolv_conf: &str) -> Option<String> {
-    let servers = resolv_conf
+    if let Some(servers) = resolv_conf
         .lines()
-        .find_map(|line| line.strip_prefix("# ExtServers:"))?
-        .trim();
-    servers.contains("host(").then(|| sanitize(servers))
+        .find_map(|line| line.strip_prefix("# ExtServers:"))
+        .map(str::trim)
+    {
+        return servers.contains("host(").then(|| sanitize(servers));
+    }
+    // Docker без комментария ExtServers всё равно использует встроенный резолвер
+    // 127.0.0.11, но откуда он берёт upstream, неизвестно. Считаем это утечкой:
+    // лучше отказаться стартовать, чем пропустить DNS мимо туннеля.
+    let embedded = resolv_conf.lines().any(|line| {
+        line.strip_prefix("nameserver ")
+            .is_some_and(|server| server.trim() == "127.0.0.11")
+    });
+    embedded.then(|| "встроенный DNS Docker без явного upstream".to_owned())
 }
 
 /// Предупреждение об утечке DNS для содержимого `resolv_conf`, если она есть.
@@ -74,6 +84,8 @@ mod tests {
         assert_eq!(docker_dns_via_host(legacy), None);
         assert_eq!(docker_dns_via_host("nameserver 1.1.1.1\n"), None);
         assert_eq!(docker_dns_via_host(""), None);
+        let no_marker = "nameserver 127.0.0.11\noptions ndots:0\n";
+        assert!(docker_dns_via_host(no_marker).is_some());
     }
 
     #[test]
