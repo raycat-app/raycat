@@ -699,7 +699,7 @@ pub(crate) fn reloaded(reloaded: &Reloaded) -> String {
     lines.join("\n")
 }
 
-const RESTART_HINT: &str = "Перезапуск: sudo systemctl restart raycat, \
+pub(crate) const RESTART_HINT: &str = "Перезапуск: sudo systemctl restart raycat, \
     в Docker — docker compose restart в каталоге с compose.yml";
 
 /// Текст события без времени и его тон. Весь текст, включая имена узлов, проходит ту же

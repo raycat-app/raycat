@@ -258,7 +258,7 @@ pub struct Reloaded {
     pub changed: bool,
     /// Конфиг xray изменился: xray перезапустится.
     pub xray_restart: bool,
-    /// Ключи, которые действуют только после `raycat restart`; демон держит старые значения.
+    /// Ключи, которые действуют только после перезапуска raycat; демон держит старые значения.
     pub restart_required: Vec<String>,
 }
 

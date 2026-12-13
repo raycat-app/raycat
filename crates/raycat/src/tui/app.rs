@@ -1664,7 +1664,7 @@ impl App {
         if node.excluded && remove.is_none() {
             self.notify(
                 Tone::Yellow,
-                "Маска исключения не найдена: откройте «Настройки» (5) и проверьте deny",
+                "Маска исключения не найдена: откройте «Подписки» (3), клавиша m, и проверьте deny",
                 NOTICE_SECS,
             );
             return None;
@@ -2238,7 +2238,10 @@ impl App {
         }
         if !reloaded.restart_required.is_empty() {
             let keys = reloaded.restart_required.join(", ");
-            text = format!("{text}; для этого нужен raycat restart: {keys}");
+            text = format!(
+                "{text}; после перезапуска: {keys}. {}",
+                render::RESTART_HINT
+            );
             tone = Tone::Yellow;
         }
         self.push_log(tone, &text);
@@ -3372,6 +3375,19 @@ mod tests {
     }
 
     #[test]
+    fn x_on_an_excluded_node_without_a_mask_points_to_the_subscriptions_tab() {
+        let mut app = nodes_app(sample());
+        app.nodes[0].excluded = true;
+        app.refilter();
+        assert_eq!(press(&mut app, KeyCode::Char('x')), None);
+        assert!(app.exclude.is_none());
+        assert_eq!(
+            app.notice.as_ref().unwrap().text,
+            "Маска исключения не найдена: откройте «Подписки» (3), клавиша m, и проверьте deny"
+        );
+    }
+
+    #[test]
     fn e_hides_the_excluded_nodes() {
         let mut app = nodes_app(sample());
         app.nodes[1].excluded = true;
@@ -3647,7 +3663,16 @@ mod tests {
             notice.text
         );
         assert!(notice.text.contains("связь прервалась"), "{}", notice.text);
-        assert!(notice.text.contains("mode.listen"), "{}", notice.text);
+        assert!(
+            notice.text.contains("после перезапуска: mode.listen"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains("sudo systemctl restart raycat"),
+            "{}",
+            notice.text
+        );
         assert_eq!(notice.tone, Tone::Yellow);
     }
 

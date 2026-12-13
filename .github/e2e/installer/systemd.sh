@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# e2e службы systemd на хосте с systemd (нужен sudo, nftables и python3): установка
-# установщиком, проверка юнита, песочница с привилегиями шлюза, настоящий xray под
-# песочницей, повторный запуск без перезапуска, обновление, падение, удаление.
+# РАЗРУШИТЕЛЬНЫЙ e2e службы systemd: ставит и удаляет raycat в /usr/local, /usr/libexec,
+# /etc и /var/lib, управляет службой и её настройками. Запускайте только на одноразовом
+# хосте, в контейнере или VM.
 #
-#   bash .github/e2e/installer/systemd.sh <выпуск 0.9.0> <выпуск 0.9.1> [порог systemd-analyze security]
+#   CI=true bash .github/e2e/installer/systemd.sh <выпуск 0.9.0> <выпуск 0.9.1> [порог]
+#   RAYCAT_E2E_DESTRUCTIVE=1 bash .github/e2e/installer/systemd.sh <выпуск 0.9.0> <выпуск 0.9.1>
+#
+# Нужны sudo, nftables и python3. В GitHub Actions переменная CI=true уже задана; вне CI
+# разрушительные действия разрешает только RAYCAT_E2E_DESTRUCTIVE=1. Скрипт отказывается
+# работать, если raycat уже установлен или служба активна. Настройки и состояние перед
+# тестом сохраняются, а после — возвращаются на место.
 #
 # Выпуски собирает release.sh. Узел, сайт и панель те же, что в e2e прокси:
 # адреса на lo нужны, потому что xray не ходит напрямую к зарезервированным диапазонам.
@@ -24,12 +30,60 @@ password=e2e-password
 installer="$root/deploy/install.sh"
 caps_gateway=0000000000001400
 
-work=$(mktemp -d)
-pids=()
-
 fail() {
   echo "ПРОВАЛ: $*" >&2
   exit 1
+}
+
+if [ "${RAYCAT_E2E_DESTRUCTIVE:-}" != 1 ] && [ "${CI:-}" != true ]; then
+  fail "скрипт разрушительный: запускайте только на одноразовом хосте. Подтвердите RAYCAT_E2E_DESTRUCTIVE=1 (в CI достаточно CI=true)"
+fi
+command -v systemctl >/dev/null 2>&1 || fail "нужен systemd: команда systemctl не найдена"
+if systemctl is-active --quiet raycat 2>/dev/null; then
+  fail "служба raycat уже работает: остановите её и удалите прежнюю установку"
+fi
+if systemctl is-enabled --quiet raycat 2>/dev/null; then
+  fail "служба raycat уже включена: удалите прежнюю установку"
+fi
+for path in /etc/systemd/system/raycat.service /etc/systemd/system/raycat-probe.service \
+  /usr/local/bin/raycat /usr/libexec/raycat/xray; do
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    fail "уже установлен $path: нужен одноразовый хост без raycat"
+  fi
+done
+
+work=$(mktemp -d)
+backup=$work/backup
+mkdir -p "$backup"
+pids=()
+changed=
+
+install_from() {
+  local release=$1
+  shift
+  sudo env "RAYCAT_INSTALL_FROM=$release" sh "$installer" "$@" 2>&1
+}
+
+backup_path() {
+  local path=$1 name=$2
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    sudo cp -a "$path" "$backup/$name" || fail "не удалось сохранить $path"
+  fi
+}
+
+restore_path() {
+  local path=$1 name=$2
+  if [ -e "$backup/$name" ] || [ -L "$backup/$name" ]; then
+    sudo rm -rf "$path"
+    sudo cp -a "$backup/$name" "$path"
+  elif [ -n "$changed" ]; then
+    sudo rm -rf "$path"
+  fi
+}
+
+restore_paths() {
+  restore_path /etc/raycat etc-raycat
+  restore_path /var/lib/raycat state
 }
 
 cleanup() {
@@ -44,12 +98,21 @@ cleanup() {
     echo "::endgroup::"
   fi
   sudo systemctl stop raycat raycat-probe 2>/dev/null
+  sudo rm -f /etc/systemd/system/raycat-probe.service /opt/raycat-probe.sh
+  sudo systemctl daemon-reload 2>/dev/null
+  if [ -n "$changed" ]; then
+    install_from "$release1" --uninstall --purge >/dev/null 2>&1
+  fi
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
   wait 2>/dev/null
+  restore_paths
   rm -rf "$work"
   exit "$status"
 }
 trap cleanup EXIT
+
+backup_path /etc/raycat etc-raycat
+backup_path /var/lib/raycat state
 
 wait_for() {
   local what=$1
@@ -62,12 +125,6 @@ wait_for() {
     sleep 1
   done
   fail "не дождались: $what"
-}
-
-install_from() {
-  local release=$1
-  shift
-  sudo env "RAYCAT_INSTALL_FROM=$release" sh "$installer" "$@" 2>&1
 }
 
 main_pid() { systemctl show raycat --property MainPID --value; }
@@ -88,6 +145,7 @@ grep -q 'raycat.service' <<<"$out" || fail "в плане нет юнита: $ou
 [ ! -e /etc/systemd/system/raycat.service ] || fail "--dry-run поставил юнит"
 
 echo "== установка: юнит на месте, служба включена, но не запущена"
+changed=1
 out=$(install_from "$release1") || fail "установка не удалась: $out"
 grep -q 'пока не запущена' <<<"$out" || fail "нет подсказки про запуск: $out"
 cmp /etc/systemd/system/raycat.service "$root/deploy/raycat.service" || fail "юнит отличается от deploy/raycat.service"
@@ -103,7 +161,7 @@ for property in MemoryDenyWriteExecute=yes NoNewPrivileges=yes ProtectSystem=str
     fail "свойство ${property%%=*} не ${property#*=}"
 done
 
-echo "== песочница: привилегии шлюза хватает, остального нет"
+echo "== песочница: привилегии шлюза хватает, /etc закрыт, настройки открыты"
 cat >"$work/probe.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -123,6 +181,8 @@ ip -4 route add local 0.0.0.0/0 dev lo table 7999
 ip -4 route flush table 7999
 python3 -c 'import socket; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x52430000); s.setsockopt(socket.SOL_IP, socket.IP_TRANSPARENT, 1)'
 if touch /etc/raycat-probe 2>/dev/null; then echo "запись в /etc разрешена"; exit 1; fi
+if ! touch /etc/raycat/probe-write 2>/dev/null; then echo "запись в /etc/raycat запрещена"; exit 1; fi
+rm -f /etc/raycat/probe-write
 if [ -n "$(ls -A /home 2>/dev/null)" ]; then echo "/home виден"; exit 1; fi
 if cat /proc/sys/net/ipv4/ip_forward 2>/dev/null >/proc/sys/net/ipv4/ip_forward; then echo "sysctl доступен для записи"; exit 1; fi
 echo "песочница в порядке"
@@ -199,6 +259,15 @@ xpid=$(xray_pid)
 [ "$(sudo stat -c %a /run/raycat/raycat.sock)" = 600 ] || fail "права сокета не 0600"
 [ "$(sudo stat -c %a /var/lib/raycat)" = 700 ] || fail "права каталога состояния не 0700"
 sudo raycat check >/dev/null || fail "raycat check под root не прошла"
+
+echo "== настройка из TUI сохраняется в /etc/raycat"
+out=$(sudo curl -fsS --max-time 5 --unix-socket /run/raycat/raycat.sock \
+  -X PATCH -H 'Content-Type: application/json' \
+  --data '{"changes":[{"table":"log","key":"level","value":"debug"}]}' \
+  http://localhost/v1/settings) || fail "PATCH /v1/settings не удался: $out"
+jq -e '.changed' <<<"$out" >/dev/null || fail "настройка не применилась: $out"
+sudo grep -q 'level = "debug"' /etc/raycat/config.toml ||
+  fail "настройка не сохранилась в /etc/raycat/config.toml"
 
 echo "== повторный запуск установщика не перезапускает службу"
 out=$(install_from "$release1") || fail "повторная установка не удалась: $out"

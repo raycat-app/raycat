@@ -62,9 +62,12 @@ services:
     restart: unless-stopped
     cap_add: [NET_ADMIN]
     dns: [1.1.1.1]
+    environment:
+      XDG_CONFIG_HOME: /root/.config   # куда TUI пишет tui.toml
     volumes:
       - ./raycat:/etc/raycat
       - raycat-state:/var/lib/raycat
+      - raycat-tui:/root/.config/raycat   # вид TUI: значки и скрытые узлы
 
   app:
     image: ваше-приложение
@@ -76,6 +79,7 @@ services:
 
 volumes:
   raycat-state:
+  raycat-tui:
 ```
 
 ```sh
@@ -115,22 +119,26 @@ sudo raycat tui
 
 `raycat tui` выводит состояние, узлы, подписки, журнал и настройки на одном экране и поддерживает мышь. Основные настройки изменяются прямо в интерфейсе.
 
+Вид интерфейса (значки стран и скрытые маски) хранится отдельно от настроек демона: `$XDG_CONFIG_HOME/raycat/tui.toml`, по умолчанию `~/.config/raycat/tui.toml`, при запуске через `sudo` — `/root/.config/raycat/tui.toml`. В Docker без отдельного тома этот файл теряется; том для него добавлен в пример `compose.yml`.
+
 <p align="center">
   <img src="assets/tui-nodes.png" alt="raycat tui: узлы" width="49%">
   <img src="assets/tui-settings.png" alt="raycat tui: настройки" width="49%">
 </p>
 
-Основные действия доступны и в интерфейсе, и из командной строки:
+Основные действия доступны и в интерфейсе, и из командной строки. Команды в таблице — для сервера: клиентские команды обращаются к сокету root, поэтому выполняйте их через `sudo`; в Docker — через `docker compose exec raycat …`.
 
 <table>
-<tr><th width="360">Действие</th><th width="300">В <code>raycat tui</code></th><th width="340">Команда</th></tr>
-<tr><td>Состояние туннеля и подписок</td><td>вкладка <kbd>1</kbd></td><td><code>raycat status</code></td></tr>
-<tr><td>Список узлов</td><td>вкладка <kbd>2</kbd></td><td><code>raycat nodes</code></td></tr>
-<tr><td>Закрепить узел</td><td><kbd>p</kbd></td><td><code>raycat use &lt;узел&gt;</code></td></tr>
-<tr><td>Вернуть автоматический выбор</td><td><kbd>a</kbd></td><td><code>raycat use auto</code></td></tr>
-<tr><td>Обновить подписки</td><td><kbd>u</kbd></td><td><code>raycat update</code></td></tr>
-<tr><td>Проверить скорость</td><td><kbd>s</kbd>, для выбранного узла <kbd>t</kbd></td><td><code>raycat speedtest</code></td></tr>
-<tr><td>Исключить узел из автовыбора</td><td><kbd>x</kbd></td><td>маска <code>deny</code> в файле настроек</td></tr>
+<tr><th width="360">Действие</th><th width="340">В <code>raycat tui</code></th><th width="320">Команда</th></tr>
+<tr><td>Состояние туннеля и подписок</td><td>вкладка <kbd>1</kbd> «Обзор»</td><td><code>raycat status</code></td></tr>
+<tr><td>Список узлов</td><td>вкладка <kbd>2</kbd> «Узлы»</td><td><code>raycat nodes</code></td></tr>
+<tr><td>Закрепить узел</td><td>вкладка <kbd>2</kbd> «Узлы», <kbd>p</kbd></td><td><code>raycat use &lt;узел&gt;</code></td></tr>
+<tr><td>Вернуть автоматический выбор</td><td><kbd>a</kbd> с любой вкладки</td><td><code>raycat use auto</code></td></tr>
+<tr><td>Обновить подписки</td><td><kbd>u</kbd> с любой вкладки</td><td><code>raycat update</code></td></tr>
+<tr><td>Проверить скорость</td><td>вкладка <kbd>1</kbd> «Обзор», <kbd>s</kbd>; для выбранного узла — вкладка <kbd>2</kbd> «Узлы», <kbd>t</kbd></td><td><code>raycat speedtest</code></td></tr>
+<tr><td>Фильтр узлов по подписке</td><td>вкладка <kbd>2</kbd> «Узлы», <kbd>s</kbd></td><td><code>raycat nodes --subscription &lt;имя&gt;</code></td></tr>
+<tr><td>Исключить узел из автовыбора</td><td>вкладка <kbd>2</kbd> «Узлы», <kbd>x</kbd></td><td>маска <code>deny</code> в настройках подписки</td></tr>
+<tr><td>Изменить маски подписки</td><td>вкладка <kbd>3</kbd> «Подписки», <kbd>m</kbd></td><td><code>allow</code>, <code>deny</code> и <code>priority</code> в файле настроек</td></tr>
 <tr><td>Изменить настройки</td><td>вкладка <kbd>5</kbd></td><td>файл настроек и <code>raycat reload</code></td></tr>
 <tr><td>Проверить файл настроек</td><td>—</td><td><code>raycat check</code></td></tr>
 </table>
@@ -228,7 +236,7 @@ lan = true
 
 <br>
 
-Выпуски выходят по двум каналам. `dev` собирается из каждого изменения, `stable` выпускается автоматически после выдержки сборки на канале dev. Обновления Xray-core и исправления уязвимостей выпускаются без выдержки. Для обновления установки на сервере повторите команду установки, настройки сохраняются. Удаление: `sudo sh install.sh --uninstall`.
+Выпуски выходят по двум каналам. `dev` собирается из каждого изменения, `stable` выпускается автоматически после выдержки сборки на канале dev. Обновления Xray-core и исправления уязвимостей выпускаются без выдержки. Для обновления установки на сервере повторите команду установки, настройки сохраняются. Удаление: `curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh -s -- --uninstall` (или скачайте `install.sh` и выполните `sudo sh install.sh --uninstall`).
 
 Архивы и образы подписаны аттестациями GitHub:
 
