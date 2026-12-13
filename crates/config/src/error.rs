@@ -40,6 +40,11 @@ pub enum Error {
         /// Процесс работает от root.
         root: bool,
     },
+    /// Файл настроек может изменить кто-то, кроме root: root-демон такой файл не читает.
+    Insecure {
+        path: PathBuf,
+        message: String,
+    },
     Parse(String),
     Invalid(Vec<Problem>),
 }
@@ -59,6 +64,13 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Self::Parse(message) => write!(f, "не удалось разобрать файл настроек: {message}"),
+            Self::Insecure { path, message } => {
+                write!(
+                    f,
+                    "небезопасный файл настроек {}: {message}",
+                    path.display()
+                )
+            }
             Self::Invalid(problems) => {
                 f.write_str("ошибки в настройках:")?;
                 for problem in problems {
@@ -74,7 +86,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Read { source, .. } => Some(source),
-            Self::Parse(_) | Self::Invalid(_) => None,
+            Self::Parse(_) | Self::Insecure { .. } | Self::Invalid(_) => None,
         }
     }
 }

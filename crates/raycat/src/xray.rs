@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -75,8 +75,10 @@ impl Process {
     }
 
     /// `xray run -c <файл>`; должен вызываться внутри рантайма tokio. Перед запуском
-    /// удаляет сокет прошлого процесса, после запуска ждёт новый и ограничивает права.
+    /// проверяет бинарник, удаляет сокет прошлого процесса, после запуска ждёт новый
+    /// сокет и ограничивает его права.
     pub(crate) async fn start(&mut self) -> Result<()> {
+        check_bin(&self.bin, crate::paths::is_root())?;
         // stop() уже дождался прошлого процесса, поэтому живой сокет здесь не удаляется.
         remove_stale_socket(&self.api_socket)?;
         let mut command = Command::new(&self.bin);
@@ -349,8 +351,86 @@ fn strip_timestamp(line: &str) -> &str {
     }
 }
 
+/// root-демон запускает файл из настроек, поэтому `xray.path` должен быть root-овым,
+/// исполняемым и лежать там, где другой пользователь не может его подменить. Для
+/// обычного пользователя проверок нет: он запускает свой файл от своего имени.
+pub(crate) fn check_bin(path: &Path, root: bool) -> Result<()> {
+    if !root {
+        return Ok(());
+    }
+    if !path.is_absolute() {
+        bail!("xray.path должен быть абсолютным путём: {}", path.display());
+    }
+    let target = fs::canonicalize(path)
+        .with_context(|| format!("не удалось прочитать xray.path {}", path.display()))?;
+    let meta = fs::metadata(&target)
+        .with_context(|| format!("не удалось прочитать xray.path {}", target.display()))?;
+    if !meta.is_file() {
+        bail!("xray.path {} не является обычным файлом", path.display());
+    }
+    if meta.permissions().mode() & 0o111 == 0 {
+        bail!("xray.path {} не исполняемый", path.display());
+    }
+    if let Some(message) = bin_mode_problem(path, meta.permissions().mode()) {
+        bail!("{message}");
+    }
+    if let Some(message) = bin_owner_problem(path, meta.uid()) {
+        bail!("{message}");
+    }
+    check_bin_dirs(&target)
+}
+
+/// Ни один каталог в пути к файлу не должен быть доступен на запись всем: иначе файл
+/// может подменить любой пользователь.
+fn check_bin_dirs(target: &Path) -> Result<()> {
+    for dir in target.ancestors().skip(1) {
+        let dir_meta = fs::metadata(dir)
+            .with_context(|| format!("не удалось прочитать каталог {}", dir.display()))?;
+        if let Some(message) = world_writable_problem(dir, dir_meta.permissions().mode()) {
+            bail!("{message}");
+        }
+    }
+    Ok(())
+}
+
+/// Файл xray, запускаемый от root, должен принадлежать root.
+fn bin_owner_problem(path: &Path, owner: u32) -> Option<String> {
+    (owner != 0).then(|| {
+        format!(
+            "xray.path {} принадлежит uid {owner}, а демон работает от root; передайте файл root: chown 0:0 {}",
+            path.display(),
+            path.display()
+        )
+    })
+}
+
+/// Исполняемый файл, доступный на запись группе или всем, может подменить любой
+/// пользователь — до запуска от root это недопустимо.
+fn bin_mode_problem(path: &Path, mode: u32) -> Option<String> {
+    (mode & 0o022 != 0).then(|| {
+        format!(
+            "xray.path {} доступен на запись группе или всем (права {:03o}); нужны права 0755",
+            path.display(),
+            mode & 0o777
+        )
+    })
+}
+
+/// Каталог, доступный на запись всем, позволяет подменить файл, даже если сам файл
+/// принадлежит root. Sticky bit (`/tmp`) от подмены чужого файла не спасает от создания
+/// рядом своего и подмены каталога целиком, поэтому такой путь тоже отклоняется.
+fn world_writable_problem(path: &Path, mode: u32) -> Option<String> {
+    (mode & 0o002 != 0).then(|| {
+        format!(
+            "каталог {} доступен на запись всем; xray.path от root не запускается из такого каталога",
+            path.display()
+        )
+    })
+}
+
 /// `xray run -test -c <файл>`: разбор конфига без запуска.
 pub(crate) fn test_config(bin: &Path, config: &Path) -> Result<()> {
+    check_bin(bin, crate::paths::is_root())?;
     let mut command = std::process::Command::new(bin);
     command
         .args(["run", "-test", "-c"])
@@ -575,6 +655,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = script(dir.path(), "xray", "exit 0");
         assert!(test_config(&bin, &config(dir.path())).is_ok());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("raycat-xray-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_root_xray_policy_names_owner_and_world_writable_directories() {
+        let path = Path::new("/usr/libexec/raycat/xray");
+        assert!(bin_owner_problem(path, 0).is_none());
+        let owner = bin_owner_problem(path, 1000).unwrap();
+        assert!(owner.contains("uid 1000"));
+        assert!(owner.contains("chown 0:0"));
+        assert!(bin_mode_problem(Path::new("/usr/libexec/raycat/xray"), 0o755).is_none());
+        assert!(bin_mode_problem(Path::new("/usr/libexec/raycat/xray"), 0o775).is_some());
+        assert!(world_writable_problem(Path::new("/tmp"), 0o1777).is_some());
+        assert!(world_writable_problem(Path::new("/usr/bin"), 0o755).is_none());
+    }
+
+    #[test]
+    fn a_root_xray_from_a_world_writable_directory_is_refused() {
+        let dir = scratch("bin");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let bin = dir.join("xray");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_bin(&bin, false).is_ok());
+
+        // Проверка каталогов не зависит от root: /tmp доступен на запись всем.
+        let target = fs::canonicalize(&bin).unwrap();
+        let error = check_bin_dirs(&target).unwrap_err();
+        assert!(error.to_string().contains("запись всем"), "{error}");
+
+        // Полная проверка от root тоже отказывает; причина в CI зависит от владельца.
+        let error = format!("{:#}", check_bin(&bin, true).unwrap_err());
+        assert!(
+            error.contains("принадлежит uid") || error.contains("запись всем"),
+            "root-проверка не отклонила файл из world-writable каталога"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

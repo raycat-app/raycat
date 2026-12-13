@@ -1,6 +1,7 @@
 //! Получение подписки: запрос как у приложения, перенаправления, запасные адреса,
 //! проверка ответа и запись в кэш.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -179,6 +180,42 @@ impl Source {
         headers: &[(String, String)],
         deadline: Instant,
     ) -> Result<Response> {
+        self.send_via(url, headers, None, deadline)
+    }
+
+    /// Запрос по адресу, который выбрал пользователь (`provider == false`), или
+    /// провайдер. Провайдерский переход перед запросом разрешается, проверяется и
+    /// закрепляется: адрес не должен вести во внутреннюю сеть.
+    pub(crate) fn send_hop(
+        &self,
+        url: &Url,
+        provider: bool,
+        deadline: Instant,
+    ) -> Result<Response> {
+        self.send_hop_with(url, &self.headers(url), provider, deadline)
+    }
+
+    pub(crate) fn send_hop_with(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        provider: bool,
+        deadline: Instant,
+    ) -> Result<Response> {
+        if !provider {
+            return self.send_with(url, headers, deadline);
+        }
+        let addrs = provider_addresses(&self.client, url, deadline)?;
+        self.send_via(url, headers, Some(&addrs), deadline)
+    }
+
+    fn send_via(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        pinned: Option<&[SocketAddr]>,
+        deadline: Instant,
+    ) -> Result<Response> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             bail!("истёк общий срок обновления подписки");
@@ -191,13 +228,11 @@ impl Source {
         };
         let mut client = self.client.clone();
         client.total_timeout = client.total_timeout.min(left);
-        client
-            .send(url, &request)
-            .with_context(|| format!("запрос к {}", redact(url)))
-    }
-
-    pub(crate) fn send(&self, url: &Url, deadline: Instant) -> Result<Response> {
-        self.send_with(url, &self.headers(url), deadline)
+        let sent = match pinned {
+            Some(addrs) => client.send_pinned(url, addrs, &request),
+            None => client.send(url, &request),
+        };
+        sent.with_context(|| format!("запрос к {}", redact(url)))
     }
 
     /// Состояние на диске; чужое (для другой ссылки или приложения) считается пустым.
@@ -246,34 +281,41 @@ impl Source {
     }
 
     /// Куда обращаться по порядку: адрес, на который переехал провайдер, адрес из
-    /// настроек, запасной адрес. Запасной адрес по http не берётся, если остальные по https.
-    /// Переезд старше [`REPLACED_TTL`] уступает настроенному адресу, но остаётся запасным:
-    /// провайдер мог не вернуть старый адрес.
-    fn candidates(&self, state: &SubState, now: u64) -> Vec<Url> {
+    /// настроек, запасной адрес. Провайдерские адреса по http не берутся, если основной
+    /// адрес по https. Переезд старше [`REPLACED_TTL`] уступает настроенному адресу, но
+    /// остаётся запасным: провайдер мог не вернуть старый адрес.
+    fn candidates(&self, state: &SubState, now: u64) -> Vec<Candidate> {
+        let configured = parse_url(self.config.url.expose());
+        let secure = configured
+            .as_ref()
+            .is_some_and(|url| url.scheme == Scheme::Https);
+        let configured_host = configured.as_ref().map(|url| url.host.clone());
+        let provider = |url: &Url| configured_host.as_deref() != Some(url.host.as_str());
         let replaced = state.replaced_url.as_deref().and_then(parse_url);
         let replaced_is_fresh =
             state.replaced_at == 0 || now.saturating_sub(state.replaced_at) <= REPLACED_TTL;
         let mut list = Vec::new();
-        if replaced_is_fresh && let Some(url) = replaced.clone() {
-            list.push(url);
-        }
-        if let Some(url) = parse_url(self.config.url.expose())
-            && !list.contains(&url)
+        if let Some(url) = replaced.clone().filter(|_| replaced_is_fresh)
+            && !(secure && url.scheme == Scheme::Http)
         {
-            list.push(url);
+            let remote = provider(&url);
+            push_unique(&mut list, url, remote);
         }
-        if !replaced_is_fresh
-            && let Some(url) = replaced
-            && !list.contains(&url)
+        if let Some(url) = configured {
+            push_unique(&mut list, url, false);
+        }
+        if let Some(url) = replaced
+            && !replaced_is_fresh
+            && !(secure && url.scheme == Scheme::Http)
         {
-            list.push(url);
+            let remote = provider(&url);
+            push_unique(&mut list, url, remote);
         }
         if let Some(url) = state.fallback_url.as_deref().and_then(parse_url)
-            && !list.contains(&url)
-            && !(url.scheme == Scheme::Http
-                && list.iter().any(|known| known.scheme == Scheme::Https))
+            && !(secure && url.scheme == Scheme::Http)
         {
-            list.push(url);
+            let remote = provider(&url);
+            push_unique(&mut list, url, remote);
         }
         list
     }
@@ -285,6 +327,88 @@ pub(crate) struct Resume {
     pub(crate) failures: u32,
     pub(crate) last_error: Option<String>,
     pub(crate) next_update: u64,
+}
+
+/// Адрес подписки и признак того, что провайдер увёл её на другой хост. Адрес на хосте
+/// из настроек уже выбран пользователем (self-hosted панель или её другой порт), поэтому
+/// не проверяется. Адрес на чужом хосте перед запросом разрешается и проверяется:
+/// токен подписки не должен уйти в локальную сеть или к служебному адресу.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    pub(crate) url: Url,
+    pub(crate) provider: bool,
+}
+
+impl Candidate {
+    /// Адрес из настроек: пользователь выбрал его сам, в том числе для self-hosted панели.
+    pub(crate) fn configured(url: Url) -> Self {
+        Self {
+            url,
+            provider: false,
+        }
+    }
+}
+
+/// Тот же адрес второй раз не добавляется. Адрес из настроек остаётся пользовательским,
+/// даже если провайдер прислал его же: его уже выбрал пользователь.
+fn push_unique(list: &mut Vec<Candidate>, url: Url, provider: bool) {
+    if let Some(known) = list.iter_mut().find(|known| known.url == url) {
+        known.provider &= provider;
+    } else {
+        list.push(Candidate { url, provider });
+    }
+}
+
+/// Адрес, который предлагает провайдер (переезд или запасной), должен вести в публичную
+/// сеть. Loopback, частные, link-local, CGNAT, ULA, unspecified и multicast — не цель
+/// запроса с токеном подписки.
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => public_v6(ip),
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || octets[0] == 0
+        || octets[0] >= 240
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64))
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
+        || ip.to_ipv4().is_some_and(|ip| !public_v4(ip)))
+}
+
+/// Разрешает провайдерский адрес и закрепляет его: все адреса DNS должны быть
+/// публичными, а соединение пойдёт ровно по проверенным адресам.
+fn provider_addresses(client: &Client, url: &Url, deadline: Instant) -> Result<Vec<SocketAddr>> {
+    let addrs = client
+        .resolve_until(url, deadline)
+        .with_context(|| format!("проверка адреса {}", redact(url)))?;
+    for addr in &addrs {
+        if !public_ip(addr.ip()) {
+            bail!(
+                "адрес {} для {} ведёт во внутреннюю сеть; провайдерский переход отклонён",
+                addr.ip(),
+                redact(url)
+            );
+        }
+    }
+    Ok(addrs)
 }
 
 pub(crate) struct Cached {
@@ -317,15 +441,18 @@ fn ensure_budget(deadline: Instant) -> Result<()> {
 }
 
 /// Идёт по перенаправлениям (не больше пяти, с https на http не переходит).
+/// Первый адрес может быть выбран пользователем; всё, что ведёт на другой хост,
+/// выбрал провайдер, поэтому передаётся в `send` с `provider = true`.
 pub(crate) fn follow(
-    start: &Url,
-    send: &mut dyn FnMut(&Url) -> Result<Response>,
+    start: &Candidate,
+    send: &mut dyn FnMut(&Url, bool) -> Result<Response>,
     deadline: Instant,
 ) -> Result<(Response, Url)> {
-    let mut url = start.clone();
+    let mut url = start.url.clone();
+    let mut provider = start.provider;
     for _ in 0..=MAX_REDIRECTS {
         ensure_budget(deadline)?;
-        let response = send(&url)?;
+        let response = send(&url, provider)?;
         let Some(location) = redirect_target(&response) else {
             return Ok((response, url));
         };
@@ -335,6 +462,7 @@ pub(crate) fn follow(
         if url.scheme == Scheme::Https && next.scheme == Scheme::Http {
             bail!("перенаправление с https на http отклонено");
         }
+        provider = provider || next.host != url.host;
         url = next;
     }
     bail!("больше {MAX_REDIRECTS} перенаправлений подряд")
@@ -344,8 +472,8 @@ pub(crate) fn follow(
 /// последний исход. Отказ первого адреса — предупреждение, пока он не сменился
 /// (`first_failed`); отказы остальных — только debug.
 pub(crate) fn fetch_candidates(
-    candidates: &[Url],
-    send: &mut dyn FnMut(&Url) -> Result<Response>,
+    candidates: &[Candidate],
+    send: &mut dyn FnMut(&Url, bool) -> Result<Response>,
     first_failed: &mut Latch,
     deadline: Instant,
 ) -> Result<Fetched> {
@@ -354,7 +482,7 @@ pub(crate) fn fetch_candidates(
         ensure_budget(deadline)?;
         let attempt = follow(requested, send, deadline).map(|(response, served)| Fetched {
             response,
-            requested: requested.clone(),
+            requested: requested.url.clone(),
             served,
         });
         if matches!(&attempt, Ok(fetched) if (200..300).contains(&fetched.response.status)) {
@@ -370,7 +498,7 @@ pub(crate) fn fetch_candidates(
         if index + 1 < candidates.len() {
             let text = format!(
                 "адрес {} не подошёл ({reason}), пробую следующий",
-                redact(requested)
+                redact(&requested.url)
             );
             let level = if index == 0 {
                 first_failed.level(&text)
@@ -457,7 +585,7 @@ fn refresh_until(
 ) -> Refresh {
     let (mut state, cached) = source.load(store);
     let candidates = source.candidates(&state, now);
-    let mut send = |url: &Url| source.send(url, deadline);
+    let mut send = |url: &Url, provider: bool| source.send_hop(url, provider, deadline);
     let fetched = {
         let mut latch = source
             .address_problem
@@ -676,6 +804,17 @@ mod tests {
         Instant::now() + Duration::from_secs(30)
     }
 
+    fn configured(text: &str) -> Candidate {
+        Candidate::configured(url(text))
+    }
+
+    fn provider_candidate(text: &str) -> Candidate {
+        Candidate {
+            url: url(text),
+            provider: true,
+        }
+    }
+
     fn config_for(link: &str, extra: &str) -> Config {
         let text = format!(
             "[[subscription]]\nname = \"тест\"\nurl = \"{link}\"\nallow_http = true\napp = \"happ\"\nplatform = \"windows\"\n{extra}"
@@ -696,7 +835,7 @@ mod tests {
     #[test]
     fn relative_redirects_are_followed() {
         let mut visited = Vec::new();
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             visited.push(url.to_string());
             Ok(if url.target == "/x/start" {
                 response(302, &[("Location", "../final?x=1")], "")
@@ -704,8 +843,12 @@ mod tests {
                 response(200, &[], "ok")
             })
         };
-        let (response, served) =
-            follow(&url("https://a.example.com/x/start"), &mut send, deadline()).unwrap();
+        let (response, served) = follow(
+            &configured("https://a.example.com/x/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(served, url("https://a.example.com/final?x=1"));
         assert_eq!(
@@ -719,38 +862,51 @@ mod tests {
 
     #[test]
     fn absolute_and_protocol_relative_locations_work() {
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             Ok(match url.host.as_str() {
                 "a.example.com" => response(301, &[("Location", "//b.example.com/next")], ""),
                 "b.example.com" => response(307, &[("Location", "https://c.example.com/end")], ""),
                 _ => response(200, &[], "ok"),
             })
         };
-        let (_, served) =
-            follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap();
+        let (_, served) = follow(
+            &configured("https://a.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(served, url("https://c.example.com/end"));
     }
 
     #[test]
     fn https_to_http_redirect_is_refused() {
-        let mut send = |_: &Url| -> Result<Response> {
+        let mut send = |_: &Url, _provider: bool| -> Result<Response> {
             Ok(response(302, &[("Location", "http://a.example.com/x")], ""))
         };
-        let error = follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap_err();
+        let error = follow(
+            &configured("https://a.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("с https на http"), "{error}");
     }
 
     #[test]
     fn http_to_https_redirect_is_allowed() {
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             Ok(if url.scheme == Scheme::Http {
                 response(302, &[("Location", "https://a.example.com/x")], "")
             } else {
                 response(200, &[], "ok")
             })
         };
-        let (response, served) =
-            follow(&url("http://a.example.com/start"), &mut send, deadline()).unwrap();
+        let (response, served) = follow(
+            &configured("http://a.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(served.scheme, Scheme::Https);
     }
@@ -758,11 +914,16 @@ mod tests {
     #[test]
     fn at_most_five_redirects_are_followed() {
         let mut calls = 0;
-        let mut send = |_: &Url| -> Result<Response> {
+        let mut send = |_: &Url, _provider: bool| -> Result<Response> {
             calls += 1;
             Ok(response(302, &[("Location", "/again")], ""))
         };
-        let error = follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap_err();
+        let error = follow(
+            &configured("https://a.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("перенаправлений"), "{error}");
         assert_eq!(calls, 6);
     }
@@ -770,7 +931,7 @@ mod tests {
     #[test]
     fn five_redirects_still_reach_the_answer() {
         let mut calls = 0;
-        let mut send = |_: &Url| -> Result<Response> {
+        let mut send = |_: &Url, _provider: bool| -> Result<Response> {
             calls += 1;
             Ok(if calls <= 5 {
                 response(302, &[("Location", "/again")], "")
@@ -778,30 +939,124 @@ mod tests {
                 response(200, &[], "ok")
             })
         };
-        let (response, _) =
-            follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap();
+        let (response, _) = follow(
+            &configured("https://a.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(response.status, 200);
     }
 
     #[test]
     fn a_redirect_without_location_is_the_answer() {
-        let mut send = |_: &Url| -> Result<Response> { Ok(response(302, &[], "")) };
-        let (response, _) =
-            follow(&url("https://a.example.com/start"), &mut send, deadline()).unwrap();
+        let mut send =
+            |_: &Url, _provider: bool| -> Result<Response> { Ok(response(302, &[], "")) };
+        let (response, _) = follow(
+            &configured("https://a.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(response.status, 302);
     }
 
     #[test]
     fn a_bad_location_is_an_error() {
-        let mut send = |_: &Url| -> Result<Response> {
+        let mut send = |_: &Url, _provider: bool| -> Result<Response> {
             Ok(response(302, &[("Location", "ftp://a.example.com/x")], ""))
         };
-        assert!(follow(&url("https://a.example.com/start"), &mut send, deadline()).is_err());
+        assert!(
+            follow(
+                &configured("https://a.example.com/start"),
+                &mut send,
+                deadline()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn only_cross_host_redirects_are_provider_chosen() {
+        let mut seen = Vec::new();
+        let mut send = |url: &Url, provider: bool| -> Result<Response> {
+            seen.push((url.host.clone(), provider));
+            Ok(match url.target.as_str() {
+                "/start" => response(302, &[("Location", "/same")], ""),
+                "/same" => response(302, &[("Location", "https://cdn.example.com/final")], ""),
+                _ => response(200, &[], "ok"),
+            })
+        };
+        follow(
+            &configured("https://panel.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                ("panel.example.com".to_owned(), false),
+                ("panel.example.com".to_owned(), false),
+                ("cdn.example.com".to_owned(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn provider_addresses_must_be_public() {
+        for text in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = text.parse().unwrap();
+            assert!(!public_ip(ip), "{text}");
+        }
+        for text in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
+            let ip: IpAddr = text.parse().unwrap();
+            assert!(public_ip(ip), "{text}");
+        }
+    }
+
+    #[test]
+    fn provider_transitions_to_internal_literal_addresses_are_refused() {
+        let (_, source) = source_for("https://panel.example.com/sub/aaaa");
+        for text in [
+            "https://127.0.0.1/x",
+            "http://10.0.0.1/x",
+            "https://169.254.169.254/latest",
+            "https://[::1]/x",
+            "https://[fc00::1]/x",
+        ] {
+            let error = source.send_hop(&url(text), true, deadline()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("внутреннюю сеть"),
+                "{text}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_private_address_is_not_checked() {
+        let (_, source) = source_for("http://127.0.0.1:8080/sub/aaaa");
+        let list = source.candidates(&SubState::default(), 1_000);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].provider);
     }
 
     #[test]
     fn fallback_is_used_after_a_network_error() {
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             if url.host == "main.example.com" {
                 Err(anyhow!("нет связи"))
             } else {
@@ -809,18 +1064,18 @@ mod tests {
             }
         };
         let candidates = [
-            url("https://main.example.com/sub/aaaa"),
-            url("https://reserve.example.com/sub/bbbb"),
+            configured("https://main.example.com/sub/aaaa"),
+            provider_candidate("https://reserve.example.com/sub/bbbb"),
         ];
         let fetched =
             fetch_candidates(&candidates, &mut send, &mut Latch::default(), deadline()).unwrap();
-        assert_eq!(fetched.requested, candidates[1]);
+        assert_eq!(fetched.requested, candidates[1].url);
         assert_eq!(fetched.response.status, 200);
     }
 
     #[test]
     fn fallback_is_used_after_a_bad_status() {
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             Ok(if url.host == "main.example.com" {
                 response(404, &[], "")
             } else {
@@ -828,8 +1083,8 @@ mod tests {
             })
         };
         let candidates = [
-            url("https://main.example.com/sub/aaaa"),
-            url("https://reserve.example.com/sub/bbbb"),
+            configured("https://main.example.com/sub/aaaa"),
+            provider_candidate("https://reserve.example.com/sub/bbbb"),
         ];
         let fetched =
             fetch_candidates(&candidates, &mut send, &mut Latch::default(), deadline()).unwrap();
@@ -839,13 +1094,13 @@ mod tests {
     #[test]
     fn a_good_first_address_ends_the_search() {
         let mut calls = Vec::new();
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             calls.push(url.host.clone());
             Ok(response(200, &[], "ok"))
         };
         let candidates = [
-            url("https://main.example.com/sub/aaaa"),
-            url("https://reserve.example.com/sub/bbbb"),
+            configured("https://main.example.com/sub/aaaa"),
+            provider_candidate("https://reserve.example.com/sub/bbbb"),
         ];
         fetch_candidates(&candidates, &mut send, &mut Latch::default(), deadline()).unwrap();
         assert_eq!(calls, ["main.example.com"]);
@@ -853,7 +1108,7 @@ mod tests {
 
     #[test]
     fn when_every_address_fails_the_last_outcome_is_returned() {
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             if url.host == "main.example.com" {
                 Ok(response(500, &[], ""))
             } else {
@@ -861,8 +1116,8 @@ mod tests {
             }
         };
         let candidates = [
-            url("https://main.example.com/sub/aaaa"),
-            url("https://reserve.example.com/sub/bbbb"),
+            configured("https://main.example.com/sub/aaaa"),
+            provider_candidate("https://reserve.example.com/sub/bbbb"),
         ];
         let mut latch = Latch::default();
         let error = fetch_candidates(&candidates, &mut send, &mut latch, deadline())
@@ -874,7 +1129,7 @@ mod tests {
 
     #[test]
     fn a_dead_first_address_is_remembered_until_it_answers_again() {
-        let mut send = |url: &Url| -> Result<Response> {
+        let mut send = |url: &Url, _provider: bool| -> Result<Response> {
             if url.host == "main.example.com" {
                 Err(anyhow!("нет связи"))
             } else {
@@ -882,8 +1137,8 @@ mod tests {
             }
         };
         let candidates = [
-            url("https://main.example.com/sub/aaaa"),
-            url("https://reserve.example.com/sub/bbbb"),
+            configured("https://main.example.com/sub/aaaa"),
+            provider_candidate("https://reserve.example.com/sub/bbbb"),
         ];
         let mut latch = Latch::default();
         fetch_candidates(&candidates, &mut send, &mut latch, deadline()).unwrap();
@@ -893,7 +1148,8 @@ mod tests {
         assert!(latch.clear());
 
         fetch_candidates(&candidates, &mut send, &mut latch, deadline()).unwrap();
-        let mut working = |_: &Url| -> Result<Response> { Ok(response(200, &[], "ok")) };
+        let mut working =
+            |_: &Url, _provider: bool| -> Result<Response> { Ok(response(200, &[], "ok")) };
         fetch_candidates(&candidates, &mut working, &mut latch, deadline()).unwrap();
         assert!(!latch.clear());
     }
@@ -906,10 +1162,10 @@ mod tests {
             fallback_url: Some("https://reserve.example.com/sub/bbbb".to_owned()),
             ..SubState::default()
         };
-        let hosts: Vec<String> = source
-            .candidates(&state, 1_000)
-            .into_iter()
-            .map(|url| url.host)
+        let list = source.candidates(&state, 1_000);
+        let hosts: Vec<&str> = list
+            .iter()
+            .map(|candidate| candidate.url.host.as_str())
             .collect();
         assert_eq!(
             hosts,
@@ -919,22 +1175,34 @@ mod tests {
                 "reserve.example.com"
             ]
         );
+        let providers: Vec<bool> = list.iter().map(|candidate| candidate.provider).collect();
+        assert_eq!(providers, [true, false, true]);
         let plain: Vec<String> = source
             .candidates(&SubState::default(), 1_000)
             .into_iter()
-            .map(|url| url.host)
+            .map(|candidate| candidate.url.host)
             .collect();
         assert_eq!(plain, ["main.example.com"]);
     }
 
     #[test]
-    fn duplicate_candidates_are_dropped() {
+    fn a_provider_address_equal_to_the_configured_one_stays_the_users() {
         let (_, source) = source_for("https://main.example.com/sub/aaaa");
         let state = SubState {
             fallback_url: Some("https://main.example.com/sub/aaaa".to_owned()),
             ..SubState::default()
         };
-        assert_eq!(source.candidates(&state, 1_000).len(), 1);
+        let list = source.candidates(&state, 1_000);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].provider);
+
+        let state = SubState {
+            fallback_url: Some("https://main.example.com:8443/reserve/bbbb".to_owned()),
+            ..SubState::default()
+        };
+        let list = source.candidates(&state, 1_000);
+        assert_eq!(list.len(), 2);
+        assert!(!list[1].provider);
     }
 
     #[test]
@@ -942,6 +1210,11 @@ mod tests {
         let (_, source) = source_for("https://main.example.com/sub/aaaa");
         let state = SubState {
             fallback_url: Some("http://reserve.example.com/sub/bbbb".to_owned()),
+            ..SubState::default()
+        };
+        assert_eq!(source.candidates(&state, 1_000).len(), 1);
+        let state = SubState {
+            replaced_url: Some("http://moved.example.com/sub/bbbb".to_owned()),
             ..SubState::default()
         };
         assert_eq!(source.candidates(&state, 1_000).len(), 1);
@@ -973,7 +1246,7 @@ mod tests {
         let hosts: Vec<String> = source
             .candidates(&state, 1_000)
             .into_iter()
-            .map(|url| url.host)
+            .map(|candidate| candidate.url.host)
             .collect();
         assert_eq!(hosts, ["main.example.com"]);
     }
@@ -990,7 +1263,7 @@ mod tests {
         let hosts: Vec<String> = source
             .candidates(&state, now)
             .into_iter()
-            .map(|url| url.host)
+            .map(|candidate| candidate.url.host)
             .collect();
         assert_eq!(hosts, ["main.example.com", "moved.example.com"]);
     }
@@ -1040,6 +1313,33 @@ mod tests {
         let wait = failed.next_in.as_secs().saturating_sub(100);
         assert!(resume.due_in >= Duration::from_secs(wait));
         assert!(resume.due_in < Duration::from_secs(wait + RESUME_JITTER + 1));
+    }
+
+    #[test]
+    fn an_http_fallback_is_not_stored_for_an_https_subscription() {
+        let (_, source) = source_for("https://main.example.com/sub/aaaa");
+        let fetched = Fetched {
+            response: response(200, &[], ""),
+            requested: url("https://main.example.com/sub/aaaa"),
+            served: url("https://main.example.com/sub/aaaa"),
+        };
+        let downgrade = ProviderInfo {
+            fallback_url: Some("http://reserve.example.com/sub/bbbb".to_owned()),
+            ..ProviderInfo::default()
+        };
+        let mut state = SubState::default();
+        remember_addresses(&source, &mut state, &downgrade, &fetched, 1_000);
+        assert!(state.fallback_url.is_none());
+
+        let upgrade = ProviderInfo {
+            fallback_url: Some("https://reserve.example.com/sub/bbbb".to_owned()),
+            ..ProviderInfo::default()
+        };
+        remember_addresses(&source, &mut state, &upgrade, &fetched, 1_000);
+        assert_eq!(
+            state.fallback_url.as_deref(),
+            Some("https://reserve.example.com/sub/bbbb")
+        );
     }
 
     fn moved(new_url: Option<&str>, new_domain: Option<&str>) -> ProviderInfo {

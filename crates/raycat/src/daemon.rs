@@ -116,6 +116,7 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
         (Mode::Proxy { .. }, _) => {}
         (Mode::Gateway { .. }, _) => gateway::preflight()?,
     }
+    crate::xray::check_bin(&config.xray.path, paths::is_root())?;
     let machine_id = store.machine_id()?;
     let (shared, mut commands) = Shared::new(initial_status(&config));
     let api_socket = paths::xray_api_socket(&socket);

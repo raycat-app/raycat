@@ -21,11 +21,12 @@ const RAYCAT_CHOOSES: &str = "значение выбирает raycat";
 /// `root` — процесс работает от root (от этого зависит подсказка при ошибке чтения).
 pub fn effective(path: Option<&Path>, env: &Env, root: bool) -> Result<String, Error> {
     let file = load::settings_path(path, env);
-    let text = match &file {
+    let (text, file_warnings) = match &file {
         Some(file) => load::read(file, root)?,
-        None => String::new(),
+        None => (String::new(), Vec::new()),
     };
-    let config = Config::from_toml_str(&text, env)?;
+    let mut config = Config::from_toml_str(&text, env)?;
+    config.warnings.extend(file_warnings);
     let mut shown = Shown {
         text: String::new(),
         prefix: String::new(),

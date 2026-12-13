@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -229,6 +229,50 @@ fn reports_the_peer_address() {
     let response = get(&Client::default(), &url(port)).unwrap();
     assert_eq!(response.peer, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     server.join().unwrap();
+}
+
+#[test]
+fn a_pinned_address_is_used_without_resolving_the_name() {
+    let (port, server) = serve(vec![OK.to_vec()]);
+    // Имя не разрешается: соединение идёт только по закреплённому адресу.
+    let url = Url::parse(&format!("http://unresolvable.invalid:{port}/")).unwrap();
+    let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+    let response = Client::default()
+        .send_pinned(
+            &url,
+            &addrs,
+            &Request {
+                method: "GET",
+                target: "/",
+                headers: &headers(&[("Host", "h")]),
+                body: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(response.body, b"ok");
+    assert_eq!(response.peer, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_pinned_send_needs_an_address() {
+    let url = Url::parse("http://unresolvable.invalid/").unwrap();
+    let error = Client::default()
+        .send_pinned(
+            &url,
+            &[],
+            &Request {
+                method: "GET",
+                target: "/",
+                headers: &[],
+                body: &[],
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("нет проверенных адресов"),
+        "{error}"
+    );
 }
 
 #[test]

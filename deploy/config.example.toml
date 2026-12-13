@@ -86,7 +86,7 @@ ru_direct = false
 
 # Ядро xray:
 # [xray]
-# path = "/usr/libexec/raycat/xray"  # путь к исполняемому файлу
+# path = "/usr/libexec/raycat/xray"  # путь к исполняемому файлу; от root — файл root в каталоге без записи для всех
 # memory_limit = "96MiB"             # лимит памяти: от 16MiB до 16GiB
 # tcp_congestion = "auto"            # auto: BBR, если хост это позволяет; off; или имя алгоритма
 # xhttp_connections = 4              # соединения XHTTP: от 1 до 16; не задано: как у провайдера
