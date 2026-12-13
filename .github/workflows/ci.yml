@@ -39,15 +39,40 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Оценка изменений считается по базе (main), а не по PR: иначе PR мог бы подменить
+      # changes.sh и объявить свои изменения документацией. Недоступная база — code=true.
+      - id: base
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - id: diff
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-        run: bash .github/build/changes.sh "$EVENT" "$BASE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          result=code=true
+          # Голова PR из форка не входит в ветви базового репозитория: берём её из refs/pull.
+          # Репозиторий публичный, поэтому хватает анонимного fetch; иначе — code=true.
+          if [ "$EVENT" = pull_request ] && ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "+refs/pull/$PR/head:refs/remotes/pull/head" || true
+          fi
+          if [ "$EVENT" != workflow_dispatch ] &&
+            git cat-file -e "$BASE^{commit}" 2>/dev/null &&
+            git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null &&
+            [ -f .github/build/changes.sh ]; then
+            result=$(bash .github/build/changes.sh "$EVENT" "$BASE" "$HEAD_SHA") || result=code=true
+          fi
+          # Пустой или неожиданный вывод скрипта трактуется как изменение кода.
+          case "$result" in
+            code=true | code=false) ;;
+            *) result=code=true ;;
+          esac
+          printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
 
   lint:
     name: Форматирование и линтеры
@@ -920,10 +945,30 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
+      # При code=true обязательны все проверки: пропуск значит, что job не выполнился из-за
+      # сломанного `needs`/`if`, и это провал. При code=false по замыслу пропускаются только
+      # тяжёлые проверки, а `changes` и быстрые проверки обязаны быть успешны.
       - name: Все проверки пройдены
         env:
-          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
-        run: test "$FAILED" = false
+          CODE: ${{ needs.changes.outputs.code }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -e --arg code "$CODE" '
+            . as $jobs |
+            (["changes", "lint", "scripts", "deny", "workflows"] | INDEX(.)) as $required |
+            if $code == "true" then
+              all($jobs[]; .result == "success")
+            elif $code == "false" then
+              all($jobs | to_entries[];
+                if $required[.key] then
+                  .value.result == "success"
+                else
+                  .value.result == "success" or .value.result == "skipped"
+                end)
+            else
+              false
+            end
+          ' > /dev/null
 
   # Публикует dev-выпуск тех же артефактов, что прошли этот запуск. С веток (ручной запуск CI)
   # идёт сухой прогон без публикации. Ручной запуск на main публикует по-настоящему: так боты
