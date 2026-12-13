@@ -12,7 +12,9 @@
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -224,21 +226,76 @@ fn random_hex() -> Result<String> {
     }))
 }
 
+/// Каталог состояния: 0700, без символических ссылок, владелец — текущий пользователь
+/// (для root-демона это root). Права меняются через fd уже открытого каталога, поэтому
+/// подменить путь между проверкой и `fchmod` нельзя. Владельца не меняем: чужой каталог
+/// (например, bind mount с хоста) — ошибка с подсказкой, а не тихий `chown`.
 pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(DIR_MODE)
-        .create(path)
-        .with_context(|| format!("не удалось создать каталог {}", path.display()))?;
-    let mode = fs::metadata(path)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?
-        .permissions()
-        .mode();
-    if mode & 0o777 != DIR_MODE {
-        fs::set_permissions(path, fs::Permissions::from_mode(DIR_MODE))
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "каталог {} — символическая ссылка; каталог состояния не должен быть ссылкой",
+                path.display()
+            );
+        }
+        Ok(meta) if !meta.is_dir() => {
+            bail!("{} существует и не является каталогом", path.display());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(DIR_MODE)
+                .create(path)
+                .with_context(|| format!("не удалось создать каталог {}", path.display()))?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("не удалось прочитать {}", path.display()));
+        }
+    }
+    let dir =
+        open_dir(path).with_context(|| format!("не удалось открыть каталог {}", path.display()))?;
+    let meta = dir
+        .metadata()
+        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    if !meta.is_dir() {
+        bail!("{} существует и не является каталогом", path.display());
+    }
+    let uid = current_uid();
+    if let Some(message) = owner_problem(path, meta.uid(), uid) {
+        bail!("{message}");
+    }
+    if meta.permissions().mode() & 0o777 != DIR_MODE {
+        dir.set_permissions(fs::Permissions::from_mode(DIR_MODE))
             .with_context(|| format!("не удалось ограничить права каталога {}", path.display()))?;
     }
     Ok(())
+}
+
+/// Открывает каталог, не идя по символической ссылке.
+fn open_dir(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}
+
+/// Владелец каталога состояния должен совпадать с пользователем процесса: root-демону
+/// нужен root, иначе каталог мог создать кто-то другой.
+fn owner_problem(path: &Path, owner: u32, uid: u32) -> Option<String> {
+    (owner != uid).then(|| {
+        format!(
+            "каталог {} принадлежит uid {owner}, а процесс работает от uid {uid}; передайте каталог состояния этому пользователю: chown -R {uid}: {}",
+            path.display(),
+            path.display()
+        )
+    })
+}
+
+#[allow(unsafe_code)]
+fn current_uid() -> u32 {
+    // SAFETY: geteuid не принимает аргументов и не может завершиться ошибкой.
+    unsafe { libc::geteuid() }
 }
 
 fn temp_path(path: &Path) -> Result<PathBuf> {
@@ -311,6 +368,53 @@ mod tests {
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         Store::open(temp.path().to_path_buf()).unwrap();
         assert_eq!(mode(temp.path()), 0o700);
+    }
+
+    #[test]
+    fn a_symlinked_state_directory_is_refused() {
+        let temp = TempDir::new("symlink-state");
+        let real = temp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = temp.path().join("state");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = Store::open(link).unwrap_err();
+        assert!(
+            error.to_string().contains("символическая ссылка"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_subscriptions_directory_is_refused() {
+        let temp = TempDir::new("symlink-subscriptions");
+        let root = temp.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("subscriptions")).unwrap();
+        let error = Store::open(root).unwrap_err();
+        assert!(
+            error.to_string().contains("символическая ссылка"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_file_instead_of_a_state_directory_is_refused() {
+        let temp = TempDir::new("state-file");
+        let path = temp.path().join("state");
+        fs::write(&path, "not a directory").unwrap();
+        assert!(create_private_dir(&path).is_err());
+    }
+
+    #[test]
+    fn the_owner_check_explains_how_to_fix_it() {
+        let path = Path::new("/var/lib/raycat");
+        assert!(owner_problem(path, 0, 0).is_none());
+        let message = owner_problem(path, 1000, 0).unwrap();
+        assert!(message.contains("uid 1000"));
+        assert!(message.contains("chown -R 0:"));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Table, Value};
@@ -433,7 +434,8 @@ fn join(text: &str, lines: &[String]) -> String {
 /// Пишет файл через временный файл рядом с настоящим файлом и `rename` поверх него.
 /// Читатель видит либо старый, либо новый файл. Симлинк остаётся симлинком: пишется
 /// файл, на который он указывает. Временный файл создаётся с правами 0600 сразу, права
-/// исходного файла выставляются после записи. Файл только для чтения — понятная ошибка.
+/// файла после записи — не шире 0600: в настройках лежит ссылка подписки. Файл только
+/// для чтения — понятная ошибка.
 pub fn write(path: &Path, text: &str) -> Result<(), Error> {
     let (target, meta) = writable_target(path)?;
     let tmp = target.with_extension("raycat-tmp");
@@ -517,7 +519,9 @@ fn replace(target: &Path, tmp: &Path, text: &str, meta: &fs::Metadata) -> Result
     drop(file);
     keep_owner(tmp, meta)
         .map_err(|error| Error::Owner(format!("{}: {error}", target.display())))?;
-    fs::set_permissions(tmp, meta.permissions()).map_err(fail)?;
+    // Настройки содержат ссылку подписки: права шире 0600 не сохраняем, даже если они
+    // были у исходного файла.
+    fs::set_permissions(tmp, fs::Permissions::from_mode(0o600)).map_err(fail)?;
     fs::rename(tmp, target).map_err(fail)?;
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     fs::File::open(dir)
@@ -721,18 +725,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_write_keeps_the_owner_and_the_mode() {
+    fn a_write_keeps_the_owner_and_narrows_the_mode_to_0600() {
         use std::os::unix::fs::MetadataExt as _;
         use std::os::unix::fs::PermissionsExt as _;
         let dir = scratch("owner");
         let path = dir.join("config.toml");
         fs::write(&path, "old = 1\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let before = fs::metadata(&path).unwrap();
         write(&path, "new = 2\n").unwrap();
         let after = fs::metadata(&path).unwrap();
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
-        assert_eq!(after.mode() & 0o777, 0o640);
+        assert_eq!(after.mode() & 0o777, 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "new = 2\n");
         let _ = fs::remove_dir_all(&dir);
     }

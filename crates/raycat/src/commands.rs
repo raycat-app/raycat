@@ -185,15 +185,16 @@ pub(crate) fn fetch(config: &Config, store: &Store, name: &str) -> Result<()> {
     let hwid = source.emulation().device_info().hwid;
     say!("Подписка «{name}»: {}", subscription.masked_url());
     let deadline = Instant::now() + updater::REFRESH_BUDGET;
-    let mut send = |url: &Url| -> Result<Response> {
+    let mut send = |url: &Url, provider: bool| -> Result<Response> {
         let headers = source.headers(url);
         say!("Запрос GET {}", redact(url));
         for (key, value) in shown_headers(&headers, &hwid) {
             say!("  {key}: {value}");
         }
         say!("  (идентификаторы устройства скрыты; полностью — raycat identity)");
-        source.send_with(url, &headers, deadline)
+        source.send_hop_with(url, &headers, provider, deadline)
     };
+    let start = updater::Candidate::configured(start);
     let (response, served) = updater::follow(&start, &mut send, deadline)?;
     say!("Ответ: HTTP {} от {}", response.status, redact(&served));
 

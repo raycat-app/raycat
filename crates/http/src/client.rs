@@ -57,9 +57,33 @@ impl Client {
     /// Отправляет запрос на сервер из `url` (схема, хост и порт берутся оттуда,
     /// цель и заголовки — из `req`) и читает ответ целиком.
     pub fn send(&self, url: &Url, req: &Request<'_>) -> Result<Response> {
+        self.send_to(url, None, req)
+    }
+
+    /// Как [`Client::send`], но соединение устанавливается только с `addrs`: вызывающий
+    /// уже проверил их, повторного разрешения имени нет. Так DNS-ответ, сменившийся между
+    /// проверкой и соединением, не уводит запрос на другой адрес.
+    pub fn send_pinned(
+        &self,
+        url: &Url,
+        addrs: &[SocketAddr],
+        req: &Request<'_>,
+    ) -> Result<Response> {
+        if addrs.is_empty() {
+            bail!("нет проверенных адресов для подключения к {}", url.host);
+        }
+        self.send_to(url, Some(addrs), req)
+    }
+
+    fn send_to(
+        &self,
+        url: &Url,
+        pinned: Option<&[SocketAddr]>,
+        req: &Request<'_>,
+    ) -> Result<Response> {
         check_request(req)?;
         let deadline = Instant::now() + self.total_timeout;
-        let (inner, peer) = self.connect(url, deadline)?;
+        let (inner, peer) = self.connect(url, pinned, deadline)?;
         let mut stream = Stream {
             inner,
             deadline,
@@ -69,6 +93,19 @@ impl Client {
         let mut response = response::read_response(&mut stream, req.method, self.max_body)?;
         response.peer = peer;
         Ok(response)
+    }
+
+    /// Адреса `url` по тем же правилам, что и при соединении: их можно проверить
+    /// до запроса и передать в [`Client::send_pinned`].
+    pub fn resolve(&self, url: &Url) -> Result<Vec<SocketAddr>> {
+        let deadline = Instant::now() + self.connect_timeout;
+        self.resolve_until(url, deadline)
+    }
+
+    /// Как [`Client::resolve`], но с общим сроком операции: разрешение входит в бюджет
+    /// вызывающего, а не получает свой отдельный.
+    pub fn resolve_until(&self, url: &Url, deadline: Instant) -> Result<Vec<SocketAddr>> {
+        self.lookup(&url.host, url.port, deadline)
     }
 
     /// Как [`Client::send`], но тело не копится в памяти: `sink` получает куски по мере
@@ -81,7 +118,7 @@ impl Client {
     ) -> Result<Response> {
         check_request(req)?;
         let deadline = Instant::now() + self.total_timeout;
-        let (inner, peer) = self.connect(url, deadline)?;
+        let (inner, peer) = self.connect(url, None, deadline)?;
         let mut stream = Stream {
             inner,
             deadline,
@@ -93,9 +130,21 @@ impl Client {
         Ok(response)
     }
 
-    fn connect(&self, url: &Url, deadline: Instant) -> Result<(Inner, Option<IpAddr>)> {
+    fn connect(
+        &self,
+        url: &Url,
+        pinned: Option<&[SocketAddr]>,
+        deadline: Instant,
+    ) -> Result<(Inner, Option<IpAddr>)> {
         let (tcp, peer) = if let Some(proxy) = &self.proxy {
+            if pinned.is_some() {
+                bail!("закрепление адреса несовместимо с прокси");
+            }
             (self.tunnel(proxy, &url.host, url.port, deadline)?, None)
+        } else if let Some(addrs) = pinned {
+            let tcp = self.dial_addrs(&url.host, url.port, addrs, deadline)?;
+            let peer = tcp.peer_addr().ok().map(|a| a.ip());
+            (tcp, peer)
         } else {
             let tcp = self.dial(&url.host, url.port, deadline)?;
             let peer = tcp.peer_addr().ok().map(|a| a.ip());
@@ -114,6 +163,11 @@ impl Client {
     }
 
     fn dial(&self, host: &str, port: u16, deadline: Instant) -> Result<TcpStream> {
+        let addrs = self.lookup(host, port, deadline)?;
+        self.dial_addrs(host, port, &addrs, deadline)
+    }
+
+    fn lookup(&self, host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>> {
         let addrs: Vec<SocketAddr> = match self.mark {
             // Kill switch не выпускает обычный DNS: спрашиваем в обход (см. dns.rs).
             Some(mark) if dns::needs_marked_lookup(host) => {
@@ -121,12 +175,25 @@ impl Client {
             }
             _ => resolve_system(host, port, deadline)?,
         };
+        if addrs.is_empty() {
+            bail!("у {host} нет адресов");
+        }
+        Ok(addrs)
+    }
+
+    fn dial_addrs(
+        &self,
+        host: &str,
+        port: u16,
+        addrs: &[SocketAddr],
+        deadline: Instant,
+    ) -> Result<TcpStream> {
         let mut last_err = None;
         for addr in addrs {
             let timeout = self.connect_timeout.min(remaining(deadline)?);
             let connected = match self.mark {
-                Some(mark) => socket::connect_marked(&addr, timeout, mark),
-                None => TcpStream::connect_timeout(&addr, timeout),
+                Some(mark) => socket::connect_marked(addr, timeout, mark),
+                None => TcpStream::connect_timeout(addr, timeout),
             };
             match connected {
                 Ok(tcp) => {

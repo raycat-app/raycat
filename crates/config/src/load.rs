@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::envvars;
@@ -20,11 +21,15 @@ impl Config {
     /// из окружения. Ошибки проверки собираются списком. `root` — процесс работает
     /// от root: от этого зависит подсказка, если файл не читается.
     pub fn load(path: Option<&Path>, env: &Env, root: bool) -> Result<Self, Error> {
-        let text = match settings_path(path, env) {
-            Some(file) => read(&file, root)?,
-            None => String::new(),
-        };
-        Self::from_toml_str(&text, env)
+        match settings_path(path, env) {
+            Some(file) => {
+                let (text, warnings) = read(&file, root)?;
+                let mut config = Self::from_toml_str(&text, env)?;
+                config.warnings.extend(warnings);
+                Ok(config)
+            }
+            None => Self::from_toml_str("", env),
+        }
     }
 
     pub fn from_toml_str(text: &str, env: &Env) -> Result<Self, Error> {
@@ -45,18 +50,57 @@ pub(crate) fn settings_path(path: Option<&Path>, env: &Env) -> Option<PathBuf> {
         .or_else(|| envvars::value(env, envvars::CONFIG).map(PathBuf::from))
 }
 
-pub(crate) fn read(path: &Path, root: bool) -> Result<String, Error> {
+/// Читает файл настроек. Для root-демона файл, доступный на запись группе или всем,
+/// отклоняется: иначе его содержимое (включая `xray.path` и ссылку подписки) мог бы
+/// подменить другой пользователь. Владелец, отличный от root, — предупреждение: так
+/// выглядит файл, смонтированный в Docker с хоста (см. README).
+pub(crate) fn read(path: &Path, root: bool) -> Result<(String, Vec<String>), Error> {
     let fail = |source: io::Error| Error::Read {
         path: path.to_path_buf(),
         source,
         root,
     };
     let file = File::open(path).map_err(fail)?;
+    let mut warnings = Vec::new();
+    if root {
+        let metadata = file.metadata().map_err(fail)?;
+        if let Some(message) = unsafe_mode(path, metadata.permissions().mode()) {
+            return Err(Error::Insecure {
+                path: path.to_path_buf(),
+                message,
+            });
+        }
+        if let Some(warning) = owner_warning(path, metadata.uid()) {
+            warnings.push(warning);
+        }
+    }
     let mut text = String::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(fail)?;
-    Ok(text)
+    Ok((text, warnings))
+}
+
+/// root-демон не должен читать файл, который может изменить кто-то ещё.
+fn unsafe_mode(path: &Path, mode: u32) -> Option<String> {
+    (mode & 0o022 != 0).then(|| {
+        format!(
+            "файл доступен на запись группе или всем (права {:03o}); нужны права 0600: chmod 600 {}",
+            mode & 0o777,
+            path.display()
+        )
+    })
+}
+
+/// Файл из Docker-тома принадлежит пользователю хоста. Это предупреждение, а не отказ:
+/// иначе документированный сценарий с `./raycat:/etc/raycat` перестал бы работать.
+fn owner_warning(path: &Path, owner: u32) -> Option<String> {
+    (owner != 0).then(|| {
+        format!(
+            "файл настроек {} принадлежит uid {owner}, а не root; так бывает при монтировании тома из Docker. Владелец может изменить настройки, которые демон запустит от root, — убедитесь, что это доверенный пользователь",
+            path.display()
+        )
+    })
 }
 
 /// Сообщение разбора не содержит значений: в них могут быть ссылка или seed,
@@ -123,4 +167,89 @@ fn locate(text: &str, offset: usize) -> (usize, Option<&str>) {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         });
     (line_number, key)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("raycat-load-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_group_or_world_writable_config_is_refused_for_root() {
+        let dir = scratch("mode");
+        let path = dir.join("config.toml");
+        fs::write(&path, "old = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let error = read(&path, true).unwrap_err();
+        assert!(matches!(error, Error::Insecure { .. }), "{error}");
+        assert!(error.to_string().contains("chmod 600"), "{error}");
+
+        // Права на чтение группе и остальным сами по себе не дают подменить файл:
+        // root-демон читает 0644, а запись (edit::write) сузит права до 0600.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read(&path, true).unwrap().0, "old = 1\n");
+
+        // Пользователю собственный файл с такими правами читать можно.
+        assert_eq!(read(&path, false).unwrap().0, "old = 1\n");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read(&path, true).unwrap().0, "old = 1\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_mode_check_names_only_group_and_world_writes() {
+        let path = Path::new("/etc/raycat/config.toml");
+        for mode in [0o644, 0o640, 0o600, 0o400, 0o700] {
+            assert_eq!(unsafe_mode(path, mode), None, "{mode:o}");
+        }
+        for mode in [0o664, 0o646, 0o606, 0o777] {
+            assert!(unsafe_mode(path, mode).is_some(), "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_owner_is_a_warning_not_an_error() {
+        let path = Path::new("/etc/raycat/config.toml");
+        assert!(owner_warning(path, 0).is_none());
+        let warning = owner_warning(path, 1000).unwrap();
+        assert!(warning.contains("uid 1000"));
+        assert!(warning.contains("Docker"));
+    }
+
+    #[test]
+    fn load_appends_the_file_warning_to_the_config() {
+        let dir = scratch("warnings");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[[subscription]]\nurl = \"https://sub.example.com/x/abcd\"\napp = \"happ\"\nplatform = \"windows\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let owner = fs::metadata(&path).unwrap().uid();
+        let config = Config::load(Some(&path), &Env::new(), true).unwrap();
+        if owner == 0 {
+            assert_eq!(config.warnings, Vec::<String>::new());
+        } else {
+            assert!(
+                config
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("uid"))
+            );
+        }
+        let user = Config::load(Some(&path), &Env::new(), false).unwrap();
+        assert_eq!(user.warnings, Vec::<String>::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
