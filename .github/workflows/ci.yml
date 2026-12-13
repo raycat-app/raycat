@@ -685,7 +685,7 @@ jobs:
           bin=out/out/xray
           file "$bin"
           ls -l "$bin"
-          file "$bin" | grep -q 'ELF 32-bit.*ARM, EABI5'
+          grep -q 'ELF 32-bit.*ARM, EABI5' < <(file "$bin")
           version_output=$("$bin" version)
           echo "$version_output"
           go_version=$(sed -n 's/^go_version = "\(.*\)"/\1/p' .github/versions.toml)
