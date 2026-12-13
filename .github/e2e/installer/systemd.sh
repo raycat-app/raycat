@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # РАЗРУШИТЕЛЬНЫЙ e2e службы systemd: ставит и удаляет raycat в /usr/local, /usr/libexec,
-# /etc и /var/lib, управляет службой и её настройками. Запускайте только на одноразовом
-# хосте, в контейнере или VM.
+# /etc и /var/lib, управляет службой и её настройками, проверяет откат, когда новый
+# raycat не принимает настройки или служба не поднимается. Запускайте только на
+# одноразовом хосте, в контейнере или VM.
 #
 #   CI=true bash .github/e2e/installer/systemd.sh <выпуск 0.9.0> <выпуск 0.9.1> [порог]
 #   RAYCAT_E2E_DESTRUCTIVE=1 bash .github/e2e/installer/systemd.sh <выпуск 0.9.0> <выпуск 0.9.1>
@@ -286,6 +287,60 @@ echo "== после падения служба поднимается сама"
 sudo kill -KILL "$updated"
 wait_for "новый процесс демона" restarted "$updated"
 wait_for "прокси после падения" site_ok
+
+echo "== релиз с настройками, которые он отвергает: откат без перезапуска"
+cat >"$work/reject-raycat" <<'EOF'
+#!/bin/sh
+case ${1:-} in
+  config) echo "эти настройки больше не поддерживаются" >&2; exit 1 ;;
+  completions | man) exec /usr/local/bin/raycat "$@" ;;
+esac
+exit 1
+EOF
+chmod 755 "$work/reject-raycat"
+bash "$root/.github/e2e/installer/release.sh" "$work/release-reject" 0.9.2 \
+  "$work/reject-raycat" /usr/libexec/raycat/xray >/dev/null
+
+before_bin=$(sha256sum /usr/local/bin/raycat | awk '{print $1}')
+before_unit=$(sha256sum /etc/systemd/system/raycat.service | awk '{print $1}')
+before_pid=$(main_pid)
+if out=$(install_from "$work/release-reject" 2>&1); then
+  fail "релиз, отвергающий настройки, установился как успешный: $out"
+fi
+grep -q 'не принял настройки' <<<"$out" || fail "нет сообщения об отвергнутых настройках: $out"
+if grep -q 'Готово' <<<"$out"; then
+  fail "установщик написал «Готово» при ошибке: $out"
+fi
+[ "$(sha256sum /usr/local/bin/raycat | awk '{print $1}')" = "$before_bin" ] ||
+  fail "после отката raycat не прежний"
+[ "$(sha256sum /etc/systemd/system/raycat.service | awk '{print $1}')" = "$before_unit" ] ||
+  fail "после отката юнит не прежний"
+[ "$(main_pid)" = "$before_pid" ] || fail "служба перезапущена, хотя обновление отменено"
+site_ok || fail "прокси не работает после отмены обновления"
+
+echo "== релиз с юнитом, который не запускается: откат и прежняя служба"
+cp -a "$release2" "$work/release-unit"
+mkdir "$work/unit-stage"
+tar -xzf "$work/release-unit/raycat-0.9.1-x86_64-linux-musl.tar.gz" -C "$work/unit-stage"
+unit_file=$work/unit-stage/raycat-0.9.1-x86_64-linux-musl/systemd/raycat.service
+sed 's|^ExecStart=.*|ExecStart=/nonexistent/raycat|' "$unit_file" >"$work/unit.tmp"
+mv "$work/unit.tmp" "$unit_file"
+tar -czf "$work/release-unit/raycat-0.9.1-x86_64-linux-musl.tar.gz" \
+  -C "$work/unit-stage" raycat-0.9.1-x86_64-linux-musl
+(cd "$work/release-unit" && sha256sum raycat-0.9.1-*.tar.gz >SHA256SUMS)
+
+if out=$(install_from "$work/release-unit" 2>&1); then
+  fail "релиз с нерабочим юнитом установился как успешный: $out"
+fi
+grep -q 'не поднялась после обновления' <<<"$out" ||
+  fail "нет сообщения о неудачном запуске: $out"
+if grep -q 'Готово' <<<"$out"; then
+  fail "установщик написал «Готово» при ошибке: $out"
+fi
+cmp /etc/systemd/system/raycat.service "$root/deploy/raycat.service" ||
+  fail "после отката юнит не прежний"
+systemctl is-active --quiet raycat || fail "служба не поднялась после отката"
+wait_for "прокси после отката юнита" site_ok
 
 echo "== остановка снимает xray и каталог сокета"
 sudo systemctl stop raycat
