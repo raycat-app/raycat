@@ -56,6 +56,14 @@ archive=
 pkg_dir=
 put_new=0
 bins_changed=0
+prev=
+prev_raycat=
+prev_xray=
+prev_unit=
+unit_changed=0
+started_new=
+service_was_active=
+service_enabled_before=
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'предупреждение: %s\n' "$*" >&2; }
@@ -73,6 +81,11 @@ usage() {
 Без параметров ставит последний stable-выпуск, включает службу systemd и, если
 настройки уже есть, запускает её. Повторный запуск обновляет raycat; служба
 перезапускается, только если файлы изменились.
+
+Перед перезапуском установщик проверяет, что новый raycat читает настройки. Если
+настройки не приняты или служба не поднялась, бинарники и юнит возвращаются к
+прежней версии, служба запускается снова, а установщик завершается с ошибкой. На
+первой установке прежней версии нет: он только сообщает об ошибке.
 
 Параметры:
   --channel stable|dev   канал выпусков (по умолчанию stable)
@@ -570,6 +583,106 @@ wait_active() {
   return 1
 }
 
+# Сохраняет текущий файл в $tmp/.prev: при неудачном обновлении его вернут на место.
+save_previous() {
+  if [ -f "$1" ] && [ ! -L "$1" ]; then
+    cp -p "$1" "$prev/$2" || die "не удалось сохранить $1 для отката"
+    return 0
+  fi
+  return 1
+}
+
+save_installed() {
+  prev=$tmp/.prev
+  mkdir -m 0700 "$prev" || die "не удалось создать $prev для отката"
+  if save_previous "$BIN" raycat; then
+    prev_raycat=1
+  fi
+  if save_previous "$XRAY" xray; then
+    prev_xray=1
+  fi
+  if save_previous "$UNIT" raycat.service; then
+    prev_unit=1
+  fi
+}
+
+# Возвращает файл из $tmp/.prev или убирает новый, если прежнего не было.
+restore_file() {
+  if [ -n "$3" ]; then
+    cp -p "$prev/$2" "$1.new.$$" || return 1
+    if ! mv -f "$1.new.$$" "$1"; then
+      rm -f "$1.new.$$"
+      return 1
+    fi
+  else
+    rm -f "$1" || return 1
+  fi
+}
+
+restore_previous() {
+  ok=1
+  if have_systemd && [ -z "$prev_unit" ]; then
+    systemctl disable raycat >/dev/null 2>&1 || true
+  fi
+  restore_file "$BIN" raycat "$prev_raycat" || ok=
+  restore_file "$XRAY" xray "$prev_xray" || ok=
+  restore_file "$UNIT" raycat.service "$prev_unit" || ok=
+  if have_systemd; then
+    systemctl daemon-reload || ok=
+    if [ -n "$prev_unit" ]; then
+      if [ -n "$service_enabled_before" ]; then
+        systemctl enable raycat >/dev/null 2>&1 || ok=
+      else
+        systemctl disable raycat >/dev/null 2>&1 || true
+      fi
+    fi
+    if [ -n "$prev_raycat" ] && [ -n "$start" ] && [ -n "$service_was_active" ]; then
+      if [ -n "$started_new" ]; then
+        systemctl restart raycat || true
+      else
+        systemctl start raycat || true
+      fi
+      if wait_active; then
+        say "Предыдущая версия raycat снова работает."
+      else
+        warn "предыдущую службу не удалось запустить: journalctl -u raycat -n 50 --no-pager"
+        ok=
+      fi
+    fi
+  fi
+  [ -n "$ok" ]
+}
+
+# Ошибка после замены файлов: вернуть прежнюю версию и выйти ненулевым кодом.
+fail_install() {
+  warn "$1"
+  if [ -n "$prev_raycat$prev_xray$prev_unit" ]; then
+    say "Возвращаю предыдущую версию raycat."
+    if restore_previous; then
+      say "Предыдущая версия восстановлена."
+    else
+      warn "предыдущую версию восстановить не полностью: проверьте файлы и службу вручную"
+    fi
+  else
+    warn "предыдущей версии raycat нет: откат невозможен, установленные файлы оставлены для разбора"
+  fi
+  if have_systemd; then
+    warn "установка не завершена: журнал службы: journalctl -u raycat -n 50 --no-pager"
+  else
+    warn "установка не завершена"
+  fi
+  exit 1
+}
+
+# `check` требует кэш подписок и падает без него, а `config` разбирает файл и
+# проверяет значения без сети и состояния — этого достаточно до перезапуска.
+check_config() {
+  if ! "$BIN" config --config "$CONFIG" >/dev/null 2>/dev/null; then
+    fail_install "raycat $asset_version не принял настройки $CONFIG"
+  fi
+  say "Новый raycat прочитал настройки $CONFIG без ошибок."
+}
+
 setup_service() {
   was_installed=1
   if [ ! -e "$UNIT" ]; then
@@ -580,19 +693,28 @@ setup_service() {
   if [ "$unit_changed" = 1 ]; then
     systemctl daemon-reload
   fi
-  systemctl enable raycat >/dev/null 2>&1 || die "не удалось включить службу: systemctl enable raycat"
+  systemctl enable raycat >/dev/null 2>&1 ||
+    fail_install "не удалось включить службу: systemctl enable raycat"
   if [ -z "$start" ]; then
     say "Служба включена, но не запущена и не перезапущена (--no-start)."
   elif [ -n "$fresh_config" ]; then
     say "Служба включена, но пока не запущена. После указания ссылки подписки выполните:"
     say "  sudo systemctl start raycat"
   elif [ "$was_installed" = 0 ]; then
+    started_new=1
     systemctl start raycat || true
-    report_start
+    if ! wait_active; then
+      fail_install "служба raycat не поднялась после установки"
+    fi
+    say "Служба raycat запущена."
   elif [ "$bins_changed" = 1 ] || [ "$unit_changed" = 1 ]; then
     if service_is_active; then
+      started_new=1
       systemctl restart raycat || true
-      report_start
+      if ! wait_active; then
+        fail_install "служба raycat не поднялась после обновления"
+      fi
+      say "Служба raycat запущена."
     else
       say "Служба остановлена и остаётся остановленной: sudo systemctl start raycat"
     fi
@@ -600,14 +722,6 @@ setup_service() {
     say "Файлы не изменились, службу перезапускать не нужно."
   else
     say "Служба остановлена: sudo systemctl start raycat"
-  fi
-}
-
-report_start() {
-  if wait_active; then
-    say "Служба raycat запущена."
-  else
-    warn "служба не поднялась: смотрите journalctl -u raycat -n 50 --no-pager"
   fi
 }
 
@@ -642,6 +756,16 @@ do_install() {
   verify_attestation
   unpack
 
+  if have_systemd; then
+    if service_is_active; then
+      service_was_active=1
+    fi
+    if systemctl is-enabled --quiet raycat >/dev/null 2>&1; then
+      service_enabled_before=1
+    fi
+  fi
+  save_installed
+
   put_program "$pkg_dir/xray" 0755 "$XRAY"
   put_program "$pkg_dir/raycat" 0755 "$BIN"
   put_optional "$pkg_dir/completions/raycat.bash" "$COMP_BASH"
@@ -661,6 +785,8 @@ do_install() {
     say "Создан пример настроек $CONFIG. Укажите ссылку подписки: sudo raycat init --force"
   fi
 
+  check_config
+
   if have_systemd; then
     setup_service
   else
@@ -670,6 +796,9 @@ do_install() {
     say "вручную, перезапустите его, чтобы он начал использовать новые файлы."
   fi
   check_gateway_tools
+
+  # Успех: копии для отката больше не нужны (на ошибке их убирает cleanup).
+  rm -rf "$prev" 2>/dev/null || true
 
   if running=$("$BIN" --version 2>&1); then
     label=$running
