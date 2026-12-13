@@ -7,7 +7,9 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::style::Style;
 use raycat_proto::{SubscriptionStatus, XrayStatus};
 
-use super::app::{App, ExcludeDialog, Hit, InputMode, Link, Tab, Target};
+use super::app::{
+    App, ExcludeDialog, Focus, Hit, InputMode, Link, ListKind, SettingsState, Tab, Target,
+};
 use super::canvas::{Canvas, GAP, Palette, Seg, fit, wrap};
 use super::pages;
 use crate::render;
@@ -33,14 +35,14 @@ const POPUP_MAX: usize = 96;
 const KEY_COLUMN: usize = 12;
 const SEPARATOR: &str = " · ";
 
-const HELP: [(&str, &str); 20] = [
+const HELP: [(&str, &str); 21] = [
     ("1–5  Tab", "вкладки; Shift+Tab и ← → — перелистывание"),
     ("↑ ↓  j k", "выбор строки, прокрутка"),
     ("PgUp PgDn", "страница вверх и вниз"),
     ("Home End", "в начало и в конец (g G)"),
     (
         "Enter",
-        "подробности узла или подписки; на «Настройках» — изменить строку",
+        "подробности узла или подписки; на «Узлах» Enter и Tab переключают фокус; на «Настройках» — изменить строку",
     ),
     (
         "p",
@@ -69,9 +71,10 @@ const HELP: [(&str, &str); 20] = [
     ("e", "скрыть или показать исключённые узлы (вкладка «Узлы»)"),
     ("/", "поиск по узлам (Enter — применить, Esc — сбросить)"),
     ("w", "в журнале — только предупреждения и ошибки"),
+    ("r", "на «Настройках» — повторить загрузку после ошибки"),
     (
         "Esc",
-        "закрыть подробности и сбросить фильтры; на верхнем уровне — выход",
+        "сбросить фильтры вкладки, закрыть подробности; на верхнем уровне — выход",
     ),
     ("?", "эта справка"),
     ("q  Ctrl+C", "выйти"),
@@ -363,6 +366,7 @@ pub(super) fn brief_phrase(sub: &SubscriptionStatus, now: u64, zone: &TimeZone) 
 
 /// Подсказки «клавиша описание»: клавиша в плашке, описание обычным текстом.
 fn normal_hints(app: &App) -> Vec<Seg> {
+    let wide_nodes = app.screen_width >= super::app::NODE_SPLIT;
     let items: &[(&str, u8)] = match app.tab {
         Tab::Overview => &[
             ("u обновить", 1),
@@ -374,8 +378,33 @@ fn normal_hints(app: &App) -> Vec<Seg> {
         ],
         Tab::Nodes if app.details => &[
             ("Esc назад", 0),
+            ("↑↓ прокрутка", 1),
             ("p закрепить", 1),
             ("t скорость", 1),
+            ("? справка", 0),
+            ("q выход", 0),
+        ],
+        Tab::Nodes if wide_nodes && app.focus == Focus::Details => &[
+            ("↑↓ прокрутка", 1),
+            ("Tab таблица", 2),
+            ("Esc таблица", 0),
+            ("p закрепить", 1),
+            ("t скорость", 1),
+            ("? справка", 0),
+            ("q выход", 0),
+        ],
+        Tab::Nodes if wide_nodes => &[
+            ("↑↓ выбор", 1),
+            ("Tab подробности", 2),
+            ("p закрепить", 1),
+            ("t скорость", 2),
+            ("d мёртвые", 3),
+            ("s подписка", 4),
+            ("o сортировка", 4),
+            ("h скрытые", 4),
+            ("x исключить", 3),
+            ("e исключённые", 4),
+            ("/ поиск", 3),
             ("? справка", 0),
             ("q выход", 0),
         ],
@@ -394,6 +423,14 @@ fn normal_hints(app: &App) -> Vec<Seg> {
             ("? справка", 0),
             ("q выход", 0),
         ],
+        Tab::Subscriptions if app.details => &[
+            ("↑↓ прокрутка", 1),
+            ("Esc закрыть", 0),
+            ("u обновить", 1),
+            ("m маски", 1),
+            ("? справка", 0),
+            ("q выход", 0),
+        ],
         Tab::Subscriptions => &[
             ("↑↓ выбор", 1),
             ("u обновить", 1),
@@ -407,6 +444,12 @@ fn normal_hints(app: &App) -> Vec<Seg> {
             ("↑↓ листать", 1),
             ("w предупреждения", 2),
             ("End к концу", 3),
+            ("? справка", 0),
+            ("q выход", 0),
+        ],
+        Tab::Settings if matches!(app.settings_state, SettingsState::Failed(_)) => &[
+            ("↑↓ выбор", 1),
+            ("r повторить", 0),
             ("? справка", 0),
             ("q выход", 0),
         ],
@@ -539,10 +582,11 @@ fn draw_hint(
     next
 }
 
-fn filter_hint(app: &App) -> Vec<Seg> {
+fn filter_hint(app: &App, width: usize) -> Vec<Seg> {
+    let field = app.filters.text.display(width.saturating_sub(2));
     vec![
-        Seg::new(format!("/{}█", app.filter.text), Tone::Bold, 0),
-        Seg::new("Enter — применить, Esc — сбросить и выйти", Tone::Dim, 1),
+        Seg::new(format!("/{field}"), Tone::Bold, 0),
+        Seg::new("Enter — применить, Esc — сбросить фильтры", Tone::Dim, 1),
     ]
 }
 
@@ -637,7 +681,7 @@ fn bottom(canvas: &mut Canvas<'_>, app: &mut App, status: Vec<Seg>) {
         canvas.line(top + row, 0, vec![seg]);
     }
     if app.input == InputMode::Filter {
-        let hint = filter_hint(app);
+        let hint = filter_hint(app, canvas.width);
         canvas.line(hints_y, 0, hint);
     } else {
         let hints = normal_hints(app);
@@ -715,7 +759,7 @@ fn popup(
 
 fn help_popup(canvas: &mut Canvas<'_>, app: &mut App) {
     let text_width = popup_text(canvas).saturating_sub(KEY_COLUMN);
-    let mut lines: Vec<(String, Tone)> = Vec::new();
+    let mut body: Vec<(String, Tone)> = Vec::new();
     for (keys, text) in HELP {
         for (index, part) in wrap(text, text_width, usize::MAX).into_iter().enumerate() {
             let lead = if index == 0 {
@@ -723,13 +767,40 @@ fn help_popup(canvas: &mut Canvas<'_>, app: &mut App) {
             } else {
                 " ".repeat(KEY_COLUMN)
             };
-            lines.push((format!("{lead}{part}"), Tone::Plain));
+            body.push((format!("{lead}{part}"), Tone::Plain));
         }
     }
-    lines.push((String::new(), Tone::Plain));
-    lines.push(("► выбран   * закреплён вручную".to_owned(), Tone::Dim));
-    lines.push(("Любая клавиша закрывает справку".to_owned(), Tone::Dim));
-    popup(canvas, app, "raycat tui: клавиши", &lines, &[]);
+    body.push((String::new(), Tone::Plain));
+    body.push(("► выбран   * закреплён вручную".to_owned(), Tone::Dim));
+    let width = popup_width(canvas);
+    let needed = body.len().saturating_add(3);
+    let height = needed
+        .min(canvas.height.saturating_sub(4))
+        .max(6)
+        .min(canvas.height);
+    let x = (canvas.width - width) / 2;
+    let y = (canvas.height - height) / 2;
+    app.hits.clear();
+    canvas.clear_rect(x, y, width, height);
+    let title = vec![Seg::new("raycat tui: клавиши", Tone::Header, 0)];
+    let border = canvas.active_frame();
+    let mut inner = canvas.boxed(x, y, width, height, title, border);
+    // Последняя строка окна — подсказка; остальное прокручивается.
+    let rows = inner.height.saturating_sub(1).max(1);
+    app.help_page = rows;
+    app.help_offset = app.help_offset.min(body.len().saturating_sub(rows));
+    for (row, (text, tone)) in body.iter().skip(app.help_offset).take(rows).enumerate() {
+        inner.line(row, 0, vec![Seg::new(text.as_str(), *tone, 0)]);
+    }
+    let remaining = body
+        .len()
+        .saturating_sub(rows.saturating_add(app.help_offset));
+    let footer = if remaining > 0 {
+        format!("Esc закрыть · ещё {remaining} строк · ↑↓ PgUp PgDn")
+    } else {
+        "Esc закрыть · ↑↓ PgUp PgDn".to_owned()
+    };
+    inner.line(rows, 0, vec![Seg::new(footer, Tone::Dim, 0)]);
 }
 
 fn confirm_popup(canvas: &mut Canvas<'_>, app: &mut App) {
@@ -774,7 +845,10 @@ fn masks_popup(canvas: &mut Canvas<'_>, app: &mut App) {
         Tone::Dim,
     );
     lines.push((String::new(), Tone::Plain));
-    lines.push((format!("скрыть: {}█", app.mask_edit), Tone::Bold));
+    let field = app
+        .mask_edit
+        .display(popup_text(canvas).saturating_sub("скрыть: ".len()));
+    lines.push((format!("скрыть: {field}"), Tone::Bold));
     let buttons = [
         ("[Enter] Применить", Target::Key(KeyCode::Enter)),
         ("[Esc] Отмена", Target::Key(KeyCode::Esc)),
@@ -787,12 +861,26 @@ fn sub_popup(canvas: &mut Canvas<'_>, app: &mut App) {
         return;
     };
     let heading = format!("Маски подписки «{}»", edit.subscription);
-    let affected = app.sub_affected(&edit.subscription, edit.kind, &edit.text);
+    let affected = app.sub_affected(&edit.subscription, edit.kind, edit.text.text());
+    let lists = ListKind::ALL
+        .iter()
+        .map(|kind| {
+            let mark = if edit.dirty(*kind) { "*" } else { "" };
+            let name = format!("{}{mark}", kind.key());
+            if *kind == edit.kind {
+                format!("[{name}]")
+            } else {
+                name
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    let mark = if edit.dirty(edit.kind) { " *" } else { "" };
     let mut lines = vec![
-        (format!("Список: {}", edit.kind.title()), Tone::Plain),
-        ("Tab — другой список".to_owned(), Tone::Dim),
+        (format!("Список: {}{mark}", edit.kind.title()), Tone::Plain),
+        (format!("{lists} · Tab — другой список"), Tone::Dim),
         (String::new(), Tone::Plain),
-        (format!("{}█", edit.text), Tone::Bold),
+        (edit.text.display(popup_text(canvas)), Tone::Bold),
     ];
     let note = format!("через запятую, * — любая часть имени · затронет узлов: {affected}");
     lines.extend(wrapped(&note, popup_text(canvas), Tone::Dim));
@@ -804,10 +892,15 @@ fn sub_popup(canvas: &mut Canvas<'_>, app: &mut App) {
 }
 
 /// Заголовок подписок в таблице и подсказках; нужен и вкладкам.
-pub(super) fn subscription_title(count: usize) -> Vec<Seg> {
+pub(super) fn subscription_title(selected: usize, count: usize) -> Vec<Seg> {
+    let position = if count == 0 {
+        "0".to_owned()
+    } else {
+        format!("{}/{}", selected.saturating_add(1).min(count), count)
+    };
     vec![
         Seg::new("Подписки", Tone::Bold, 0),
-        Seg::new(format!("всего {count}"), Tone::Dim, 2),
+        Seg::new(position, Tone::Dim, 2),
     ]
 }
 
@@ -827,7 +920,9 @@ mod tests {
         SettingsView, Status, Tunnel, XHTTP_PROVIDER,
     };
 
-    use super::super::app::{Confirm, Edit, Effect, InputMode, Msg, Setting, Snapshot, Tab};
+    use super::super::app::{
+        Confirm, Edit, Effect, InputMode, LineEdit, Msg, Setting, Snapshot, Tab,
+    };
     use super::*;
 
     const NOW: u64 = 1_790_596_800;
@@ -1332,7 +1427,7 @@ mod tests {
         screen(&mut app, 100, 30);
         let at = app.hit_at(Target::DeadToggle).unwrap();
         click(&mut app, at);
-        assert!(app.filter.hide_dead);
+        assert!(app.filters.hide_dead);
         let lines = screen(&mut app, 100, 30);
         assert!(has_line(&lines, "мёртвые скрыты"), "{lines:?}");
     }
@@ -2130,5 +2225,191 @@ mod tests {
                 .position(|line| line.starts_with('╰'))
                 .unwrap();
         assert_eq!(bottom, 28, "{lines:?}");
+    }
+
+    #[test]
+    fn changed_mask_lists_are_marked_with_a_star() {
+        let mut app = sample_app();
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('m'));
+        for c in "DE*".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let lines = screen(&mut app, 100, 30);
+        assert!(has_line(&lines, "allow*"), "{lines:?}");
+        assert!(
+            has_line(&lines, "Список: allow (только эти узлы) *"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_node_focus_switches_the_border_and_the_hint_without_hiding_details() {
+        let mut app = sample_app();
+        on_nodes(&mut app);
+        let lines = screen(&mut app, 160, 30);
+        assert!(has_line(&lines, "Узел · подробности"), "{lines:?}");
+        assert!(!has_line(&lines, "Enter подробности"), "{lines:?}");
+        assert!(has_line(&lines, "Tab подробности"), "{lines:?}");
+        let terminal = paint(&mut app, 160, 30, true);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 2)].style().fg, Some(Color::Indexed(111)));
+        press(&mut app, KeyCode::Tab);
+        let lines = screen(&mut app, 160, 30);
+        assert!(has_line(&lines, "Tab таблица"), "{lines:?}");
+        assert!(has_line(&lines, "Узел · подробности"), "{lines:?}");
+        let terminal = paint(&mut app, 160, 30, true);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 2)].style().fg, Some(Color::Indexed(239)));
+        let table = 160 * 70 / 100;
+        assert_eq!(
+            buffer[(u16::try_from(table).unwrap(), 2)].style().fg,
+            Some(Color::Indexed(111))
+        );
+    }
+
+    #[test]
+    fn every_help_line_is_reachable_on_a_short_screen() {
+        let mut app = sample_app();
+        press(&mut app, KeyCode::Char('?'));
+        let top = screen(&mut app, 80, 24);
+        assert!(!has_line(&top, "► выбран"), "{top:?}");
+        assert!(has_line(&top, "Esc закрыть"), "{top:?}");
+        press(&mut app, KeyCode::End);
+        let bottom = screen(&mut app, 80, 24);
+        assert!(has_line(&bottom, "► выбран"), "{bottom:?}");
+        assert!(has_line(&bottom, "q  Ctrl+C"), "{bottom:?}");
+        assert!(has_line(&bottom, "Esc закрыть"), "{bottom:?}");
+
+        press(&mut app, KeyCode::Home);
+        let top = screen(&mut app, 44, 12);
+        assert!(!has_line(&top, "► выбран"), "{top:?}");
+        press(&mut app, KeyCode::End);
+        let bottom = screen(&mut app, 44, 12);
+        assert!(has_line(&bottom, "► выбран"), "{bottom:?}");
+        assert!(has_line(&bottom, "q  Ctrl+C"), "{bottom:?}");
+        for line in &bottom {
+            assert!(display_width(line) <= 44, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_run_points_to_init_or_the_config_file_on_every_empty_tab() {
+        let mut app = App::new(NOW);
+        for (key, name) in [
+            (KeyCode::Char('1'), "обзор"),
+            (KeyCode::Char('3'), "подписки"),
+        ] {
+            press(&mut app, key);
+            let lines = screen(&mut app, 160, 30);
+            assert!(
+                has_line(&lines, "raycat init --subscription"),
+                "{name}: {lines:?}"
+            );
+            assert!(
+                has_line(&lines, "/etc/raycat/config.toml"),
+                "{name}: {lines:?}"
+            );
+        }
+        press(&mut app, KeyCode::Char('2'));
+        let lines = screen(&mut app, 100, 30);
+        assert!(has_line(&lines, "raycat init --subscription"), "{lines:?}");
+        assert!(has_line(&lines, "raycat reload"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_full_subscription_error_scrolls_to_its_end() {
+        let mut status = sample_status();
+        status.subscriptions[0].last_error =
+            Some(format!("{} ХВОСТ", "ошибка обновления ".repeat(40)));
+        let mut app = app_with(status, sample_nodes());
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Enter);
+        let top = screen(&mut app, 100, 24);
+        assert!(has_line(&top, "Ошибка полностью:"), "{top:?}");
+        assert!(!has_line(&top, "ХВОСТ"), "{top:?}");
+        press(&mut app, KeyCode::End);
+        let end = screen(&mut app, 100, 24);
+        assert!(has_line(&end, "ХВОСТ"), "{end:?}");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.details);
+    }
+
+    #[test]
+    fn the_subscription_title_counts_the_selected_row_and_the_list_scrolls() {
+        let mut app = sample_app();
+        if let Some(status) = app.status.as_mut() {
+            let template = status.subscriptions[0].clone();
+            status.subscriptions = (0..10)
+                .map(|index| SubscriptionStatus {
+                    name: format!("sub{index}"),
+                    ..template.clone()
+                })
+                .collect();
+        }
+        press(&mut app, KeyCode::Char('3'));
+        let top = screen(&mut app, 80, 24);
+        assert!(has_line(&top, "Подписки · 1/10"), "{top:?}");
+        for _ in 0..9 {
+            press(&mut app, KeyCode::Down);
+        }
+        let bottom = screen(&mut app, 80, 24);
+        assert!(has_line(&bottom, "Подписки · 10/10"), "{bottom:?}");
+        assert!(has_line(&bottom, "sub9"), "{bottom:?}");
+    }
+
+    #[test]
+    fn the_filter_summary_is_in_the_title_and_the_search_chip_is_truncated() {
+        let mut app = sample_app();
+        on_nodes(&mut app);
+        press(&mut app, KeyCode::Char('/'));
+        for _ in 0..30 {
+            press(&mut app, KeyCode::Char('n'));
+        }
+        let wide = screen(&mut app, 160, 30);
+        assert!(has_line(&wide, "поиск: nnnn"), "{wide:?}");
+        let narrow = screen(&mut app, 44, 24);
+        assert!(has_line(&narrow, "поиск"), "{narrow:?}");
+        assert!(app.hit_at(Target::Search).is_some());
+    }
+
+    #[test]
+    fn a_failed_settings_load_is_shown_with_a_retry_hint() {
+        let mut app = sample_app();
+        press(&mut app, KeyCode::Char('5'));
+        app.apply(Msg::Settings(Err("демон не ответил".to_owned())));
+        let lines = screen(&mut app, 100, 30);
+        assert!(has_line(&lines, "Ошибка загрузки"), "{lines:?}");
+        assert!(has_line(&lines, "r — повторить"), "{lines:?}");
+        assert!(has_line(&lines, "r повторить"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_long_field_shows_its_tail_and_cursor_at_44_and_80_columns() {
+        let mut app = sample_app();
+        on_settings(&mut app);
+        app.setting_cursor = Setting::CheckInterval.row();
+        press(&mut app, KeyCode::Enter);
+        app.field = LineEdit::new("9".repeat(120));
+        for width in [44_u16, 80] {
+            let lines = screen(&mut app, width, 30);
+            let line = lines
+                .iter()
+                .find(|line| line.contains("Новое значение"))
+                .unwrap_or_else(|| panic!("{width}: {lines:?}"));
+            assert!(line.contains('█'), "{width}: {line:?}");
+            assert!(line.contains("999"), "{width}: {line:?}");
+            assert!(
+                display_width(line) <= usize::from(width),
+                "{width}: {line:?}"
+            );
+        }
+        press(&mut app, KeyCode::Home);
+        let lines = screen(&mut app, 80, 30);
+        let line = lines
+            .iter()
+            .find(|line| line.contains("Новое значение"))
+            .unwrap();
+        assert!(line.contains("[█9"), "{line:?}");
     }
 }
