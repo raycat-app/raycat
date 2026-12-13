@@ -26,6 +26,8 @@ password=e2e-password
 work=$(mktemp -d)
 pids=()
 daemon_pid=
+# Адреса на lo, которые добавил этот запуск: чужие не трогаем.
+added_addrs=()
 
 fail() {
   echo "ПРОВАЛ: $*" >&2
@@ -38,6 +40,9 @@ cleanup() {
   [ -n "$daemon_pid" ] && kill "$daemon_pid" 2>/dev/null
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
   wait 2>/dev/null
+  for addr in "${added_addrs[@]}"; do
+    sudo ip addr del "$addr" dev lo 2>/dev/null
+  done
   if [ "$status" -ne 0 ]; then
     for log in raycat node panel site tls-site; do
       echo "::group::$log.log"
@@ -54,6 +59,13 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+
+# Запоминает адрес только после успешного добавления: при уборке удаляется ровно
+# то, что добавил скрипт.
+add_loopback() {
+  sudo ip addr add "$1" dev lo
+  added_addrs+=("$1")
+}
 
 wait_for() {
   local what=$1
@@ -148,8 +160,8 @@ refuses() {
 }
 
 "$xray" version
-sudo ip addr add "$node_ip/32" dev lo
-sudo ip addr add "$site_ip/32" dev lo
+add_loopback "$node_ip/32"
+add_loopback "$site_ip/32"
 
 echo "== узел, сайт и панель"
 cat >"$work/node.json" <<EOF
