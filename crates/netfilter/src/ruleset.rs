@@ -25,19 +25,23 @@ const ALWAYS_DIRECT: [Cidr; 4] = [
 ///   заново выбирает маршрут и отправляет пакет на loopback;
 /// * `prerouting` — отдаёт помеченные пакеты прозрачному сокету xray (TPROXY); для
 ///   шлюза локальной сети сама метит пакеты устройств;
-/// * `input` (только для локальной сети) — не пускает устройства напрямую к порту
-///   xray;
+/// * `input` — не пускает к порту xray подключения извне: настоящий tcp/udp на этот
+///   порт приходит без метки перехвата (помеченные пакеты идут из `prerouting` и
+///   уже принадлежат прозрачному сокету);
 /// * `forward` (при kill switch или с локальной сетью) — при kill switch не
 ///   выпускает пересылаемый трафик (bridge-контейнеры, ВМ, чужие netns) наружу,
 ///   кроме ответов на входящие соединения и приватных сетей; без kill switch с
 ///   локальной сетью не пересылает IPv6 устройств;
 /// * `guard` (есть при kill switch или без перехвата IPv6) — не выпускает наружу
-///   то, что не попало в перехват.
+///   то, что не попало в перехват;
+/// * `owner` — маркер принадлежности таблицы raycat; `cleanup` не трогает чужую
+///   таблицу с тем же именем.
 ///
 /// Входящие соединения хоста правила не трогают: ответы на них (`ct direction
-/// reply`) идут мимо перехвата и kill switch, а tcp-соединения, начало которых
-/// правила не видели (открытые до запуска), не перехватываются вовсе: у них нет
-/// метки соединения.
+/// reply`) идут мимо перехвата и kill switch. Tcp-соединение, начало которого
+/// правила не видели (открыто до запуска или conntrack сброшен), без метки
+/// соединения наружу не выпускается: fail-closed важнее сохранения старого
+/// соединения.
 pub fn ruleset(rules: &Rules) -> Result<String> {
     rules.validate()?;
     let (v4, v6) = direct_sets(rules);
@@ -70,10 +74,8 @@ pub fn ruleset(rules: &Rules) -> Result<String> {
     output_chain(&mut push, &parts);
     push(0, String::new());
     prerouting_chain(&mut push, &parts, rules.intercept_ipv6);
-    if let Some(lan) = &parts.lan {
-        push(0, String::new());
-        input_chain(&mut push, &parts, lan);
-    }
+    push(0, String::new());
+    input_chain(&mut push, &parts);
     // Без kill switch и без локальной сети пересылка остаётся как была: forward
     // не нужен. В Docker это значит, что bridge-контейнеры идут наружу напрямую,
     // мимо VPN; им нужен network_mode: service:raycat или отдельный sidecar.
@@ -85,6 +87,10 @@ pub fn ruleset(rules: &Rules) -> Result<String> {
         push(0, String::new());
         guard_chain(&mut push, &parts, rules.kill_switch);
     }
+    push(0, String::new());
+    push(1, "chain owner {".to_owned());
+    push(2, "counter comment \"raycat-owner\"".to_owned());
+    push(1, "}".to_owned());
     push(0, "}".to_owned());
     let mut text = lines.join("\n");
     text.push('\n');
@@ -178,7 +184,13 @@ fn output_chain(push: Push, parts: &Parts) {
     );
     push(
         2,
-        format!("{v4_only}meta l4proto tcp ct mark != {mark} return"),
+        "# не SYN без метки соединения: сброшен conntrack или соединение \
+         открыто до запуска — наружу не выпускаем"
+            .to_owned(),
+    );
+    push(
+        2,
+        format!("{v4_only}meta l4proto tcp ct mark != {mark} drop"),
     );
     push(2, "# остальные tcp и udp уходят в xray".to_owned());
     push(
@@ -270,10 +282,11 @@ fn lan_intercept(push: Push, parts: &Parts, lan: &LanParts) {
 }
 
 /// Перехваченные пакеты доставляются сокету xray со своим (чужим) адресом
-/// назначения, а настоящее обращение к порту xray — это попытка устройства
-/// воспользоваться им напрямую.
-fn input_chain(push: Push, parts: &Parts, lan: &LanParts) {
-    let port = parts.port;
+/// назначения, а настоящее обращение к порту xray — это попытка воспользоваться
+/// им напрямую. TPROXY-пакеты несут метку перехвата и приходят не с `lo`; всё
+/// остальное на этот порт закрыто, даже без локальной сети и с внешнего адреса.
+fn input_chain(push: Push, parts: &Parts) {
+    let Parts { mark, port, .. } = parts;
     push(1, "chain input {".to_owned());
     push(
         2,
@@ -281,13 +294,12 @@ fn input_chain(push: Push, parts: &Parts, lan: &LanParts) {
     );
     push(
         2,
-        "# к порту xray устройства сети напрямую не ходят".to_owned(),
+        "# порт xray не принимает подключения извне: только прозрачные пакеты с меткой".to_owned(),
     );
     push(
         2,
         format!(
-            "iifname \"{}\" meta nfproto ipv4 fib daddr type local meta l4proto {{ tcp, udp }} th dport {port} drop",
-            lan.interface
+            "iifname != \"lo\" meta mark != {mark} meta l4proto {{ tcp, udp }} th dport {port} drop"
         ),
     );
     push(1, "}".to_owned());
@@ -365,11 +377,13 @@ fn guard_chain(push: Push, parts: &Parts, kill_switch: bool) {
     push(2, format!("ip6 daddr {v6} accept"));
     push(
         2,
-        "# соединение, начала которого правила не видели (открыто до запуска): не рвём".to_owned(),
+        "# не SYN без метки соединения: сброшен conntrack или соединение открыто до \
+         запуска — fail-closed"
+            .to_owned(),
     );
     push(
         2,
-        "meta l4proto tcp tcp flags & (fin | syn | rst | ack) != syn accept".to_owned(),
+        "meta l4proto tcp tcp flags & (fin | syn | rst | ack) != syn drop".to_owned(),
     );
     if kill_switch {
         push(2, "# kill switch: всё остальное отклоняется".to_owned());
@@ -476,7 +490,7 @@ mod tests {
             &lines,
             "tcp flags & (fin | syn | rst | ack) == syn ct mark set",
         );
-        let foreign = position(&lines, "meta l4proto tcp ct mark != 0x52540000 return");
+        let foreign = position(&lines, "meta l4proto tcp ct mark != 0x52540000 drop");
         let all = position(&lines, "meta l4proto { tcp, udp } meta mark set");
         assert!(private < start && start < foreign && foreign < all);
         assert!(lines[start].ends_with("ct mark set 0x52540000"));
@@ -488,7 +502,7 @@ mod tests {
         assert!(text.contains("meta nfproto ipv6 reject"));
         assert!(!text.contains("tproxy ip6"));
         assert!(text.contains("meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set"));
-        assert!(text.contains("meta nfproto ipv4 meta l4proto tcp ct mark != 0x52540000 return"));
+        assert!(text.contains("meta nfproto ipv4 meta l4proto tcp ct mark != 0x52540000 drop"));
 
         let rules = Rules {
             intercept_ipv6: true,
@@ -501,7 +515,7 @@ mod tests {
             "без kill switch защищать нечего"
         );
         assert!(!text.contains("meta nfproto ipv4 meta l4proto { tcp, udp }"));
-        assert!(text.contains("\n        meta l4proto tcp ct mark != 0x52540000 return\n"));
+        assert!(text.contains("\n        meta l4proto tcp ct mark != 0x52540000 drop\n"));
     }
 
     #[test]
@@ -520,7 +534,7 @@ mod tests {
             .filter(|line| line.ends_with(" accept"))
             .map(|line| line.trim_end_matches(" accept"))
             .collect();
-        assert_eq!(allowed.len(), 7);
+        assert_eq!(allowed.len(), 6);
         assert_eq!(
             &allowed[..4],
             [
@@ -531,10 +545,8 @@ mod tests {
             ]
         );
         assert!(allowed[4].starts_with("ip daddr {") && allowed[5].starts_with("ip6 daddr {"));
-        assert_eq!(
-            allowed[6],
-            "meta l4proto tcp tcp flags & (fin | syn | rst | ack) != syn"
-        );
+        let dropped = position(&lines, "tcp flags & (fin | syn | rst | ack) != syn drop");
+        assert!(dropped < reject, "не SYN без метки должен отбрасываться");
     }
 
     #[test]
@@ -584,9 +596,15 @@ mod tests {
                 ..Rules::default()
             })
             .unwrap();
-            for chain in ["chain input", "iifname"] {
-                assert!(!text.contains(chain), "{chain}");
-            }
+            assert!(text.contains("chain input"), "порт xray закрыт всегда");
+            assert!(
+                text.contains("iifname != \"lo\""),
+                "только loopback исключён"
+            );
+            assert!(
+                !text.contains("iifname \"eth1\""),
+                "правил локальной сети нет"
+            );
             assert_eq!(text.contains("chain forward"), kill_switch);
         }
     }
@@ -641,14 +659,23 @@ mod tests {
     }
 
     #[test]
-    fn the_xray_port_is_closed_to_devices_and_nothing_else_is_dropped_in_input() {
-        let lines = lines_of(&lan_rules(false));
-        let input = position(&lines, "chain input");
-        assert_eq!(
-            lines[input + 3],
-            "iifname \"eth1\" meta nfproto ipv4 fib daddr type local meta l4proto { tcp, udp } th dport 12345 drop"
-        );
-        assert_eq!(lines[input + 4], "}");
+    fn the_xray_port_is_closed_to_everything_except_loopback_and_tproxy() {
+        for rules in [lan_rules(false), Rules::default()] {
+            let lines = lines_of(&rules);
+            let input = position(&lines, "chain input");
+            assert_eq!(
+                lines[input + 3],
+                "iifname != \"lo\" meta mark != 0x52540000 meta l4proto { tcp, udp } th dport 12345 drop"
+            );
+            assert_eq!(lines[input + 4], "}");
+        }
+    }
+
+    #[test]
+    fn the_table_has_an_owner_marker() {
+        let text = ruleset(&Rules::default()).unwrap();
+        assert!(text.contains("chain owner {"));
+        assert!(text.contains("comment \"raycat-owner\""));
     }
 
     #[test]

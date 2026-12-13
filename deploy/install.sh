@@ -87,7 +87,7 @@ usage() {
                          владелец/репозиторий/.github/workflows/файл.yml;
                          по умолчанию release-stable.yml, для dev — release-dev.yml
   --dry-run              показать, что будет сделано, ничего не меняя
-  --uninstall            удалить raycat; настройки и состояние сохраняются
+  --uninstall            удалить raycat и снять правила перехвата; настройки и состояние сохраняются
   --purge                вместе с --uninstall удалить и настройки с состоянием
   -h, --help             эта справка
 
@@ -446,7 +446,10 @@ type = "proxy"
 # auth_file = "/run/secrets/proxy"   # то же, но логин и пароль читаются из файла
 # kill_switch = true                 # не пускать трафик мимо VPN, пока он недоступен; только gateway, по умолчанию true
 # lan = false                        # пускать устройства локальной сети через шлюз; только gateway, по умолчанию false
-# lan_interface = "br-lan"           # интерфейс устройств; только при lan = true; по умолчанию интерфейс маршрута
+# lan_interface = "br-lan"           # интерфейс устройств; при нескольких частных интерфейсах обязателен.
+#                                    # Без него raycat выбирает частный интерфейс без маршрута по умолчанию:
+#                                    # WAN с default route кандидатом не считается. Если кандидатов несколько,
+#                                    # это ошибка; если единственный несёт default route — предупреждение.
 # lan_subnets = ["192.168.1.0/24"]   # подсети устройств; только при lan = true; по умолчанию подсети интерфейса
 # Контейнеры в обычной bridge-сети через VPN не идут: используйте network_mode:
 # service:raycat или отдельный VPN-sidecar. При kill_switch службой на хосте их
@@ -707,6 +710,12 @@ do_uninstall() {
     act systemctl daemon-reload
   else
     say "systemd не найден: если демон запущен вручную, остановите его сами."
+  fi
+  # Правила перехвата живут в ядре и после аварийной остановки. Снимаем их до
+  # удаления программы; команда идемпотентна и не требует xray или настроек.
+  if [ -x "$BIN" ]; then
+    act "$BIN" netfilter cleanup ||
+      warn "правила перехвата могли остаться: проверьте nft list ruleset и ip rule"
   fi
   act rm -f "$BIN" "$XRAY" "$COMP_BASH" "$COMP_ZSH" "$COMP_FISH" "$MAN_PAGE" "$LICENSE_FILE"
   act rmdir /usr/libexec/raycat /usr/local/share/doc/raycat 2>/dev/null || true

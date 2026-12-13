@@ -82,6 +82,7 @@ enum Route {
     Config,
     Completions,
     Man,
+    Cleanup,
     Help,
     /// Нужны загруженный файл настроек и стор.
     Settings,
@@ -96,6 +97,7 @@ fn route(name: &str) -> Option<Route> {
         "config" => Route::Config,
         "completions" => Route::Completions,
         "man" => Route::Man,
+        "netfilter" => Route::Cleanup,
         "help" => Route::Help,
         "daemon" | "check" | "fetch" | "identity" => Route::Settings,
         _ => return None,
@@ -114,6 +116,7 @@ fn run(matches: &ArgMatches) -> Result<()> {
         Route::Config => return commands::show_config(sub, &env),
         Route::Completions => return manual::completions(sub),
         Route::Man => return manual::man(),
+        Route::Cleanup => return commands::netfilter_cleanup(sub, &env),
         Route::Help => return cli::show_help(sub),
         Route::Settings => {}
     }

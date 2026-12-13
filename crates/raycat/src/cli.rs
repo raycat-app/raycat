@@ -401,6 +401,7 @@ fn utility_commands(command: Command) -> Command {
             )
             .hide(true),
         )
+        .subcommand(netfilter_command())
         .subcommand(
             subcommand(
                 "help",
@@ -414,6 +415,30 @@ fn utility_commands(command: Command) -> Command {
                     .help_heading(ARGUMENTS),
             ),
         )
+}
+
+/// Служебные операции с правилами перехвата: аварийное снятие без xray и демона.
+fn netfilter_command() -> Command {
+    subcommand(
+        "netfilter",
+        "Служебные операции с правилами перехвата (нужны root, nftables и iproute2)",
+        "raycat netfilter <КОМАНДА>",
+    )
+    .subcommand_required(true)
+    .arg_required_else_help(true)
+    .subcommand(
+        subcommand(
+            "cleanup",
+            "Снять правила перехвата после аварийной остановки; xray и подписки не нужны",
+            "raycat netfilter cleanup [ПАРАМЕТРЫ]",
+        )
+        .after_help(
+            "Команда идемпотентна: если правил нет, это не ошибка. Когда есть файл настроек, \
+             берутся его метки и таблица; иначе — значения по умолчанию. Перед запуском \
+             остановите службу: sudo systemctl stop raycat.",
+        )
+        .arg(config_option()),
+    )
 }
 
 /// Значение `--config`; есть только у команд, которые читают настройки.
@@ -760,6 +785,32 @@ mod tests {
     }
 
     #[test]
+    fn netfilter_cleanup_parses_with_its_config() {
+        let matches = command()
+            .try_get_matches_from(["raycat", "netfilter", "cleanup"])
+            .expect("raycat netfilter cleanup");
+        let (name, sub) = matches.subcommand().expect("команда netfilter");
+        assert_eq!(name, "netfilter");
+        let (cleanup, sub) = sub.subcommand().expect("команда cleanup");
+        assert_eq!(cleanup, "cleanup");
+        assert_eq!(config_path(sub), None);
+
+        let matches = command()
+            .try_get_matches_from(["raycat", "netfilter", "cleanup", "--config", "/a.toml"])
+            .expect("raycat netfilter cleanup --config");
+        let (_, sub) = matches.subcommand().expect("команда netfilter");
+        let (_, sub) = sub.subcommand().expect("команда cleanup");
+        assert_eq!(config_path(sub), Some(&PathBuf::from("/a.toml")));
+
+        assert!(
+            command()
+                .try_get_matches_from(["raycat", "netfilter"])
+                .is_err(),
+            "без подкоманды netfilter не запускается"
+        );
+    }
+
+    #[test]
     fn config_takes_the_path_flag() {
         let matches = command()
             .try_get_matches_from(["raycat", "config", "--path"])
@@ -898,6 +949,7 @@ mod tests {
             "update",
             "events",
             "tui",
+            "netfilter",
             "help",
         ] {
             assert!(help.contains(word), "{word}: {help}");

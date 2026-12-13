@@ -338,7 +338,7 @@ fn lan_keys(shown: &mut Shown, lan: &Lan) {
         shown,
         "lan_interface",
         lan.interface.as_deref().map(quoted),
-        "интерфейс маршрута по умолчанию",
+        "частный интерфейс без маршрута по умолчанию",
     );
     if lan.subnets.is_empty() {
         shown.unset("lan_subnets", "подсети этого интерфейса");

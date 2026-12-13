@@ -69,6 +69,9 @@ fn replace_with(exec: &dyn Executor, old: &Rules, new: &Rules) -> Result<Vec<Str
     let routing_changed = old.intercept_mark != new.intercept_mark
         || old.route_table != new.route_table
         || old.rule_priority != new.rule_priority;
+    // Таблица маршрутов может быть общей с другим инструментом. Если номер не
+    // менялся, новые правила уже используют её, и чистить её нельзя.
+    let flush_table = old.route_table != new.route_table;
     let mut warnings = Vec::new();
     for family in [Family::V4, Family::V6] {
         let before = family_enabled(old, family);
@@ -77,7 +80,7 @@ fn replace_with(exec: &dyn Executor, old: &Rules, new: &Rules) -> Result<Vec<Str
             // Blackhole-правило зависит только от метки. Если она не менялась,
             // новое правило уже использует то же самое, и снимать его нельзя.
             let remove_blackhole = !after || old.intercept_mark != new.intercept_mark;
-            if let Err(error) = teardown_routing(exec, old, family, remove_blackhole) {
+            if let Err(error) = teardown_routing(exec, old, family, remove_blackhole, flush_table) {
                 warnings.push(format!("{error:#}"));
             }
         }
@@ -199,6 +202,7 @@ fn table_matches(text: &str, rules: &Rules) -> bool {
         output,
         &["type", "route", "hook", "output", "priority", "mangle"],
     ) || !has_mark(output, rules.intercept_mark)
+        || !has_ct_mark_not(output, rules.intercept_mark)
     {
         return false;
     }
@@ -223,7 +227,60 @@ fn table_matches(text: &str, rules: &Rules) -> bool {
     {
         return false;
     }
-    forward_matches(&table, rules) && lan_matches(&table, rules)
+    input_matches(&table, rules)
+        && forward_matches(&table, rules)
+        && lan_matches(&table, rules)
+        && owner_matches(&table)
+}
+
+/// Порт xray закрыт снаружи всегда, даже без локальной сети: пропускаются только
+/// пакеты с меткой перехвата (их отдал TPROXY) и подключения с loopback.
+fn input_matches(table: &TableContent, rules: &Rules) -> bool {
+    let Some(chain) = table.chain("input") else {
+        return false;
+    };
+    let port = rules.tproxy_port.to_string();
+    chain_has(
+        chain,
+        &["type", "filter", "hook", "input", "priority", "filter"],
+    ) && chain_has(chain, &["iifname", "!=", "\"lo\""])
+        && has_mark_not(chain, rules.intercept_mark)
+        && chain_has(chain, &["th", "dport", port.as_str(), "drop"])
+}
+
+/// Есть ли правило `meta mark != <mark>`: nft печатает метку с ведущими нулями,
+/// поэтому сравнивается число, а не строка.
+fn has_mark_not(chain: &[Vec<String>], mark: u32) -> bool {
+    chain.iter().any(|tokens| {
+        tokens.windows(4).any(|window| {
+            window[0] == "meta"
+                && window[1] == "mark"
+                && window[2] == "!="
+                && parse_mark(&window[3]) == Some(mark)
+        })
+    })
+}
+
+/// Есть ли правило `ct mark != <mark> drop`: именно оно закрывает соединения без
+/// метки после сброса conntrack.
+fn has_ct_mark_not(chain: &[Vec<String>], mark: u32) -> bool {
+    chain.iter().any(|tokens| {
+        tokens.windows(5).any(|window| {
+            window[0] == "ct"
+                && window[1] == "mark"
+                && window[2] == "!="
+                && parse_mark(&window[3]) == Some(mark)
+                && window[4] == "drop"
+        })
+    })
+}
+
+/// Таблица помечена своей цепочкой: `cleanup` не должен удалять чужую таблицу,
+/// если кто-то создал `inet raycat` без raycat.
+fn owner_matches(table: &TableContent) -> bool {
+    table
+        .chain("owner")
+        .is_some_and(|chain| chain_has(chain, &["comment", "\"raycat-owner\""]))
 }
 
 fn guard_matches(chain: &[Vec<String>], rules: &Rules) -> bool {
@@ -236,6 +293,14 @@ fn guard_matches(chain: &[Vec<String>], rules: &Rules) -> bool {
     ) && has_mark(chain, rules.intercept_mark)
         && (last.first().is_some_and(|token| token == "reject")
             || contains_run(last, &["meta", "nfproto", "ipv6", "reject"]))
+        // Старые правила выпускали не-SYN без метки; такие надо заменить.
+        && chain_has(
+            chain,
+            &[
+                "tcp", "flags", "&", "(fin", "|", "syn", "|", "rst", "|", "ack)", "!=", "syn",
+                "drop",
+            ],
+        )
 }
 
 /// Пересылка: при kill switch обязательна цепочка `forward` с ответами на
@@ -296,15 +361,18 @@ fn ends_with_drop(chain: &[Vec<String>]) -> bool {
 
 fn lan_matches(table: &TableContent, rules: &Rules) -> bool {
     let Some(lan) = &rules.lan else {
-        return table.chain("input").is_none();
+        return true;
+    };
+    let Some(prerouting) = table.chain("prerouting") else {
+        return false;
     };
     let interface = format!("\"{}\"", lan.interface);
-    table.chain("input").is_some_and(|chain| {
-        chain_has(
-            chain,
-            &["type", "filter", "hook", "input", "priority", "filter"],
-        ) && chain_has(chain, &["iifname", interface.as_str()])
-    })
+    let port = format!(":{}", rules.tproxy_port);
+    // `nft list` убирает `meta nfproto ipv4` перед `ip saddr`, поэтому проверяем
+    // интерфейс и источник отдельно, а не одной последовательностью.
+    chain_has(prerouting, &["iifname", interface.as_str()])
+        && chain_has(prerouting, &["ip", "saddr"])
+        && chain_has(prerouting, &["tproxy", "ip", "to", port.as_str()])
 }
 
 /// Есть ли в цепочке строка с заданной последовательностью токенов.
@@ -365,6 +433,7 @@ fn install_with(exec: &dyn Executor, rules: &Rules) -> Result<()> {
 }
 
 fn remove_with(exec: &dyn Executor, rules: &Rules) -> Result<()> {
+    ensure_owned(exec)?;
     let mut problems = Vec::new();
     match exec.run("nft", &["-f", "-"], Some(&removal())) {
         Ok(output) if output.success => {}
@@ -372,7 +441,7 @@ fn remove_with(exec: &dyn Executor, rules: &Rules) -> Result<()> {
         Err(error) => problems.push(format!("{error:#}")),
     }
     for family in [Family::V4, Family::V6] {
-        if let Err(error) = teardown_routing(exec, rules, family, true) {
+        if let Err(error) = teardown_routing(exec, rules, family, true, true) {
             problems.push(format!("{error:#}"));
         }
     }
@@ -562,18 +631,51 @@ fn teardown_routing(
     rules: &Rules,
     family: Family,
     remove_blackhole: bool,
+    flush_table: bool,
 ) -> Result<()> {
     let routing = Routing::new(rules, family);
     delete_rule_copies(exec, &routing.rule_args("del"))?;
     if remove_blackhole {
         delete_rule_copies(exec, &routing.blackhole_args("del"))?;
     }
-    exec.run(
-        "ip",
-        &[routing.flag, "route", "flush", "table", &routing.table],
-        None,
-    )?;
+    if flush_table {
+        exec.run(
+            "ip",
+            &[routing.flag, "route", "flush", "table", &routing.table],
+            None,
+        )?;
+    }
     Ok(())
+}
+
+/// Не трогает таблицу `inet raycat`, если она не наша: чужая таблица с тем же
+/// именем остаётся нетронутой, а ошибка объясняет, что делать.
+fn ensure_owned(exec: &dyn Executor) -> Result<()> {
+    let Ok(output) = exec.run("nft", &["list", "table", FAMILY, TABLE], None) else {
+        return Ok(());
+    };
+    if output.success && !output.stdout.trim().is_empty() {
+        let table = TableContent::parse(&output.stdout);
+        if !owner_matches(&table) && !legacy_raycat(&table) {
+            bail!(
+                "таблица {FAMILY} {TABLE} создана не raycat: в ней нет маркера \
+                 \"raycat-owner\" и есть чужие цепочки, не трогаю её"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Таблица до появления маркера или после ручной очистки: только цепочки raycat.
+/// Это позволяет cleanup после аварии, но не даёт удалить чужую таблицу с тем же
+/// именем, у которой есть свои цепочки.
+fn legacy_raycat(table: &TableContent) -> bool {
+    const OWN: [&str; 6] = ["output", "prerouting", "input", "forward", "guard", "owner"];
+    !table.chains.is_empty()
+        && table
+            .chains
+            .iter()
+            .all(|(name, _)| OWN.contains(&name.as_str()))
 }
 
 fn delete_rule_copies(exec: &dyn Executor, args: &[&str]) -> Result<()> {
@@ -662,6 +764,7 @@ mod tests {
             "table inet raycat {\n\
              \tchain output {\n\
              \t\ttype route hook output priority mangle; policy accept;\n\
+             \t\tmeta l4proto tcp ct mark != 0x52540000 drop\n\
              \t\tmeta mark set 0x52540000\n\
              \t}\n\
              \tchain prerouting {\n\
@@ -675,16 +778,28 @@ mod tests {
             );
         }
         text.push_str("\t}\n");
+        text.push_str(
+            "\tchain input {\n\
+             \t\ttype filter hook input priority filter; policy accept;\n\
+             \t\tiifname != \"lo\" meta mark != 0x52540000 meta l4proto { tcp, udp } th dport 12345 drop\n\
+             \t}\n",
+        );
         if !ipv6 {
             text.push_str(
                 "\tchain guard {\n\
                  \t\ttype filter hook output priority filter; policy accept;\n\
                  \t\tmeta mark 0x52430000 accept\n\
                  \t\tmeta mark 0x52540000 accept\n\
+                 \t\ttcp flags & (fin | syn | rst | ack) != syn drop\n\
                  \t\treject with icmpv6 port-unreachable\n\
                  \t}\n",
             );
         }
+        text.push_str(
+            "\tchain owner {\n\
+             \t\tcounter comment \"raycat-owner\"\n\
+             \t}\n",
+        );
         text.push_str("}\n");
         text
     }
@@ -945,6 +1060,55 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_with_the_same_table_does_not_flush_it() {
+        let fake = Fake::new(|line| {
+            if line == "ip -4 rule show" {
+                ok(DEFAULT_RULES)
+            } else {
+                ok("")
+            }
+        });
+        let old = Rules::default();
+        let new = Rules {
+            intercept_mark: 0x5254_0001,
+            rule_priority: 4711,
+            ..Rules::default()
+        };
+        replace_with(&fake, &old, &new).unwrap();
+        let calls = fake.calls();
+        assert!(
+            !calls.iter().any(|call| call.contains("route flush")),
+            "таблица маршрутов общая, чистить её при смене метки нельзя: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_replacement_with_another_table_flushes_the_old_one() {
+        let fake = Fake::new(|line| {
+            if line == "ip -4 rule show" {
+                ok(DEFAULT_RULES)
+            } else {
+                ok("")
+            }
+        });
+        let old = Rules::default();
+        let new = Rules {
+            route_table: 4711,
+            ..Rules::default()
+        };
+        replace_with(&fake, &old, &new).unwrap();
+        let calls = fake.calls();
+        assert!(
+            calls.contains(&"ip -4 route flush table 7263".to_owned()),
+            "таблица старого номера должна очищаться: {calls:?}"
+        );
+        assert!(
+            !calls.contains(&"ip -4 route flush table 4711".to_owned()),
+            "новую таблицу чистить нельзя: {calls:?}"
+        );
+    }
+
+    #[test]
     fn turning_ipv6_off_removes_its_blackhole() {
         let fake = Fake::new(|line| {
             if line == "ip -6 rule show" {
@@ -993,7 +1157,8 @@ mod tests {
         });
         remove_with(&fake, &Rules::default()).unwrap();
         let calls = fake.calls();
-        assert_eq!(calls[0], "nft -f -");
+        assert_eq!(calls[0], "nft list table inet raycat");
+        assert_eq!(calls[1], "nft -f -");
         assert_eq!(*fake.inputs.borrow(), [removal()]);
         assert_eq!(
             calls
@@ -1055,7 +1220,14 @@ mod tests {
 
     /// Дополняет эталонную таблицу цепочками перед закрывающей скобкой.
     fn table_with(ipv6: bool, extra: &str) -> String {
-        let base = table(ipv6);
+        append_chains(table(ipv6), extra)
+    }
+
+    fn table_with_lan(ipv6: bool, extra: &str) -> String {
+        append_chains(lan_table(ipv6), extra)
+    }
+
+    fn append_chains(base: String, extra: &str) -> String {
         let Some(without_close) = base.strip_suffix("}\n") else {
             return base;
         };
@@ -1070,10 +1242,17 @@ mod tests {
         \t\tdrop\n\
         \t}\n";
 
-    const INPUT: &str = "\tchain input {\n\
-        \t\ttype filter hook input priority filter; policy accept;\n\
-        \t\tiifname \"eth1\" meta nfproto ipv4 fib daddr type local meta l4proto { tcp, udp } th dport 12345 drop\n\
-        \t}\n";
+    /// Эталонная таблица с правилами локальной сети в `prerouting`.
+    fn lan_table(ipv6: bool) -> String {
+        let base = table(ipv6);
+        let anchor = "\t\tmeta nfproto ipv4 meta l4proto tcp meta mark 0x52540000 \
+                      tproxy ip to :12345 accept\n";
+        // Так эту строку печатает `nft list`: `meta nfproto ipv4` перед `ip saddr`
+        // опускается, и проверка установки должна это выдерживать.
+        let lan = "\t\tiifname \"eth1\" ip saddr { 10.77.0.0/24 } \
+                   fib daddr type { local, broadcast, multicast } return\n";
+        base.replacen(anchor, &format!("{anchor}{lan}"), 1)
+    }
 
     fn lan_rules() -> Rules {
         Rules {
@@ -1128,9 +1307,9 @@ mod tests {
             "\t\tdrop\n",
             "\t\tiifname \"eth1\" meta nfproto ipv6 drop\n",
         );
-        let text = table_with(false, &format!("{INPUT}{lan_drop}"));
+        let text = table_with_lan(false, &lan_drop);
         assert!(installed_with(&Fake::new(healthy_table(text)), &rules));
-        let wrong = table_with(false, &format!("{INPUT}{FORWARD}"));
+        let wrong = table_with(false, FORWARD);
         assert!(!installed_with(&Fake::new(healthy_table(wrong)), &rules));
     }
 
@@ -1242,7 +1421,7 @@ mod tests {
         };
         let text = table(false)
             .replace("0x52540000", "0x00000099")
-            .replace(":12345", ":7893");
+            .replace("12345", "7893");
         assert!(table_matches(&text, &rules));
         assert!(!table_matches(&table(false), &rules));
     }
@@ -1278,6 +1457,73 @@ mod tests {
             &Fake::new(|line| healthy_with(line, true)),
             &rules
         ));
+    }
+
+    #[test]
+    fn a_foreign_table_with_the_same_name_is_not_removed() {
+        let foreign = table_with(false, "\tchain foreign {\n\t}\n").replace(
+            "\tchain owner {\n\t\tcounter comment \"raycat-owner\"\n\t}\n",
+            "",
+        );
+        let fake = Fake::new(move |line| {
+            if line == "nft list table inet raycat" {
+                ok(&foreign)
+            } else {
+                ok("")
+            }
+        });
+        let error = remove_with(&fake, &Rules::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("не raycat"), "{error}");
+        assert!(error.contains("raycat-owner"), "{error}");
+        assert_eq!(
+            fake.calls(),
+            ["nft list table inet raycat"],
+            "чужую таблицу нельзя даже пытаться удалить"
+        );
+    }
+
+    #[test]
+    fn a_table_from_an_older_raycat_without_the_marker_can_be_removed() {
+        let legacy = table(false).replace(
+            "\tchain owner {\n\t\tcounter comment \"raycat-owner\"\n\t}\n",
+            "",
+        );
+        let fake = Fake::new(move |line| {
+            if line == "nft list table inet raycat" {
+                ok(&legacy)
+            } else {
+                ok("")
+            }
+        });
+        remove_with(&fake, &Rules::default()).expect("старую таблицу raycat можно снять");
+        assert!(fake.calls().iter().any(|call| call == "nft -f -"));
+    }
+
+    #[test]
+    fn the_owner_marker_is_required_for_an_installed_table() {
+        let text = table(false);
+        assert!(table_matches(&text, &Rules::default()));
+        let without_owner = text.replace(
+            "\tchain owner {\n\t\tcounter comment \"raycat-owner\"\n\t}\n",
+            "",
+        );
+        assert!(!table_matches(&without_owner, &Rules::default()));
+    }
+
+    #[test]
+    fn the_xray_port_is_closed_even_without_lan() {
+        let text = table(false);
+        assert!(table_matches(&text, &Rules::default()));
+        let without_input = text.replace(
+            "\tchain input {\n\
+             \t\ttype filter hook input priority filter; policy accept;\n\
+             \t\tiifname != \"lo\" meta mark != 0x52540000 meta l4proto { tcp, udp } th dport 12345 drop\n\
+             \t}\n",
+            "",
+        );
+        assert!(!table_matches(&without_input, &Rules::default()));
     }
 
     #[test]

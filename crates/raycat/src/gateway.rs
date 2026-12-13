@@ -4,6 +4,7 @@ use std::fs;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use raycat_config::Config;
 use raycat_netfilter::Rules;
 
 use crate::log::{Latch, Level, debug, error, info, warn};
@@ -11,6 +12,10 @@ use crate::plan;
 
 /// Как часто проверяется, что таблица и правило маршрутизации на месте.
 pub(crate) const GUARD_INTERVAL: Duration = Duration::from_secs(30);
+/// Как часто пересчитывается автоматически выбранная локальная сеть: адрес
+/// интерфейса и подсети могут смениться (DHCP, новая сеть), а правила должны
+/// соответствовать. Чаще, чем раз в это время, `ip addr` не дёргаем.
+pub(crate) const LAN_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 const CAP_NET_ADMIN: u32 = 12;
 const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
@@ -53,6 +58,13 @@ pub(crate) fn install(rules: &Rules) -> Result<()> {
     );
     if let Some(lan) = &rules.lan {
         info!("{}", plan::describe_lan(lan));
+        if raycat_netfilter::has_default_route(&lan.interface) {
+            warn!(
+                "интерфейс локальной сети {} несёт маршрут по умолчанию: на хосте с несколькими \
+                 сетями задайте lan_interface явно, иначе устройства могут остаться без перехвата",
+                lan.interface
+            );
+        }
         let forwarding = fs::read_to_string(IP_FORWARD).unwrap_or_default();
         if !rules.kill_switch && forwarding_enabled(&forwarding) {
             warn!(
@@ -78,6 +90,34 @@ pub(crate) fn replace(old: &Rules, new: &Rules) -> Result<()> {
 
 fn forwarding_enabled(text: &str) -> bool {
     text.trim() == "1"
+}
+
+/// Пересчитывает автоматическую локальную сеть и заменяет правила, если интерфейс
+/// или подсети изменились. Явно заданные `lan_interface`/`lan_subnets` не меняются:
+/// результат совпадает с текущими правилами. Ошибка не отменяет проверку правил.
+pub(crate) fn refresh_lan(config: &Config, current: &Rules) -> Result<Option<Rules>> {
+    let next = refresh_rules(current, || plan::gateway_rules(config), replace)?;
+    if let Some(lan) = next.as_ref().and_then(|rules| rules.lan.as_ref()) {
+        info!("локальная сеть изменилась: {}", plan::describe_lan(lan));
+    }
+    Ok(next)
+}
+
+/// Чистая часть [`refresh_lan`]: определить новые правила, сравнить и применить.
+/// Вынесена, чтобы проверять замену без `nft`/`ip`.
+fn refresh_rules<D, A>(current: &Rules, detect: D, apply: A) -> Result<Option<Rules>>
+where
+    D: FnOnce() -> Result<Option<Rules>>,
+    A: FnOnce(&Rules, &Rules) -> Result<()>,
+{
+    let Some(next) = detect()? else {
+        return Ok(None);
+    };
+    if next == *current {
+        return Ok(None);
+    }
+    apply(current, &next)?;
+    Ok(Some(next))
 }
 
 /// Снимает правила при штатной остановке; ошибка только пишется в лог.
@@ -145,5 +185,59 @@ mod tests {
     fn unreadable_status_is_not_a_verdict() {
         assert_eq!(has_capability("", CAP_NET_ADMIN), None);
         assert_eq!(has_capability("CapEff:\tzzz\n", CAP_NET_ADMIN), None);
+    }
+
+    fn lan_rules(subnet: &str) -> Rules {
+        Rules {
+            lan: Some(raycat_netfilter::Lan {
+                interface: "eth1".to_owned(),
+                subnets: vec![subnet.parse().expect("подсеть")],
+            }),
+            ..Rules::default()
+        }
+    }
+
+    #[test]
+    fn a_changed_auto_lan_replaces_the_rules() {
+        let old = lan_rules("10.77.0.0/24");
+        let new = lan_rules("10.78.0.0/24");
+        let mut replaced = false;
+        let next = refresh_rules(
+            &old,
+            || Ok(Some(new.clone())),
+            |before, after| {
+                assert_eq!(before, &old);
+                assert_eq!(after, &new);
+                replaced = true;
+                Ok(())
+            },
+        )
+        .expect("замена правил");
+        assert!(replaced);
+        assert_eq!(next, Some(new));
+    }
+
+    #[test]
+    fn an_unchanged_lan_does_not_touch_the_rules() {
+        let rules = lan_rules("10.77.0.0/24");
+        let next = refresh_rules(
+            &rules,
+            || Ok(Some(rules.clone())),
+            |_, _| panic!("замена не должна вызываться"),
+        )
+        .expect("сравнение правил");
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn a_failed_detection_keeps_the_current_rules() {
+        let rules = lan_rules("10.77.0.0/24");
+        let error = refresh_rules(
+            &rules,
+            || Err(anyhow::anyhow!("интерфейс пропал")),
+            |_, _| panic!("замена не должна вызываться"),
+        )
+        .expect_err("ошибка определения");
+        assert!(error.to_string().contains("интерфейс пропал"));
     }
 }

@@ -18,7 +18,8 @@ table inet raycat {
         # tcp перехватывается, только если правила видели начало соединения (SYN):
         # открытое до запуска (ssh к хосту) продолжает идти как шло
         meta l4proto tcp tcp flags & (fin | syn | rst | ack) == syn ct mark set 0x52540000
-        meta l4proto tcp ct mark != 0x52540000 return
+        # не SYN без метки соединения: сброшен conntrack или соединение открыто до запуска — наружу не выпускаем
+        meta l4proto tcp ct mark != 0x52540000 drop
         # остальные tcp и udp уходят в xray
         meta l4proto { tcp, udp } meta mark set 0x52540000
     }
@@ -30,6 +31,12 @@ table inet raycat {
         meta nfproto ipv4 meta l4proto udp meta mark 0x52540000 tproxy ip to :12345 accept
         meta nfproto ipv6 meta l4proto tcp meta mark 0x52540000 tproxy ip6 to :12345 accept
         meta nfproto ipv6 meta l4proto udp meta mark 0x52540000 tproxy ip6 to :12345 accept
+    }
+
+    chain input {
+        type filter hook input priority filter; policy accept;
+        # порт xray не принимает подключения извне: только прозрачные пакеты с меткой
+        iifname != "lo" meta mark != 0x52540000 meta l4proto { tcp, udp } th dport 12345 drop
     }
 
     chain forward {
@@ -52,9 +59,13 @@ table inet raycat {
         ct direction reply accept
         ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } accept
         ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } accept
-        # соединение, начала которого правила не видели (открыто до запуска): не рвём
-        meta l4proto tcp tcp flags & (fin | syn | rst | ack) != syn accept
+        # не SYN без метки соединения: сброшен conntrack или соединение открыто до запуска — fail-closed
+        meta l4proto tcp tcp flags & (fin | syn | rst | ack) != syn drop
         # kill switch: всё остальное отклоняется
         reject
+    }
+
+    chain owner {
+        counter comment "raycat-owner"
     }
 }
