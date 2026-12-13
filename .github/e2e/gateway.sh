@@ -37,6 +37,14 @@ canary=http://11.30.0.50/
 nodes_inet=(11.40.0.11 11.40.0.12)
 nodes_wan=(11.30.0.11 11.30.0.12)
 
+# config.toml лежит в репозитории и смонтирован в контейнер: проверка reload правит
+# его на лету, поэтому копия для восстановления делается до правок, а trap возвращает
+# файл даже при падении посреди проверки.
+scratch=
+config_file="$here/gateway/config.toml"
+config_backup=
+config_dirty=false
+
 fail() {
   echo "ПРОВАЛ: $*" >&2
   exit 1
@@ -59,12 +67,17 @@ cleanup() {
   fi
   "${compose[@]}" --profile lifecycle down --volumes --remove-orphans --timeout 3 >/dev/null 2>&1
   docker rm -f raycat-e2e-leak raycat-e2e-unready >/dev/null 2>&1
+  if [ "$config_dirty" = true ] && [ -n "$config_backup" ]; then
+    cp "$config_backup" "$config_file"
+  fi
   rm -rf "$scratch"
   exit "$status"
 }
 trap cleanup EXIT
 
 scratch=$(mktemp -d)
+config_backup="$scratch/config.toml"
+cp "$config_file" "$config_backup"
 
 app_run() { docker exec "$app" "$@"; }
 gateway_run() { docker exec "$gateway" "$@"; }
@@ -255,14 +268,16 @@ if [ "$mode" = guard ]; then
 fi
 
 echo "== raycat reload: правка ключа журнала применяется на лету, xray не перезапускается"
-sed -i 's/^level = "debug"$/level = "info"/' "$here/gateway/config.toml"
+config_dirty=true
+sed -i 's/^level = "debug"$/level = "info"/' "$config_file"
 reload_out=$(gateway_run raycat reload --json) || fail "raycat reload не отработал: $reload_out"
 grep -q '"changed": true' <<<"$reload_out" || fail "raycat reload не заметил правку файла: $reload_out"
 grep -q '"xray_restart": false' <<<"$reload_out" || fail "правка журнала перезапустила xray: $reload_out"
 grep -q '"restart_required": \[\]' <<<"$reload_out" || fail "правка журнала требует перезапуска: $reload_out"
 again_out=$(gateway_run raycat reload --json) || fail "повторный raycat reload не отработал: $again_out"
 grep -q '"changed": false' <<<"$again_out" || fail "повторный reload без правок показал изменения: $again_out"
-sed -i 's/^level = "info"$/level = "debug"/' "$here/gateway/config.toml"
+cp "$config_backup" "$config_file"
+config_dirty=false
 gateway_run raycat reload >/dev/null || fail "не удалось вернуть журнал на debug"
 expect_via_node "$site" "${nodes_inet[@]}"
 echo "  правка log.level применена без перезапуска"

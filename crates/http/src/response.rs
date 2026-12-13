@@ -626,4 +626,107 @@ mod tests {
             }
         }
     }
+
+    /// Детерминированный xorshift64*: одинаковые входы на всех машинах и в CI.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, max: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(max).unwrap_or(1)).unwrap_or(0)
+        }
+
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            let len = self.below(max + 1);
+            (0..len)
+                .map(|_| u8::try_from(self.next() % 256).unwrap_or(0))
+                .collect()
+        }
+    }
+
+    const HEADS: [&str; 7] = [
+        "HTTP/1.1 200 OK\r\n",
+        "HTTP/1.1 204 No Content\r\n",
+        "HTTP/1.0 404 Not Found\r\n",
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n",
+        "HTTP/1.1 999 X\r\n",
+        "HTTP/1.1 20 OK\r\n",
+        "SSH-2.0\r\n",
+    ];
+    const HEADERS: [&str; 10] = [
+        "Content-Length: 5",
+        "Content-Length: 999999999999999999999",
+        "Content-Length: 4096",
+        "Transfer-Encoding: chunked",
+        "Transfer-Encoding: gzip, chunked",
+        "Content-Encoding: gzip",
+        "Content-Encoding: deflate, br",
+        "Content-Encoding: zstd",
+        "Content-Encoding: identity",
+        "X: \u{1b}[31m",
+    ];
+    const PIECES: [&str; 10] = [
+        "5\r\nhello\r\n",
+        "0\r\n\r\n",
+        "0\r\nX-T: 1\r\n\r\n",
+        "ffffffffffffffff\r\n",
+        "10000000000000000\r\n",
+        "-1\r\n",
+        "5;ext=1\r\nhello\r\n",
+        "\r\n",
+        "zz\r\n",
+        "5\r\nhel",
+    ];
+
+    fn sample(rng: &mut Rng) -> Vec<u8> {
+        if rng.below(4) == 0 {
+            return rng.bytes(1024);
+        }
+        let mut raw = HEADS[rng.below(HEADS.len())].as_bytes().to_vec();
+        for _ in 0..rng.below(5) {
+            raw.extend_from_slice(HEADERS[rng.below(HEADERS.len())].as_bytes());
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"\r\n");
+        if rng.below(2) == 0 {
+            for _ in 0..rng.below(5) {
+                raw.extend_from_slice(PIECES[rng.below(PIECES.len())].as_bytes());
+            }
+        } else {
+            raw.extend(rng.bytes(512));
+        }
+        raw
+    }
+
+    #[test]
+    fn random_responses_do_not_panic_and_stay_within_limits() {
+        let mut rng = Rng::new(0x00ff_1234_abcd_5678);
+        let methods = ["GET", "HEAD", "POST"];
+        for _ in 0..3000 {
+            let raw = sample(&mut rng);
+            let max = [64, 256, 4096][rng.below(3)];
+            let method = methods[rng.below(methods.len())];
+            let result = read_response(&mut Cursor::new(raw), method, max);
+            if let Ok(response) = result {
+                assert!(
+                    response.body.len() <= max,
+                    "тело больше лимита: {} > {max}",
+                    response.body.len()
+                );
+                assert!((100..=999).contains(&response.status));
+            }
+        }
+    }
 }

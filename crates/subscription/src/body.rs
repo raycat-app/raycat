@@ -470,4 +470,87 @@ mod tests {
         let body = parse(text.as_bytes());
         assert_eq!(names(&body), ["b.example.com:443"]);
     }
+
+    /// Детерминированный xorshift64*: одинаковые входы на всех машинах и в CI.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, max: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(max).unwrap_or(1)).unwrap_or(0)
+        }
+
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            let len = self.below(max + 1);
+            (0..len)
+                .map(|_| u8::try_from(self.next() % 256).unwrap_or(0))
+                .collect()
+        }
+    }
+
+    const LINES: [&str; 13] = [
+        "\u{feff}#profile-title: base64:0JzQvtC5",
+        "#routing: happ://routing/off",
+        "vless://00000000-0000-0000-0000-000000000000@a.example.com:443?security=tls#A",
+        "trojan://pw@b.example.com:443?type=ws&path=%2F#B",
+        "ss://YWVzLTEyOC1nY206cHc=@c.example.com:8388#C",
+        "hy2://auth@d.example.com:443?obfs=salamander&obfs-password=m#D",
+        "happ://crypt5/AAAA",
+        "happ://routing/onadd/e30=",
+        "proxies:",
+        "{\"outbounds\":[{\"protocol\":\"vless\"}]}",
+        "[{\"remarks\":\"x\",\"outbounds\":[]}]",
+        "<!DOCTYPE html>",
+        "not a link",
+    ];
+
+    fn structured(rng: &mut Rng) -> String {
+        let mut text = String::new();
+        for _ in 0..rng.below(8) {
+            text.push_str(LINES[rng.below(LINES.len())]);
+            text.push('\n');
+        }
+        if rng.below(3) == 0 {
+            STANDARD.encode(text)
+        } else {
+            text
+        }
+    }
+
+    fn check_bounded(body: &Body) {
+        assert!(body.headers.len() <= MAX_BODY_HEADERS);
+        if let Ok(content) = &body.content {
+            assert!(content.nodes.len() <= MAX_NODES);
+            assert!(content.warnings.len() <= 101);
+            for node in &content.nodes {
+                assert_eq!(node.outbounds.len(), 1);
+                assert!(node.name.chars().count() <= 200);
+            }
+        }
+    }
+
+    #[test]
+    fn random_bodies_do_not_panic_and_stay_bounded() {
+        let mut rng = Rng::new(0x0bad_c0de_1234_5678);
+        for index in 0..3000 {
+            let input = if index % 3 == 0 {
+                rng.bytes(2048)
+            } else {
+                structured(&mut rng).into_bytes()
+            };
+            check_bounded(&parse(&input));
+        }
+    }
 }

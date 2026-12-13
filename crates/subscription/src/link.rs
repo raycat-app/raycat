@@ -1034,4 +1034,124 @@ mod tests {
         ));
         assert_eq!(ob["streamSettings"]["tlsSettings"]["serverName"], "one");
     }
+
+    /// Детерминированный xorshift64*: одинаковые входы на всех машинах и в CI.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, max: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(max).unwrap_or(1)).unwrap_or(0)
+        }
+
+        fn noise(&mut self, parts: &[&str]) -> String {
+            let mut out = String::new();
+            for _ in 0..self.below(24) {
+                out.push_str(parts[self.below(parts.len())]);
+            }
+            out
+        }
+    }
+
+    const PARTIAL_LINKS: [&str; 24] = [
+        "vless://",
+        "vmess://",
+        "trojan://",
+        "ss://",
+        "hy2://",
+        "hysteria2://",
+        "wireguard://",
+        "@",
+        ":",
+        "/",
+        "?",
+        "&",
+        "=",
+        "#",
+        "%",
+        "%2F",
+        "%zz",
+        "[::1]",
+        "2001:db8::1",
+        "security=reality&pbk=",
+        "type=ws&path=%2Fws&sni=x",
+        "insecure=1&obfs=salamander",
+        "2022-blake3-aes-128-gcm:cHc=",
+        "\u{1b}\u{202e} 🇳🇱",
+    ];
+
+    #[test]
+    fn random_links_do_not_panic_and_stay_bounded() {
+        let mut rng = Rng::new(0x1c0f_ffee_1234_5678);
+        for _ in 0..3000 {
+            let input = rng.noise(&PARTIAL_LINKS);
+            let result = parse(&input);
+            if let Ok(link) = result {
+                assert!(
+                    link.node.name.chars().count() <= MAX_NAME,
+                    "имя длиннее лимита: {input:?}"
+                );
+                assert_eq!(link.node.outbounds.len(), 1, "{input:?}");
+                assert!(
+                    !link
+                        .node
+                        .name
+                        .chars()
+                        .any(|c| matches!(c, '\u{1b}' | '\u{202e}')),
+                    "в имени остались управляющие символы: {input:?}"
+                );
+                assert!(link.warnings.len() <= 16, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mutated_valid_links_do_not_panic() {
+        let bases = [
+            format!("vless://{UUID}@a.example.com:443?security=tls&type=ws&path=%2Fp#A"),
+            format!(
+                "vmess://{}",
+                STANDARD.encode(format!(
+                    r#"{{"v":"2","add":"a.example.com","port":"443","id":"{UUID}"}}"#
+                ))
+            ),
+            "trojan://p%40ss@t.example.com:8443?type=grpc&serviceName=g#T".to_owned(),
+            format!(
+                "ss://{}@s.example.com:8388#S",
+                STANDARD.encode("aes-128-gcm:pw")
+            ),
+            "hysteria2://auth@hy.example.com:443?obfs=salamander&obfs-password=m#H".to_owned(),
+        ];
+        let mut rng = Rng::new(0x5eed_0f0f_0f0f_0f0f);
+        for _ in 0..3000 {
+            let base = &bases[rng.below(bases.len())];
+            let mut chars: Vec<char> = base.chars().collect();
+            let changes = rng.below(8);
+            for _ in 0..changes {
+                let at = rng.below(chars.len());
+                let replacement = PARTIAL_LINKS[rng.below(PARTIAL_LINKS.len())]
+                    .chars()
+                    .next()
+                    .unwrap_or('?');
+                chars[at] = replacement;
+            }
+            let input: String = chars.into_iter().collect();
+            if let Ok(link) = parse(&input) {
+                assert!(link.node.name.chars().count() <= MAX_NAME, "{input:?}");
+                assert_eq!(link.node.outbounds.len(), 1, "{input:?}");
+            }
+        }
+    }
 }

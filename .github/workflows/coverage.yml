@@ -1,0 +1,51 @@
+name: Покрытие
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".github/assets/**"
+  schedule:
+    # Раз в неделю, чтобы деградация покрытия была видна и без правок кода.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # Покрытию хватает строк кода: полный debug заметно раздувает сборку и кэш.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  coverage:
+    name: Порог покрытия строк
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          add-rust-environment-hash-key: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
+      - name: Инструменты LLVM
+        run: rustup component add llvm-tools-preview
+      # Порог общий по строкам: он не даёт незаметно выпасть целым модулям (например,
+      # циклу событий TUI, который проверяется только запуском бинарника под pty).
+      - name: Покрытие
+        run: cargo llvm-cov --workspace --all-features --locked --fail-under-lines 85

@@ -957,7 +957,10 @@ mod tests {
         assert!(!shared.publish_nodes(sample_nodes()));
     }
 
+    // Поле `_pinned` намеренно с подчёркиванием: оно живёт ради дескриптора, а
+    // читает его только этот тест.
     #[test]
+    #[allow(clippy::used_underscore_binding)]
     fn the_socket_guard_removes_only_its_own_socket() {
         use std::os::unix::net::UnixListener;
 
