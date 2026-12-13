@@ -14,8 +14,14 @@ pub const DEFAULT_TPROXY_PORT: u16 = 12345;
 /// Номер таблицы маршрутизации: вне зарезервированных (0, 253–255) и вне
 /// обычных для Tailscale (52) и wg-quick (51820).
 pub const DEFAULT_ROUTE_TABLE: u32 = 7263;
-/// Должен быть меньше 32766: правило с меньшим числом просматривается раньше `main`.
+/// Приоритет правила перехвата. Должен быть ниже запасного blackhole-правила
+/// [`DEFAULT_BLACKHOLE_PRIORITY`]: тогда пакет сначала ищет таблицу перехвата
+/// и только потом попадает под отбрасывание.
 pub const DEFAULT_RULE_PRIORITY: u32 = 7263;
+/// Запасное правило: помеченный пакет, для которого пропало правило перехвата или
+/// маршрут в его таблице, отбрасывается, а не уходит напрямую. Стоит ниже правила
+/// перехвата и выше `main` (32766).
+pub const DEFAULT_BLACKHOLE_PRIORITY: u32 = 32765;
 
 /// Сети, к которым трафик идёт напрямую: приватные, link-local, CGNAT.
 pub const DEFAULT_BYPASS: [Cidr; 7] = [
@@ -30,7 +36,7 @@ pub const DEFAULT_BYPASS: [Cidr; 7] = [
 
 const MAX_BYPASS: usize = 1024;
 const RESERVED_TABLES: [u32; 4] = [0, 253, 254, 255];
-const MAX_RULE_PRIORITY: u32 = 32765;
+const MAX_RULE_PRIORITY: u32 = DEFAULT_BLACKHOLE_PRIORITY - 1;
 const MAX_INTERFACE_BYTES: usize = 15;
 pub const MAX_LAN_SUBNETS: usize = 32;
 const LAN_PREFIXES: std::ops::RangeInclusive<u8> = 8..=31;
@@ -151,7 +157,10 @@ impl Rules {
             );
         }
         if !(1..=MAX_RULE_PRIORITY).contains(&self.rule_priority) {
-            bail!("приоритет правила маршрутизации должен быть от 1 до {MAX_RULE_PRIORITY}");
+            bail!(
+                "приоритет правила маршрутизации должен быть от 1 до {MAX_RULE_PRIORITY}: \
+                 он должен стоять выше запасного blackhole-правила {DEFAULT_BLACKHOLE_PRIORITY}"
+            );
         }
         if self.bypass.len() > MAX_BYPASS {
             bail!("в списке сетей мимо перехвата больше {MAX_BYPASS} записей");
@@ -178,6 +187,9 @@ mod tests {
         let rules = Rules::default();
         rules.validate().unwrap();
         assert_ne!(rules.own_mark, rules.intercept_mark);
+        let fallback = DEFAULT_BLACKHOLE_PRIORITY;
+        assert!(rules.rule_priority < fallback);
+        assert!(fallback < 32766, "blackhole должен быть выше main");
         assert_eq!(rules.bypass.len(), 7);
         assert!(!rules.kill_switch);
         assert!(!rules.intercept_ipv6);
@@ -205,6 +217,16 @@ mod tests {
         assert!(broken(|r| r.route_table = 0).contains("зарезервирована"));
         assert!(broken(|r| r.rule_priority = 0).contains("приоритет"));
         assert!(broken(|r| r.rule_priority = 32766).contains("приоритет"));
+        assert!(
+            broken(|r| r.rule_priority = DEFAULT_BLACKHOLE_PRIORITY).contains("приоритет"),
+            "приоритет перехвата не должен совпадать с запасным blackhole-правилом"
+        );
+        Rules {
+            rule_priority: MAX_RULE_PRIORITY,
+            ..Rules::default()
+        }
+        .validate()
+        .unwrap();
         assert!(broken(|r| r.bypass = vec![Cidr::v4(0, 0, 0, 0, 0)]).contains("целиком"));
         assert!(broken(|r| r.bypass = vec![Cidr::v4(10, 0, 0, 0, 8); 1025]).contains("больше"));
     }

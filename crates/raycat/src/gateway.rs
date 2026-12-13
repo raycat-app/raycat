@@ -89,8 +89,9 @@ pub(crate) fn remove(rules: &Rules) {
 }
 
 /// Возвращает правила, если их кто-то сбросил: kill switch держится на правиле
-/// маршрутизации, а `docker restart` и сторонние инструменты сбрасывают его. Пока
-/// восстановить не получается, о потере пишется один раз, а не при каждой проверке.
+/// маршрутизации и содержимом таблицы nftables, а `docker restart` и сторонние
+/// инструменты сбрасывают их. Пока восстановить не получается, о потере пишется
+/// один раз, а не при каждой проверке.
 pub(crate) fn guard(rules: &Rules, lost: &mut Latch) {
     if raycat_netfilter::is_installed(rules) {
         lost.clear();
@@ -99,7 +100,7 @@ pub(crate) fn guard(rules: &Rules, lost: &mut Latch) {
     let first = lost.level("правила перехвата пропали") == Level::Warn;
     if first {
         warn!(
-            "правила перехвата пропали (таблица nftables или правило маршрутизации), ставлю заново"
+            "правила перехвата пропали (таблица nftables, её правила или маршрутизация), ставлю заново"
         );
     }
     match raycat_netfilter::install(rules) {

@@ -70,7 +70,8 @@ default() { "$ctl" defaults | awk -v key="$1" '$1 == key { print $2 }'; }
 own_mark=$(default own_mark)
 table=$(default table)
 port=$(default port)
-test -n "$own_mark" && test -n "$table" && test -n "$port"
+blackhole_priority=$(default blackhole_priority)
+test -n "$own_mark" && test -n "$table" && test -n "$port" && test -n "$blackhole_priority"
 
 sudo ip netns add "$client"
 sudo ip netns add "$server"
@@ -94,6 +95,7 @@ in_server ip addr add fd00:99::1/64 dev rcnft-s nodad
 : >"$work/peers.log"
 
 rule_count() { in_client ip "$1" rule show | grep -c fwmark || true; }
+blackhole_count() { in_client ip "$1" rule show | grep -c "^$blackhole_priority:.*blackhole" || true; }
 
 assert_clean() {
   local vtable=${1:-$table} family
@@ -128,9 +130,12 @@ for name in "${!variants[@]}"; do
     fail "ctl print для $name не совпадает с эталоном"
   in_client "$ctl" install "${flags[@]}"
   in_client nft list table inet raycat >/dev/null || fail "после install нет таблицы ($name)"
-  [ "$(rule_count -4)" = 1 ] || fail "после install не одно правило ip rule ($name)"
+  [ "$(rule_count -4)" = 2 ] || fail "после install не два правила ip rule ($name)"
+  [ "$(blackhole_count -4)" = 1 ] || fail "после install нет запасного blackhole-правила ($name)"
+  in_client ip -4 route get 203.0.113.1 mark "$(default intercept_mark)" >/dev/null ||
+    fail "маршрут перехвата не работает ($name)"
   in_client "$ctl" install "${flags[@]}"
-  [ "$(rule_count -4)" = 1 ] || fail "повторная установка размножила ip rule ($name)"
+  [ "$(rule_count -4)" = 2 ] || fail "повторная установка размножила ip rule ($name)"
   in_client "$ctl" remove "${flags[@]}"
   assert_clean "$vtable"
   in_client "$ctl" remove "${flags[@]}"
@@ -360,6 +365,7 @@ lan_no_leak() {
 lan_no_leaks() { parallel_no_leak lan_hits in_lclient "$@"; }
 
 lan_rule_count() { in_lrouter ip -4 rule show | grep -c fwmark || true; }
+lan_blackhole_count() { in_lrouter ip -4 rule show | grep -c "^$blackhole_priority:.*blackhole" || true; }
 
 echo "== шлюз для локальной сети: клиент, маршрутизатор и интернет в трёх пространствах"
 for ns in "$lan_client" "$lan_router" "$lan_server"; do
@@ -413,7 +419,8 @@ echo "== ip_forward=0: перехват работает без пересылк
 in_lrouter sysctl -qw net.ipv4.ip_forward=0
 in_lrouter "$ctl" install "${lan_flags[@]}"
 [ "$(in_lrouter cat /proc/sys/net/ipv4/ip_forward)" = 0 ] || fail "установка правил изменила ip_forward"
-[ "$(lan_rule_count)" = 1 ] || fail "после install не одно правило ip rule"
+[ "$(lan_rule_count)" = 2 ] || fail "после install не два правила ip rule"
+[ "$(lan_blackhole_count)" = 1 ] || fail "после install нет запасного blackhole-правила"
 serve in_lrouter tcp --bind 0.0.0.0 --port "$port" --label lantproxy --transparent
 serve in_lrouter udp --bind 0.0.0.0 --port "$port" --label lantproxy --transparent
 wait_listening in_lrouter t "$port"
@@ -448,11 +455,12 @@ lan_streams "xray остановлен"
 
 echo "== правило маршрутизации пропало: пересылка всё равно закрыта"
 in_lrouter ip -4 rule del fwmark "$(default intercept_mark)" lookup "$table" priority "$(default priority)"
-[ "$(lan_rule_count)" = 0 ] || fail "правило маршрутизации не удалилось"
+[ "$(lan_rule_count)" = 1 ] || fail "правило перехвата не удалилось"
+[ "$(lan_blackhole_count)" = 1 ] || fail "blackhole-правило пропало вместе с перехватом"
 lan_no_leaks "tcp 203.0.113.1 8080" "udp 203.0.113.1 9090"
 lan_streams "правило маршрутизации пропало"
 in_lrouter "$ctl" install "${lan_flags[@]}"
-[ "$(lan_rule_count)" = 1 ] || fail "повторная установка не вернула правило"
+[ "$(lan_rule_count)" = 2 ] || fail "повторная установка не вернула правило"
 lan_streams "правила переустановлены"
 
 echo "== снятие правил: хост как был, устройства снова ходят напрямую"
