@@ -775,6 +775,7 @@ jobs:
           add-rust-environment-hash-key: false
       - name: Сборка и nftables
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nftables; } > /dev/null &
           apt=$!
           cargo build --locked -p raycat-netfilter --example ctl
@@ -879,7 +880,12 @@ jobs:
       - name: Скачивание xray
         run: XRAY_CACHE="$HOME/.cache/raycat-xray" bash .github/build/fetch-xray.sh
       - name: nftables
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nftables
+        run: |
+          # packages.microsoft.com периодически отдаёт 403 и валит apt-get update;
+          # этим заданиям он не нужен.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends nftables
       - name: Ресурсы выпуска
         run: |
           chmod +x dist/raycat
