@@ -226,6 +226,8 @@ echo "== raycat check с кэшем"
 
 echo "== API демона по unix-сокету"
 [ "$(stat -c %a "$RAYCAT_SOCKET")" = 600 ] || fail "права сокета API не 0600"
+xray_socket=$(dirname "$RAYCAT_SOCKET")/xray-api.sock
+[ "$(stat -c %a "$xray_socket")" = 600 ] || fail "права сокета API xray не 0600"
 wait_for "узел выбран" status_is '.node.id == "e2e/E2E"'
 status_is '.mode == "proxy" and .kill_switch == null and .xray.running == true and (.xray.pid | type) == "number"' \
   || fail "status: режим или xray"

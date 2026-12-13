@@ -112,12 +112,13 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
     }
     let machine_id = store.machine_id()?;
     let (shared, mut commands) = Shared::new(initial_status(&config));
+    let api_socket = paths::xray_api_socket(&socket);
     let mut daemon = Daemon::new(
         config,
         file,
         store,
         &machine_id,
-        free_port()?,
+        api_socket,
         speedtest::new_inbound(free_port()?)?,
         Arc::clone(&shared),
     )?;
@@ -201,10 +202,10 @@ async fn wait_until(at: Option<Instant>) {
     }
 }
 
-/// Порт для API xray: свободный порт на 127.0.0.1, выбранный при старте.
+/// Свободный порт на `127.0.0.1`: нужен только служебному входу теста скорости.
 pub(crate) fn free_port() -> Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .context("не удалось занять свободный порт для API xray")?;
+        .context("не удалось занять свободный порт для теста скорости")?;
     Ok(listener.local_addr()?.port())
 }
 
@@ -258,7 +259,8 @@ struct Daemon {
     /// Идентификатор устройства: нужен, чтобы пересоздать подписку при смене её масок.
     machine_id: String,
     store: Store,
-    api_port: u16,
+    /// Путь Unix-сокета API xray: рядом с сокетом демона, наружу TCP не открывается.
+    api_socket: PathBuf,
     /// Служебный вход xray для теста скорости: порт и учётные данные только в памяти.
     speedtest: SpeedtestInbound,
     /// Тест скорости идёт: закрепление узла меняется только им и не записывается на диск.
@@ -316,7 +318,7 @@ impl Daemon {
         file: ConfigFile,
         store: Store,
         machine_id: &str,
-        api_port: u16,
+        api_socket: PathBuf,
         speedtest: SpeedtestInbound,
         shared: Arc<Shared>,
     ) -> Result<Self> {
@@ -352,13 +354,14 @@ impl Daemon {
             config.xray.path.clone(),
             store.path(XRAY_CONFIG),
             config.xray.memory_limit,
+            api_socket.clone(),
         );
         Ok(Self {
             config,
             file,
             machine_id: machine_id.to_owned(),
             store,
-            api_port,
+            api_socket,
             speedtest,
             speedtest_active: false,
             subs,
@@ -445,7 +448,7 @@ impl Daemon {
         let plan = match plan::compile_config(
             &self.config,
             &inputs,
-            self.api_port,
+            &self.api_socket,
             self.speedtest.clone(),
             self.tcp_congestion.as_deref(),
         ) {
@@ -562,7 +565,7 @@ impl Daemon {
         self.restart = Restart::Idle;
         self.process.stop().await;
         self.drop_api();
-        if let Err(error) = self.process.start() {
+        if let Err(error) = self.process.start().await {
             error!("{error:#}");
             self.schedule_restart();
             return;
@@ -813,6 +816,8 @@ mod tests {
 
     /// `extra` дописывается в конец настроек (например, раздел `[selection]`).
     fn daemon_with(names: &[&str], extra: &str, temp: &TempDir) -> Daemon {
+        const API_SOCKET: &str = "/run/raycat/xray-api.sock";
+
         let mut text = String::new();
         for name in names {
             let _ = write!(
@@ -829,7 +834,7 @@ mod tests {
             ConfigFile::none(),
             store,
             "0d0af05ee8fd4dc29275718f2ce4dff1",
-            10_085,
+            PathBuf::from(API_SOCKET),
             speedtest::test_inbound(),
             shared,
         )

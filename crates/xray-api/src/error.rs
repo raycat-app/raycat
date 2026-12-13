@@ -1,12 +1,12 @@
 use std::error::Error;
 use std::fmt;
-use std::net::SocketAddr;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
     /// Соединение не установилось или оборвалось, либо xray не ответил вовремя.
     Unreachable {
-        addr: SocketAddr,
+        socket: PathBuf,
         reason: String,
     },
     /// xray ответил ошибкой на запрос.
@@ -20,8 +20,8 @@ pub enum ApiError {
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreachable { addr, reason } => {
-                write!(f, "API xray не отвечает на {addr}: {reason}")
+            Self::Unreachable { socket, reason } => {
+                write!(f, "API xray не отвечает на {}: {reason}", socket.display())
             }
             Self::Request { method, details } => {
                 write!(f, "запрос {method} к API xray не удался: {details}")
@@ -47,21 +47,19 @@ pub(crate) fn describe(error: &(dyn Error + 'static)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV4};
-
     use super::*;
 
     #[test]
     fn messages_are_in_russian_and_name_the_address() {
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10085));
+        let socket = PathBuf::from("/run/raycat/xray-api.sock");
         let error = ApiError::Unreachable {
-            addr,
+            socket,
             reason: "connection refused".into(),
         };
 
         assert_eq!(
             error.to_string(),
-            "API xray не отвечает на 127.0.0.1:10085: connection refused"
+            "API xray не отвечает на /run/raycat/xray-api.sock: connection refused"
         );
     }
 

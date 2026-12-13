@@ -257,6 +257,7 @@ xpid=$(xray_pid)
 [ -n "$xpid" ] || fail "xray не запущен"
 [ "$(caps_of "$xpid")" = "$caps_gateway" ] || fail "у xray привилегии $(caps_of "$xpid")"
 [ "$(sudo stat -c %a /run/raycat/raycat.sock)" = 600 ] || fail "права сокета не 0600"
+[ "$(sudo stat -c %a /run/raycat/xray-api.sock)" = 600 ] || fail "права сокета API xray не 0600"
 [ "$(sudo stat -c %a /var/lib/raycat)" = 700 ] || fail "права каталога состояния не 0700"
 sudo raycat check >/dev/null || fail "raycat check под root не прошла"
 

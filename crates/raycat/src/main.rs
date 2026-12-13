@@ -125,9 +125,9 @@ fn run(matches: &ArgMatches) -> Result<()> {
     let config = Config::load(file.as_deref(), &env, paths::is_root())?;
     log::init(config.log.level.into());
     let store = Store::open(paths::state_dir(&env, paths::is_root())?)?;
+    let socket = paths::socket_path(&env, paths::is_root(), store.root());
     match name {
         "daemon" => {
-            let socket = paths::socket_path(&env, paths::is_root(), store.root());
             let file = daemon::ConfigFile {
                 path: cli::config_path(sub).cloned(),
                 env: env.clone(),
@@ -135,7 +135,7 @@ fn run(matches: &ArgMatches) -> Result<()> {
             };
             daemon::run(config, file, store, socket)
         }
-        "check" => commands::check(&config, &store),
+        "check" => commands::check(&config, &store, &paths::xray_api_socket(&socket)),
         "fetch" => {
             let subscription = sub
                 .get_one::<String>("subscription")

@@ -14,6 +14,8 @@ const ROOT_STATE_DIR: &str = "/var/lib/raycat";
 const SOCKET_VAR: &str = "RAYCAT_SOCKET";
 const ROOT_SOCKET: &str = "/run/raycat/raycat.sock";
 const IMAGE_SOCKET: &str = "/var/lib/raycat/raycat.sock";
+/// Имя сокета API xray рядом с сокетом демона: тот же каталог, те же права.
+const XRAY_API_SOCKET: &str = "xray-api.sock";
 /// Где клиент ищет демона, если его собственный путь не существует.
 const FALLBACK_SOCKETS: [&str; 2] = [ROOT_SOCKET, IMAGE_SOCKET];
 
@@ -82,6 +84,16 @@ pub(crate) fn socket_path(env: &Env, root: bool, state: &Path) -> PathBuf {
         return Path::new(dir).join("raycat.sock");
     }
     state.join("raycat.sock")
+}
+
+/// Сокет API xray: рядом с сокетом демона. Для службы от root это
+/// `/run/raycat/xray-api.sock` (каталог `RuntimeDirectory` с правами 0700), в образе
+/// Docker — рядом с `RAYCAT_SOCKET`, то есть на записываемом томе состояния.
+pub(crate) fn xray_api_socket(socket: &Path) -> PathBuf {
+    let path = socket.with_file_name(XRAY_API_SOCKET);
+    // Xray отличает Unix-сокет от TCP-адреса по ведущему `/`, поэтому путь к нему
+    // всегда абсолютный: RAYCAT_SOCKET и RAYCAT_STATE_DIR могут быть относительными.
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 /// Что известно о пути сокета. `Denied`: путь внутри каталога, который этот пользователь
@@ -264,6 +276,25 @@ mod tests {
             socket_path(&env(&[]), false, state),
             PathBuf::from("/state/raycat.sock")
         );
+    }
+
+    #[test]
+    fn the_xray_api_socket_lives_next_to_the_daemon_socket() {
+        assert_eq!(
+            xray_api_socket(Path::new("/run/raycat/raycat.sock")),
+            PathBuf::from("/run/raycat/xray-api.sock")
+        );
+        assert_eq!(
+            xray_api_socket(Path::new("/var/lib/raycat/raycat.sock")),
+            PathBuf::from("/var/lib/raycat/xray-api.sock")
+        );
+        assert_eq!(
+            xray_api_socket(Path::new("/tmp/work/raycat.sock")),
+            PathBuf::from("/tmp/work/xray-api.sock")
+        );
+        let relative = xray_api_socket(Path::new("state/raycat.sock"));
+        assert!(relative.is_absolute());
+        assert!(relative.ends_with("xray-api.sock"));
     }
 
     fn at(state: Presence, list: &'static [&'static str]) -> impl Fn(&Path) -> Presence + Copy {

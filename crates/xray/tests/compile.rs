@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use raycat_xray::{
@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 
 const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
 const ZERO_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const API_SOCKET: &str = "/run/raycat/xray-api.sock";
+
+fn base_settings(mode: Mode) -> Settings {
+    Settings::new(mode, PathBuf::from(API_SOCKET))
+}
 
 fn vless_reality(tag: &str, address: &str) -> Value {
     json!({
@@ -167,7 +172,7 @@ fn gateway_mode() -> Mode {
 }
 
 fn build(mode: Mode) -> Compiled {
-    compile(&subscriptions(), &Settings::new(mode, 10085)).unwrap()
+    compile(&subscriptions(), &base_settings(mode)).unwrap()
 }
 
 fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
@@ -309,7 +314,7 @@ fn dns_without_server_domains_has_no_special_entry() {
         id: "s".to_owned(),
         nodes: vec![node("IP", vec![vless_reality("proxy", "203.0.113.30")])],
     }];
-    let config = compile(&only_ip, &Settings::new(proxy_mode(), 10085))
+    let config = compile(&only_ip, &base_settings(proxy_mode()))
         .unwrap()
         .config;
 
@@ -321,7 +326,7 @@ fn dns_without_server_domains_has_no_special_entry() {
 
 #[test]
 fn custom_dns_settings_are_used() {
-    let mut settings = Settings::new(proxy_mode(), 10085);
+    let mut settings = base_settings(proxy_mode());
     settings.dns.resolvers = vec![
         IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
         IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
@@ -354,7 +359,7 @@ fn observatory_probes_every_main_outbound() {
 
 #[test]
 fn custom_probe_settings_are_used() {
-    let mut settings = Settings::new(proxy_mode(), 10085);
+    let mut settings = base_settings(proxy_mode());
     settings.probe.url = "https://example.com/health".to_owned();
     settings.probe.interval = Duration::from_millis(400);
     let config = compile(&subscriptions(), &settings).unwrap().config;
@@ -440,16 +445,15 @@ fn service_outbounds_follow_the_nodes() {
 }
 
 #[test]
-fn api_listens_on_loopback_only() {
+fn api_listens_on_a_unix_socket() {
     let config = build(proxy_mode()).config;
 
     assert_eq!(
         config["api"],
         json!({
             "tag": "api",
-            "listen": "127.0.0.1:10085",
+            "listen": "/run/raycat/xray-api.sock",
             "services": [
-                "HandlerService",
                 "RoutingService",
                 "ObservatoryService",
                 "StatsService"
@@ -557,7 +561,7 @@ fn log_is_quiet_and_has_no_access_log() {
 }
 
 fn tuned_settings(mode: Mode) -> Settings {
-    let mut settings = Settings::new(mode, 10085);
+    let mut settings = base_settings(mode);
     settings.tcp_congestion = Some("bbr".to_owned());
     settings.xhttp_connections = Some(4);
     settings
@@ -679,7 +683,7 @@ fn quic_flag_follows_udp_transports() {
             vec![vless_reality("proxy", "reality.example.com")],
         )],
     }];
-    let settings = Settings::new(proxy_mode(), 10085);
+    let settings = base_settings(proxy_mode());
     assert!(!compile(&tcp_only, &settings).unwrap().quic);
 
     let with_hysteria = vec![Subscription {
@@ -743,7 +747,7 @@ fn unusable_nodes_are_skipped_and_numbering_stays_contiguous() {
             ),
         ],
     }];
-    let compiled = compile(&subs, &Settings::new(proxy_mode(), 10085)).unwrap();
+    let compiled = compile(&subs, &base_settings(proxy_mode())).unwrap();
 
     assert_eq!(compiled.tags.entries().len(), 1);
     assert_eq!(compiled.tags.entries()[0].tag, "node-001-main");
@@ -754,7 +758,7 @@ fn unusable_nodes_are_skipped_and_numbering_stays_contiguous() {
 
 #[test]
 fn no_usable_nodes_is_an_error() {
-    let settings = Settings::new(proxy_mode(), 10085);
+    let settings = base_settings(proxy_mode());
 
     assert_eq!(compile(&[], &settings).unwrap_err(), CompileError::NoNodes);
     let subs = vec![Subscription {
@@ -769,7 +773,7 @@ fn no_usable_nodes_is_an_error() {
 
 #[test]
 fn no_resolvers_is_an_error() {
-    let mut settings = Settings::new(proxy_mode(), 10085);
+    let mut settings = base_settings(proxy_mode());
     settings.dns.resolvers.clear();
 
     assert_eq!(
@@ -825,7 +829,7 @@ fn subnet(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> Subnet {
 }
 
 fn rule_settings(mode: Mode) -> Settings {
-    let mut settings = Settings::new(mode, 10085);
+    let mut settings = base_settings(mode);
     settings.rules = vec![
         Rule {
             domains: vec![domain("example.ru", false), domain("bank.example", true)],
@@ -902,7 +906,7 @@ fn direct_domains_resolve_through_the_real_resolver_before_fakedns() {
 
 #[test]
 fn proxy_and_block_domains_do_not_touch_dns() {
-    let mut settings = Settings::new(proxy_mode(), 10085);
+    let mut settings = base_settings(proxy_mode());
     settings.rules = vec![Rule {
         domains: vec![domain("ads.example.net", true)],
         subnets: Vec::new(),
@@ -922,7 +926,7 @@ fn route_only_follows_domain_rules() {
     let plain = build(gateway_mode()).config;
     assert!(plain["inbounds"][0]["sniffing"].get("routeOnly").is_none());
 
-    let mut settings = Settings::new(proxy_mode(), 10085);
+    let mut settings = base_settings(proxy_mode());
     settings.rules = vec![Rule {
         domains: Vec::new(),
         subnets: vec![subnet(203, 0, 113, 0, 24)],
@@ -952,7 +956,7 @@ fn golden_proxy_with_rules_config() {
 /// Правила, как их даёт профиль провайдера: блокировка, напрямую, через VPN; ключевое
 /// слово идёт в DNS вместе с прямыми доменами.
 fn provider_settings(mode: Mode) -> Settings {
-    let mut settings = Settings::new(mode, 10085);
+    let mut settings = base_settings(mode);
     settings.rules = vec![
         Rule {
             domains: vec![domain("tracker.example.net", false)],
@@ -1000,7 +1004,7 @@ fn speedtest_inbound_exists_only_when_asked() {
     let plain = build(proxy_mode()).config;
     assert!(!inbound_tags(&plain).contains(&"speedtest-in".to_owned()));
 
-    let mut settings = Settings::new(gateway_mode(), 10085);
+    let mut settings = base_settings(gateway_mode());
     settings.speedtest = Some(SpeedtestInbound {
         port: 10086,
         credentials: Credentials {

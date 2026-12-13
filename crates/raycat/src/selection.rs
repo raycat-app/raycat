@@ -114,6 +114,8 @@ pub(crate) fn health(statuses: &[OutboundHealth]) -> Vec<Health> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use raycat_config::Env;
     use raycat_subscription::analyze;
 
@@ -121,6 +123,7 @@ mod tests {
     use crate::plan::compile_config;
 
     const LINKS: &[u8] = b"ss://aes-128-gcm:secret@203.0.113.5:8388#One\nss://aes-128-gcm:secret@203.0.113.6:8388#Two\nss://aes-128-gcm:secret@203.0.113.7:8388#Two\n";
+    const API_SOCKET: &str = "/run/raycat/xray-api.sock";
 
     fn config(priority: &str) -> Config {
         let text = format!(
@@ -138,7 +141,7 @@ mod tests {
         compile_config(
             config,
             &inputs,
-            10_085,
+            Path::new(API_SOCKET),
             crate::speedtest::test_inbound(),
             None,
         )

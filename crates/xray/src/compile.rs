@@ -19,12 +19,7 @@ const PRIVATE_NETWORKS: [&str; 7] = [
     "127.0.0.0/8",
 ];
 
-const API_SERVICES: [&str; 4] = [
-    "HandlerService",
-    "RoutingService",
-    "ObservatoryService",
-    "StatsService",
-];
+const API_SERVICES: [&str; 3] = ["RoutingService", "ObservatoryService", "StatsService"];
 
 const BALANCER_TAG: &str = "auto";
 const SPEEDTEST_TAG: &str = "speedtest-in";
@@ -82,6 +77,8 @@ pub enum CompileError {
     /// Ни одного пригодного узла: конфигу нечем выходить в сеть.
     NoNodes,
     NoResolvers,
+    /// Путь сокета API не помещается в строку JSON-конфига.
+    InvalidApiSocket,
 }
 
 impl fmt::Display for CompileError {
@@ -89,6 +86,7 @@ impl fmt::Display for CompileError {
         match self {
             Self::NoNodes => f.write_str("в подписках нет ни одного пригодного узла"),
             Self::NoResolvers => f.write_str("не задан ни один DNS-резолвер"),
+            Self::InvalidApiSocket => f.write_str("путь сокета API xray не является UTF-8"),
         }
     }
 }
@@ -154,7 +152,11 @@ pub fn compile(
     // Узлы идут первыми: outbound по умолчанию в xray — первый в списке.
     outbounds.extend(service_outbounds(mark));
 
-    let api_listen = format!("127.0.0.1:{}", settings.api_port);
+    // Xray считает значение, начинающееся с `/`, путём Unix-сокета
+    // (app/commander/commander.go). TCP-порт наружу не открывается.
+    let Some(api_listen) = settings.api_socket.to_str() else {
+        return Err(CompileError::InvalidApiSocket);
+    };
     let direct = direct_domains(&settings.rules);
     let config = json!({
         "log": {"loglevel": "warning", "access": "none"},

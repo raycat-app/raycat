@@ -36,7 +36,7 @@ macro_rules! say {
 }
 
 /// `raycat check`: настройки, кэш подписок, конфиг xray и `xray run -test`.
-pub(crate) fn check(config: &Config, store: &Store) -> Result<()> {
+pub(crate) fn check(config: &Config, store: &Store, api_socket: &Path) -> Result<()> {
     let rules = plan::gateway_rules(config)?;
     let machine_id = store.machine_id()?;
     for warning in &config.warnings {
@@ -114,7 +114,7 @@ pub(crate) fn check(config: &Config, store: &Store) -> Result<()> {
     let plan = plan::compile_config(
         config,
         &inputs,
-        free_port()?,
+        api_socket,
         speedtest::new_inbound(free_port()?)?,
         congestion.algorithm(),
     )?;
