@@ -48,11 +48,13 @@ table inet raycat {
 
     chain forward {
         type filter hook forward priority filter; policy accept;
-        # приватные сети и подсети устройств: пересылка как обычно
-        iifname "rcnft-c" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return
-        iifname "rcnft-c" ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } return
-        # kill switch: всё остальное от устройств наружу не пересылается, даже если на хосте включён ip_forward
-        iifname "rcnft-c" drop
+        # ответы на входящие соединения: опубликованные порты и проброс
+        ct direction reply return
+        # приватные сети (Docker, локальная сеть), multicast и broadcast: пересылка как обычно
+        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return
+        ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } return
+        # kill switch: остальное, что пересылается, наружу не идёт, даже если на хосте включён ip_forward
+        drop
     }
 
     chain guard {
