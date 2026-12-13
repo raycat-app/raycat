@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::os::unix::fs::{
+    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _,
+};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -125,12 +127,22 @@ impl Shared {
         (shared, receiver)
     }
 
-    pub(crate) fn publish_status(&self, status: Status) {
-        *locked(&self.status) = status;
+    pub(crate) fn publish_status(&self, status: Status) -> bool {
+        let mut slot = locked(&self.status);
+        if *slot == status {
+            return false;
+        }
+        *slot = status;
+        true
     }
 
-    pub(crate) fn publish_nodes(&self, nodes: Nodes) {
-        *locked(&self.nodes) = nodes;
+    pub(crate) fn publish_nodes(&self, nodes: Nodes) -> bool {
+        let mut slot = locked(&self.nodes);
+        if *slot == nodes {
+            return false;
+        }
+        *slot = nodes;
+        true
     }
 
     /// Клиент API xray для запросов трафика; `None`, пока xray не работает.
@@ -454,6 +466,37 @@ async fn events(
         .map(|event| Ok::<_, Infallible>(sse(&event)));
     let stream = tokio_stream::once(Ok::<_, Infallible>(sse(&hello))).chain(live);
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Файл сокета, созданный этим демоном. При выходе удаляет его, только если по пути
+/// всё ещё лежит тот же сокет: новый демон мог уже открыть свой.
+pub(crate) struct SocketFile {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketFile {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("не удалось проверить сокет {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if meta.dev() == self.dev && meta.ino() == self.ino {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Открывает сокет. Старый файл удаляется, только если это сокет, на котором никто
@@ -875,6 +918,40 @@ mod tests {
         let (code, body) = json(&fixture.socket, "GET", "/v1/nothing", "").await;
         assert_eq!(code, 404);
         assert!(body["error"].is_string());
+    }
+
+    #[test]
+    fn publishing_the_same_state_twice_reports_no_change() {
+        let (shared, _commands) = Shared::new(sample_status());
+        let mut changed = sample_status();
+        changed.version.push_str("-next");
+        assert!(shared.publish_status(changed.clone()));
+        assert!(!shared.publish_status(changed));
+        assert!(shared.publish_nodes(sample_nodes()));
+        assert!(!shared.publish_nodes(sample_nodes()));
+    }
+
+    #[test]
+    fn the_socket_guard_removes_only_its_own_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = TempDir::new("socket-guard");
+        let path = temp.path().join("raycat.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let guard = SocketFile::new(&path).unwrap();
+        drop(guard);
+        assert!(!path.exists());
+        drop(listener);
+
+        let first = UnixListener::bind(&path).unwrap();
+        let guard = SocketFile::new(&path).unwrap();
+        drop(first);
+        fs::remove_file(&path).unwrap();
+        let second = UnixListener::bind(&path).unwrap();
+        drop(guard);
+        assert!(path.exists(), "чужой сокет не должен удаляться");
+        drop(second);
+        let _ = fs::remove_file(&path);
     }
 
     #[tokio::test]

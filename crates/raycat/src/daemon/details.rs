@@ -7,7 +7,9 @@ use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use raycat_proto::NodeCheck;
+#[cfg(test)]
 use raycat_xray::Node;
+use raycat_xray::TagTable;
 use serde_json::Value;
 
 /// Сколько последних проверок хранит каждый узел.
@@ -38,10 +40,15 @@ pub(super) struct Details {
 }
 
 /// Сведения об узле из первого outbound'а, то есть точки выхода.
+#[cfg(test)]
 pub(super) fn details(node: &Node) -> Details {
-    let Some(outbound) = node.outbounds.first() else {
-        return Details::default();
-    };
+    node.outbounds
+        .first()
+        .map_or_else(Details::default, from_outbound)
+}
+
+/// Сведения об узле из готового outbound'а конфига xray.
+fn from_outbound(outbound: &Value) -> Details {
     let stream = outbound.get("streamSettings");
     let mut secrets = Vec::new();
     collect(outbound, &mut secrets);
@@ -55,6 +62,25 @@ pub(super) fn details(node: &Node) -> Details {
         security: Some(text_of(stream, "security").unwrap_or_else(|| "none".to_owned())),
         secrets,
     }
+}
+
+/// Сведения об узлах собранного конфига по тегу. Тег уникален, поэтому подробности
+/// остаются у того узла, который действительно попал в конфиг, даже если имена совпадают.
+pub(super) fn from_config(json: &[u8], tags: &TagTable) -> HashMap<String, Details> {
+    let Ok(config) = serde_json::from_slice::<Value>(json) else {
+        return HashMap::new();
+    };
+    let Some(outbounds) = config.get("outbounds").and_then(Value::as_array) else {
+        return HashMap::new();
+    };
+    outbounds
+        .iter()
+        .filter_map(|outbound| {
+            let tag = outbound.get("tag").and_then(Value::as_str)?;
+            tags.get(tag)
+                .map(|entry| (entry.tag.clone(), from_outbound(outbound)))
+        })
+        .collect()
 }
 
 fn text_of(value: Option<&Value>, key: &str) -> Option<String> {
@@ -211,10 +237,16 @@ pub(super) struct Checks {
 }
 
 impl Checks {
-    /// Учитывает проверку, если она новее предыдущей проверки этого узла.
+    /// Учитывает проверку, если она новее предыдущей проверки этого узла. Проверка
+    /// с меньшим временем означает шаг часов назад: история начинается заново, иначе
+    /// новые проверки не попали бы в неё до возврата часов.
     pub(super) fn record(&mut self, id: &str, checked_at: Duration, alive: bool, latency_ms: u64) {
-        if self.last.get(id).is_some_and(|last| checked_at <= *last) {
+        let previous = self.last.get(id).copied();
+        if previous == Some(checked_at) {
             return;
+        }
+        if previous.is_some_and(|last| checked_at < last) {
+            self.rings.remove(id);
         }
         self.last.insert(id.to_owned(), checked_at);
         let ring = self.rings.entry(id.to_owned()).or_default();
@@ -368,6 +400,20 @@ mod tests {
                 latency_ms: None
             }
         );
+    }
+
+    #[test]
+    fn a_clock_step_back_restarts_the_history() {
+        let mut checks = Checks::default();
+        checks.record("a/One", Duration::from_secs(100), true, 30);
+        checks.record("a/One", Duration::from_secs(90), false, 0);
+        let kept = checks.of("a/One");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].at, 90);
+        assert!(!kept[0].alive);
+
+        checks.record("a/One", Duration::from_secs(90), false, 0);
+        assert_eq!(checks.of("a/One").len(), 1);
     }
 
     #[test]

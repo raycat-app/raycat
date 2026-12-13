@@ -5,11 +5,14 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 
 use crate::log::{debug, info, warn};
 use crate::util::sanitize;
@@ -18,6 +21,8 @@ use crate::util::sanitize;
 /// настройки) ему не нужно.
 const PASSED_ENV: [&str; 4] = ["PATH", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// Сколько ждать, пока задачи чтения вывода дочитают последние строки после выхода.
+const READER_GRACE: Duration = Duration::from_secs(1);
 const CHECK_TAIL_LINES: usize = 20;
 /// Сколько ждать сокет API xray после запуска и с каким режимом его оставлять.
 /// Umask в Docker может быть 0022, поэтому права выставляются явно.
@@ -28,11 +33,15 @@ const API_SOCKET_MODE: u32 = 0o600;
 pub(crate) struct Exit {
     pub(crate) status: String,
     pub(crate) uptime: Duration,
+    /// xray вышел из-за занятого порта: конфиг можно пересобрать с другим портом.
+    pub(crate) port_problem: bool,
 }
 
 struct Running {
     child: Child,
     started: Instant,
+    readers: Vec<JoinHandle<()>>,
+    port_problem: Arc<AtomicBool>,
 }
 
 pub(crate) struct Process {
@@ -89,15 +98,19 @@ impl Process {
             .spawn()
             .with_context(|| format!("не удалось запустить xray ({})", self.bin.display()))?;
         info!("xray запущен (pid {})", child.id().unwrap_or_default());
+        let port_problem = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(forward(stdout));
+            readers.push(tokio::spawn(forward(stdout, Arc::clone(&port_problem))));
         }
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(forward(stderr));
+            readers.push(tokio::spawn(forward(stderr, Arc::clone(&port_problem))));
         }
         self.running = Some(Running {
             child,
             started: Instant::now(),
+            readers,
+            port_problem,
         });
         self.secure_api_socket().await;
         Ok(())
@@ -156,13 +169,20 @@ impl Process {
         };
         let status = running.child.wait().await;
         let uptime = running.started.elapsed();
+        let readers = std::mem::take(&mut running.readers);
+        let port_problem = Arc::clone(&running.port_problem);
         self.running = None;
+        // Последние строки вывода объясняют выход: дочитываем их до конца, но не вечно.
+        for reader in readers {
+            let _ = tokio::time::timeout(READER_GRACE, reader).await;
+        }
         Exit {
             status: match status {
                 Ok(status) => status.to_string(),
                 Err(error) => format!("ошибка ожидания: {error}"),
             },
             uptime,
+            port_problem: port_problem.load(Ordering::Relaxed),
         }
     }
 
@@ -266,26 +286,36 @@ fn die_with_parent(command: &mut Command) {
     }
 }
 
-async fn forward(reader: impl AsyncRead + Unpin) {
+async fn forward(reader: impl AsyncRead + Unpin, port_problem: Arc<AtomicBool>) {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        report(&line);
+        report(&line, &port_problem);
     }
 }
 
 /// Вывод xray идёт на уровне debug; предупреждением становится только то, что говорит
 /// о проблеме самого xray. Ошибки соединений с мёртвыми узлами (`failed to dial`,
 /// `failed to resolve ip`) сюда не относятся: состояние узлов показывает выбор узла.
-fn report(line: &str) {
+fn report(line: &str, port_problem: &AtomicBool) {
     let text = sanitize(strip_timestamp(line.trim()));
     if text.is_empty() {
         return;
+    }
+    if is_port_problem(&text) {
+        port_problem.store(true, Ordering::Relaxed);
     }
     if is_xray_problem(&text) {
         warn!("xray: {text}");
     } else {
         debug!("xray: {text}");
     }
+}
+
+/// Занятый порт: xray не смог открыть вход или API. Это повод пересобрать конфиг
+/// с другим служебным портом, а не повторять запуск с тем же.
+fn is_port_problem(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("address already in use") || lower.contains("failed to listen")
 }
 
 fn is_xray_problem(text: &str) -> bool {
@@ -647,6 +677,20 @@ mod tests {
         ] {
             assert!(is_xray_problem(line), "{line}");
         }
+    }
+
+    #[test]
+    fn only_listen_failures_ask_for_another_port() {
+        assert!(is_port_problem(
+            "[Warning] app/proxyman/inbound: failed to listen TCP on 127.0.0.1:7890 > listen tcp: bind: address already in use"
+        ));
+        assert!(is_port_problem("Failed to start: Address already in use"));
+        assert!(!is_port_problem(
+            "[Error] transport/internet/websocket: failed to dial to (wss://example.com/ws): i/o timeout"
+        ));
+        assert!(!is_port_problem(
+            "Failed to start: main: failed to load config files: invalid"
+        ));
     }
 
     #[test]
