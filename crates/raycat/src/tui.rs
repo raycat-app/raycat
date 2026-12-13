@@ -32,9 +32,9 @@ use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use self::app::{App, Effect, Msg};
-use self::canvas::Palette;
+use self::canvas::{Colors, Palette};
 use self::link::Timing;
-use self::prefs::Prefs;
+use self::prefs::{ColorMode, Prefs};
 use crate::client::Client;
 use crate::paths;
 use crate::term::Term;
@@ -49,6 +49,11 @@ struct Setup {
     file: Option<PathBuf>,
     prefs: Prefs,
     settings: String,
+    /// Цвета по настройке и возможностям терминала.
+    colors: Colors,
+    /// Что даёт `auto`: при смене строки «Цвета» окружение заново не спрашиваем.
+    auto_colors: Colors,
+    color_allowed: bool,
 }
 
 pub(crate) fn run(env: &Env) -> Result<()> {
@@ -58,9 +63,11 @@ pub(crate) fn run(env: &Env) -> Result<()> {
         );
     }
     let socket = paths::client_socket(env, paths::is_root())?;
-    let palette = Palette::new(Term::detect(env).color());
     let file = prefs::path(env);
     let prefs = file.as_deref().map_or_else(Prefs::default, prefs::load);
+    let color_allowed = Term::detect(env).color();
+    let auto_colors = Colors::resolve(ColorMode::Auto, color_allowed, env);
+    let colors = Colors::resolve(prefs.colors, color_allowed, env);
     let settings = paths::config_file(None, env, Path::exists).map_or_else(
         || paths::DEFAULT_CONFIG.to_owned(),
         |path| path.display().to_string(),
@@ -69,12 +76,15 @@ pub(crate) fn run(env: &Env) -> Result<()> {
         file,
         prefs,
         settings,
+        colors,
+        auto_colors,
+        color_allowed,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("не удалось запустить среду выполнения")?;
-    runtime.block_on(session(socket, palette, setup))
+    runtime.block_on(session(socket, setup))
 }
 
 /// Полноэкранный режим: мышь и терминал возвращаются в обычное состояние при любом
@@ -242,7 +252,7 @@ impl Runner {
     }
 }
 
-async fn session(socket: PathBuf, palette: Palette, setup: Setup) -> Result<()> {
+async fn session(socket: PathBuf, setup: Setup) -> Result<()> {
     let client = Arc::new(Client::new(socket));
     let (inbox, mut messages) = mpsc::channel::<Msg>(QUEUE);
     let refresh = Arc::new(Notify::new());
@@ -254,6 +264,10 @@ async fn session(socket: PathBuf, palette: Palette, setup: Setup) -> Result<()> 
         inbox.clone(),
         Arc::clone(&refresh),
         Timing::default(),
+    );
+    let prefs_path = setup.file.as_deref().map_or_else(
+        || "~/.config/raycat/tui.toml".to_owned(),
+        |path| path.display().to_string(),
     );
     let mut runner = Runner {
         client,
@@ -268,8 +282,14 @@ async fn session(socket: PathBuf, palette: Palette, setup: Setup) -> Result<()> 
     let mut app = App::new(now_unix());
     app.names = setup.prefs.names;
     app.filters.hidden = setup.prefs.hidden;
+    app.color_mode = setup.prefs.colors;
+    app.color_depth = setup.colors;
+    app.color_auto = setup.auto_colors;
+    app.color_allowed = setup.color_allowed;
     app.settings_path = setup.settings;
+    app.prefs_path = prefs_path;
     while !app.quit {
+        let palette = Palette::new(app.color_depth);
         screen
             .terminal
             .draw(|frame| view::draw(frame, &mut app, palette))

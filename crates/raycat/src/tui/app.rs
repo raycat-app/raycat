@@ -22,7 +22,8 @@ use crate::render;
 use crate::term::{Term, Tone, char_width, truncate};
 use crate::util::sanitize;
 
-use super::prefs::{Prefs, split_masks};
+use super::canvas::Colors;
+use super::prefs::{ColorMode, Prefs, split_masks};
 
 pub(super) const LOG_CAP: usize = 200;
 /// Сколько последних замеров скорости хранит график на вкладке «Обзор».
@@ -309,10 +310,12 @@ pub(super) enum Setting {
     LogLevel,
     /// Значки в именах: настройка вида TUI, а не демона.
     Names,
+    /// Палитра TUI: настройка вида TUI, а не демона.
+    Colors,
 }
 
 impl Setting {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::RuDirect,
         Self::KillSwitch,
         Self::CheckInterval,
@@ -322,6 +325,7 @@ impl Setting {
         Self::Xhttp,
         Self::LogLevel,
         Self::Names,
+        Self::Colors,
     ];
 
     pub(super) fn title(self) -> &'static str {
@@ -335,6 +339,7 @@ impl Setting {
             Self::Xhttp => "Соединения XHTTP",
             Self::LogLevel => "Уровень журнала",
             Self::Names => "Значки в именах",
+            Self::Colors => "Цвета",
         }
     }
 
@@ -350,6 +355,7 @@ impl Setting {
             Self::Xhttp => "параллельные соединения для узлов XHTTP, от 1 до 16",
             Self::LogLevel => "что писать в журнал демона: error, warn, info или debug",
             Self::Names => "код страны вместо флага, например DE",
+            Self::Colors => "auto — по терминалу, 16 или 256 цветов, none — без цвета",
         }
     }
 
@@ -365,6 +371,7 @@ impl Setting {
             Self::Xhttp => "как у провайдера",
             Self::LogLevel => "info",
             Self::Names => "код страны",
+            Self::Colors => "авто",
         }
     }
 
@@ -387,8 +394,13 @@ impl Setting {
             Self::ReturnDelay => Some(("selection", "return_delay")),
             Self::Xhttp => Some(("xray", "xhttp_connections")),
             Self::LogLevel => Some(("log", "level")),
-            Self::Names => None,
+            Self::Names | Self::Colors => None,
         }
+    }
+
+    /// Строка относится к виду интерфейса, а не к настройкам демона.
+    pub(super) fn is_view(self) -> bool {
+        matches!(self, Self::Names | Self::Colors)
     }
 
     /// Что спросить до сохранения, даже если xray не перезапустится.
@@ -940,6 +952,14 @@ pub(super) struct App {
     /// Сколько строк справки помещается: задаёт отрисовка.
     pub(super) help_page: usize,
     pub(super) names: NameStyle,
+    /// Выбор палитры из `tui.toml`.
+    pub(super) color_mode: ColorMode,
+    /// Палитра после выбора и возможностей терминала; по ней рисуется кадр.
+    pub(super) color_depth: Colors,
+    /// Что даёт `auto` в этом терминале: при переключении окружение не переспрашиваем.
+    pub(super) color_auto: Colors,
+    /// Разрешает ли терминал цвет (`NO_COLOR`, `TERM=dumb` и не-tty уже учтены).
+    pub(super) color_allowed: bool,
     /// Маски `deny` подписок, как их отдаёт демон: подписка и её маски.
     pub(super) deny: Vec<(String, Vec<String>)>,
     pub(super) exclude: Option<ExcludeDialog>,
@@ -948,6 +968,8 @@ pub(super) struct App {
     pub(super) speed: Option<SpeedRun>,
     /// Файл настроек демона, показывается на вкладке «Настройки».
     pub(super) settings_path: String,
+    /// Файл вида TUI: у строк «Интерфейса» свой футер.
+    pub(super) prefs_path: String,
     /// Настройки демона из `GET /v1/settings`; `None`, пока их не получили.
     pub(super) view: Option<SettingsView>,
     /// Состояние загрузки настроек: ошибка видна на вкладке, `r` повторяет запрос.
@@ -1070,11 +1092,16 @@ impl App {
             help_offset: 0,
             help_page: 1,
             names: NameStyle::default(),
+            color_mode: ColorMode::default(),
+            color_depth: Colors::Ansi256,
+            color_auto: Colors::Ansi256,
+            color_allowed: true,
             deny: Vec::new(),
             exclude: None,
             mask_edit: LineEdit::default(),
             speed: None,
             settings_path: String::new(),
+            prefs_path: String::new(),
             view: None,
             settings_state: SettingsState::default(),
             setting_cursor: 0,
@@ -1664,10 +1691,27 @@ impl App {
         Effect::SavePrefs(self.prefs())
     }
 
+    fn cycle_colors(&mut self) -> Effect {
+        self.color_mode = self.color_mode.next();
+        self.color_depth = match self.color_mode {
+            ColorMode::Auto => self.color_auto,
+            ColorMode::Ansi16 => Colors::Ansi16,
+            ColorMode::Ansi256 => Colors::Ansi256,
+            ColorMode::None => Colors::None,
+        };
+        if !self.color_allowed {
+            self.color_depth = Colors::None;
+        }
+        let text = format!("Цвета: {}", self.color_mode.label());
+        self.notify(Tone::Green, &text, NOTICE_SECS);
+        Effect::SavePrefs(self.prefs())
+    }
+
     fn prefs(&self) -> Prefs {
         Prefs {
             names: self.names,
             hidden: self.filters.hidden.clone(),
+            colors: self.color_mode,
         }
     }
 
@@ -2201,6 +2245,13 @@ impl App {
                 enabled: true,
             };
         }
+        if setting == Setting::Colors {
+            return Shown {
+                value: self.color_mode.label().to_owned(),
+                source: "вид TUI".to_owned(),
+                enabled: true,
+            };
+        }
         match self.setting_item(setting) {
             Some(item) => Shown {
                 value: value_text(&item.value, setting),
@@ -2455,6 +2506,9 @@ impl App {
         let setting = *Setting::ALL.get(index)?;
         if setting == Setting::Names {
             return Some(self.toggle_names());
+        }
+        if setting == Setting::Colors {
+            return Some(self.cycle_colors());
         }
         if self.saving.is_some() {
             self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
@@ -3242,6 +3296,7 @@ mod tests {
             Some(Effect::SavePrefs(Prefs {
                 names: NameStyle::AsIs,
                 hidden: Vec::new(),
+                colors: ColorMode::Auto,
             }))
         );
         assert_eq!(app.names, NameStyle::AsIs);
@@ -3655,6 +3710,7 @@ mod tests {
             Some(Effect::SavePrefs(Prefs {
                 names: NameStyle::Country,
                 hidden: vec!["FI*".to_owned(), "Германия*".to_owned()],
+                colors: ColorMode::Auto,
             }))
         );
         assert_eq!(app.input, InputMode::Normal);
@@ -4144,6 +4200,40 @@ mod tests {
     }
 
     #[test]
+    fn the_colors_row_cycles_the_palette_and_saves_it() {
+        let mut app = App::new(NOW);
+        app.color_allowed = true;
+        app.color_auto = Colors::Ansi16;
+        app.color_depth = Colors::Ansi16;
+        press(&mut app, KeyCode::Char('5'));
+        app.setting_cursor = Setting::Colors.row();
+        assert_eq!(app.shown(Setting::Colors).value, "авто");
+        assert_eq!(app.color_depth, Colors::Ansi16);
+
+        for (mode, depth) in [
+            (ColorMode::Ansi16, Colors::Ansi16),
+            (ColorMode::Ansi256, Colors::Ansi256),
+            (ColorMode::None, Colors::None),
+            (ColorMode::Auto, Colors::Ansi16),
+        ] {
+            let effect = press(&mut app, KeyCode::Char(' '));
+            assert_eq!(
+                effect,
+                Some(Effect::SavePrefs(Prefs {
+                    colors: mode,
+                    ..Prefs::default()
+                }))
+            );
+            assert_eq!(app.color_mode, mode);
+            assert_eq!(app.color_depth, depth);
+        }
+
+        app.color_allowed = false;
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.color_depth, Colors::None, "NO_COLOR сильнее настройки");
+    }
+
+    #[test]
     fn the_names_row_saves_only_the_view_preference() {
         let mut app = settings_app(true);
         app.setting_cursor = Setting::Names.row();
@@ -4218,6 +4308,7 @@ mod tests {
             (Setting::Xhttp, value_text(&xhttp, Setting::Xhttp)),
             (Setting::LogLevel, level.to_owned()),
             (Setting::Names, names_label(NameStyle::default()).to_owned()),
+            (Setting::Colors, ColorMode::default().label().to_owned()),
         ];
         for (setting, text) in actual {
             assert_eq!(setting.default_text(), text, "{setting:?}");
@@ -4230,7 +4321,7 @@ mod tests {
         press(&mut app, KeyCode::End);
         assert_eq!(app.setting_cursor, Setting::ALL.len() - 1);
         app.keep_setting_visible(3);
-        assert_eq!(app.setting_offset, 6);
+        assert_eq!(app.setting_offset, 7);
         press(&mut app, KeyCode::Home);
         app.keep_setting_visible(3);
         assert_eq!(app.setting_offset, 0);
