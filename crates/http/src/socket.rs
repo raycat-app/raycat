@@ -200,6 +200,8 @@ mod tests {
             Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
                 assert_eq!(mark_of(fd.as_raw_fd()).unwrap(), 0);
             }
+            // qemu-user и старые ядра не знают SO_MARK; проверять нечего.
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {}
             Err(error) => panic!("неожиданная ошибка SO_MARK: {error}"),
         }
     }

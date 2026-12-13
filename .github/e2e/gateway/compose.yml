@@ -20,11 +20,9 @@ networks:
   inet:
     name: raycat-e2e-inet
     internal: true
-    enable_ipv6: true
     ipam:
       config:
         - subnet: 11.40.0.0/24
-        - subnet: 2001:db8:11:40::/64
 
 volumes:
   state:
@@ -71,7 +69,6 @@ services:
     networks:
       inet:
         ipv4_address: 11.40.0.10
-        ipv6_address: 2001:db8:11:40::10
         aliases:
           - site.e2e.test
 
@@ -118,7 +115,6 @@ services:
         ipv6_address: 2001:db8:11:30::11
       inet:
         ipv4_address: 11.40.0.11
-        ipv6_address: 2001:db8:11:40::11
 
   node2:
     <<: *node
@@ -128,7 +124,6 @@ services:
         ipv6_address: 2001:db8:11:30::12
       inet:
         ipv4_address: 11.40.0.12
-        ipv6_address: 2001:db8:11:40::12
 
   # Настройки, которые советует README: корень только для чтения, без лишних привилегий.
   # Проверка готовности — HEALTHCHECK самого образа.
