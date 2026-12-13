@@ -39,8 +39,12 @@ pub(crate) struct SubState {
     pub(crate) fetched_at: u64,
     pub(crate) next_update: u64,
     pub(crate) last_error: Option<String>,
+    /// Сбоев связи или панели подряд: с этой паузой демон повторяет запрос после рестарта.
+    pub(crate) failures: u32,
     /// Адрес, на который переехал провайдер (`new-url`, `new-domain`).
     pub(crate) replaced_url: Option<String>,
+    /// Когда провайдер назвал новый адрес: старый переезд перестаёт действовать.
+    pub(crate) replaced_at: u64,
     pub(crate) fallback_url: Option<String>,
 }
 
@@ -381,7 +385,9 @@ mod tests {
             fetched_at: 1_000,
             next_update: 2_000,
             last_error: Some("сбой".to_owned()),
+            failures: 2,
             replaced_url: Some("https://new.example.com/sub/abcd".to_owned()),
+            replaced_at: 1_500,
             fallback_url: None,
         };
         store.save_body("основная", b"ss://body").unwrap();

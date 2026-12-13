@@ -10,8 +10,7 @@ mod details;
 mod measure;
 mod report;
 
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
@@ -52,6 +51,8 @@ use crate::xray::{Exit, Process};
 const XRAY_CONFIG: &str = "xray.json";
 /// Сколько при старте без кэша ждать первой попытки всех подписок.
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
+/// Сколько раз подряд пробовать другой порт теста скорости, если xray не смог его занять.
+const MAX_PORT_RETRIES: u32 = 3;
 /// Изменения узлов в пределах этого срока дают один перезапуск xray.
 const RESTART_DEBOUNCE: Duration = Duration::from_secs(3);
 /// Сколько демон ждёт одну операцию с nftables/ip в blocking-задаче, прежде чем
@@ -75,15 +76,6 @@ pub(crate) fn run(config: Config, file: ConfigFile, store: Store, socket: PathBu
     // Запрос к панели в spawn_blocking нельзя прервать: не ждём его дольше секунды.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
-}
-
-/// Удаляет файл сокета при любом выходе из `serve`.
-struct SocketFile(PathBuf);
-
-impl Drop for SocketFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 /// Состояние для `GET /v1/status` до первого обновления демоном.
@@ -137,7 +129,7 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
         Arc::clone(&shared),
     )?;
     let listener = api::bind(&socket)?;
-    let _socket_file = SocketFile(socket.clone());
+    let _socket_file = api::SocketFile::new(&socket)?;
     let server = tokio::spawn(api::serve(
         listener,
         api::router(Arc::clone(&shared)),
@@ -378,6 +370,8 @@ struct Daemon {
     applied_nodes: usize,
     restart: Restart,
     backoff: Duration,
+    /// Сколько раз подряд xray не смог занять порт speedtest и порт уже меняли.
+    port_retries: u32,
     /// Старт без кэша: xray ждёт первой попытки всех подписок до этого срока.
     gather_until: Option<Instant>,
     /// Правила перехвата в режиме шлюза и время следующей проверки, что они на месте.
@@ -418,6 +412,9 @@ struct Daemon {
     guard_problem: Latch,
     /// История проверок узлов по имени: не больше восьми записей на узел.
     checks: details::Checks,
+    /// Подробности узлов собранного конфига по тегу xray: тег уникален и не путает
+    /// одноимённые узлы.
+    node_details: HashMap<String, details::Details>,
 }
 
 impl Daemon {
@@ -434,16 +431,21 @@ impl Daemon {
         let gateway = plan::gateway_rules(&config)?;
         let pin = stored_pin(&store, &config);
         let selector = Selector::new(selection::settings(&config, pin), Vec::new());
+        let resumed_at = now_unix();
         let subs = config
             .subscriptions
             .iter()
             .map(|subscription| -> Result<Sub> {
+                let source = Arc::new(Source::new(&config, subscription, machine_id)?);
+                // Кэш знает, когда подписку спрашивать в следующий раз и сколько сбоев
+                // было до рестарта: не опрашиваем все панели сразу после каждого запуска.
+                let resume = source.resume(&store, resumed_at);
                 Ok(Sub {
-                    source: Arc::new(Source::new(&config, subscription, machine_id)?),
+                    source,
                     nodes: Vec::new(),
-                    due: Some(now),
+                    due: Some(resume.as_ref().map_or(now, |resume| now + resume.due_in)),
                     in_flight: false,
-                    failures: 0,
+                    failures: resume.as_ref().map_or(0, |resume| resume.failures),
                     announce: None,
                     problem: Latch::default(),
                     warned: Vec::new(),
@@ -452,8 +454,11 @@ impl Daemon {
                     usage: None,
                     routing: None,
                     updated_at: None,
-                    next_update: None,
-                    last_error: None,
+                    next_update: resume
+                        .as_ref()
+                        .map(|resume| resume.next_update)
+                        .filter(|&at| at > 0),
+                    last_error: resume.and_then(|resume| resume.last_error),
                     stub: None,
                 })
             })
@@ -478,6 +483,7 @@ impl Daemon {
             applied_nodes: 0,
             restart: Restart::Idle,
             backoff: RESTART_FIRST,
+            port_retries: 0,
             gather_until: None,
             gateway,
             #[cfg(test)]
@@ -504,6 +510,7 @@ impl Daemon {
             selection_problem: Latch::default(),
             guard_problem: Latch::default(),
             checks: details::Checks::default(),
+            node_details: HashMap::new(),
         })
     }
 
@@ -614,6 +621,7 @@ impl Daemon {
             .map(|candidate| candidate.id.clone())
             .collect();
         self.checks.keep(&live);
+        self.node_details = details::from_config(&plan.json, &plan.tags);
         self.selector.set_candidates(candidates);
         // Теги узлов в запущенном xray теперь не те: выбор ждёт его перезапуска.
         self.xray_current = false;
@@ -727,6 +735,7 @@ impl Daemon {
     fn crashed(&mut self, exit: &Exit) {
         if exit.uptime >= HEALTHY_UPTIME {
             self.backoff = RESTART_FIRST;
+            self.port_retries = 0;
         }
         self.xray_crashes = self.xray_crashes.saturating_add(1);
         self.drop_api();
@@ -740,9 +749,55 @@ impl Daemon {
             format_duration(exit.uptime),
             format_duration(self.backoff)
         );
+        if exit.port_problem && self.retry_speedtest_port() {
+            return;
+        }
         if self.restart == Restart::Idle {
             self.schedule_restart();
         }
+    }
+
+    /// Порт теста скорости выбран один раз, а xray мог не успеть его занять: соседний
+    /// процесс взял порт между проверкой и запуском. Пересобираем конфиг с новым портом.
+    /// Число попыток ограничено: если порт занят кем-то постоянным, дальше обычный backoff.
+    fn retry_speedtest_port(&mut self) -> bool {
+        if self.port_retries >= MAX_PORT_RETRIES {
+            warn!(
+                "порт теста скорости занят, попытки кончились ({}); проверьте свободные порты",
+                MAX_PORT_RETRIES
+            );
+            return false;
+        }
+        let port = match free_port() {
+            Ok(port) if port != self.speedtest.port => port,
+            // Тот же порт не годится: xray только что не смог его занять.
+            Ok(_) => match free_port() {
+                Ok(port) if port != self.speedtest.port => port,
+                _ => {
+                    warn!("не удалось выбрать другой порт теста скорости");
+                    return false;
+                }
+            },
+            Err(error) => {
+                warn!("не удалось выбрать новый порт теста скорости: {error:#}");
+                return false;
+            }
+        };
+        self.port_retries = self.port_retries.saturating_add(1);
+        let previous_port = self.speedtest.port;
+        self.speedtest.port = port;
+        let before = self.applied.clone();
+        self.reconcile();
+        if self.applied == before {
+            self.speedtest.port = previous_port;
+            return false;
+        }
+        warn!(
+            "xray не смог занять порт теста скорости: беру {port} (попытка {} из {MAX_PORT_RETRIES})",
+            self.port_retries
+        );
+        self.restart = Restart::Now;
+        true
     }
 
     fn next_wake(&self) -> Option<Instant> {
@@ -941,7 +996,7 @@ mod tests {
 
     use super::*;
     use crate::log::Level;
-    use crate::testing::TempDir;
+    use crate::testing::{FakePanel, TempDir, http_response};
 
     const ONE: &str = "ss://aes-128-gcm:secret@203.0.113.5:8388#One\n";
     const TWO: &str = "ss://aes-128-gcm:secret@203.0.113.6:8388#Two\n";
@@ -1407,8 +1462,54 @@ mod tests {
         daemon.crashed(&Exit {
             status: "exit status: 1".to_owned(),
             uptime: Duration::from_secs(1),
+            port_problem: false,
         });
         assert_eq!(daemon.status().xray.restarts, 1);
+    }
+
+    fn crashed_with_busy_port(daemon: &mut Daemon) {
+        daemon.crashed(&Exit {
+            status: "exit status: 1".to_owned(),
+            uptime: Duration::from_secs(1),
+            port_problem: true,
+        });
+    }
+
+    #[test]
+    fn a_busy_speedtest_port_is_replaced_and_the_config_rebuilt() {
+        let temp = TempDir::new("port-retry");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(ONE));
+        let before_port = daemon.speedtest.port;
+        let before_config = daemon.applied.clone();
+
+        crashed_with_busy_port(&mut daemon);
+        assert_ne!(daemon.speedtest.port, before_port);
+        assert_ne!(daemon.applied, before_config);
+        assert_eq!(daemon.restart, Restart::Now);
+        assert_eq!(daemon.port_retries, 1);
+    }
+
+    #[test]
+    fn speedtest_port_retries_are_bounded() {
+        let temp = TempDir::new("port-retry-limit");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(ONE));
+        for _ in 0..MAX_PORT_RETRIES {
+            daemon.restart = Restart::Idle;
+            crashed_with_busy_port(&mut daemon);
+        }
+        assert_eq!(daemon.port_retries, MAX_PORT_RETRIES);
+        let settled = daemon.speedtest.port;
+        let settled_config = daemon.applied.clone();
+
+        daemon.restart = Restart::Idle;
+        crashed_with_busy_port(&mut daemon);
+        assert_eq!(daemon.speedtest.port, settled);
+        assert_eq!(daemon.applied, settled_config);
+        assert_ne!(daemon.restart, Restart::Now);
     }
 
     #[test]
@@ -1424,6 +1525,112 @@ mod tests {
         assert_eq!(names, ["One", "Two"]);
         assert!(!view.nodes[0].selected && view.nodes[1].selected);
         assert!(view.nodes.iter().all(|node| node.uplink_bytes.is_none()));
+    }
+
+    #[test]
+    fn duplicate_node_names_keep_the_details_of_the_compiled_node() {
+        let temp = TempDir::new("duplicate-details");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        let skipped = Node {
+            name: "Same".to_owned(),
+            outbounds: vec![serde_json::json!({
+                "tag": "proxy",
+                "protocol": "freedom",
+                "settings": {}
+            })],
+        };
+        let kept = Node {
+            name: "Same".to_owned(),
+            outbounds: vec![serde_json::json!({
+                "tag": "proxy",
+                "protocol": "shadowsocks",
+                "settings": {"servers": [{
+                    "address": "203.0.113.5",
+                    "port": 8388,
+                    "password": "node-secret",
+                    "method": "aes-128-gcm"
+                }]}
+            })],
+        };
+        daemon.subs[0].nodes = vec![skipped, kept];
+        daemon.reconcile();
+        assert_eq!(daemon.applied_nodes, 1);
+
+        let tag = tag_of(&daemon, "a/Same");
+        let failed = Health {
+            error: Some("dial tcp 203.0.113.5:8388: node-secret".to_owned()),
+            ..check_at(&tag, 10, false)
+        };
+        daemon.record_checks(std::slice::from_ref(&failed));
+        let _ = daemon
+            .selector
+            .step(selection::now(), std::slice::from_ref(&failed));
+
+        let view = daemon.nodes_view();
+        let live: Vec<&raycat_proto::Node> = view
+            .nodes
+            .iter()
+            .filter(|node| node.id == "a/Same" && !node.excluded)
+            .collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].tag, tag);
+        assert_eq!(live[0].protocol.as_deref(), Some("shadowsocks"));
+        let error = live[0].last_error.clone().unwrap();
+        assert!(!error.contains("203.0.113.5"), "{error}");
+        assert!(!error.contains("node-secret"), "{error}");
+    }
+
+    #[test]
+    fn a_restart_keeps_the_cached_schedule_and_failures() {
+        let temp = TempDir::new("resume-daemon");
+        let panel = FakePanel::start(|_| http_response("200 OK", &[], BOTH));
+        let text = format!(
+            "[[subscription]]\nname = \"a\"\nurl = \"{}\"\nallow_http = true\napp = \"happ\"\nplatform = \"windows\"\npriority = [\"Two\"]\n",
+            panel.url("/sub/token1234")
+        );
+        let config = Config::from_toml_str(&text, &Env::new()).unwrap();
+        let machine_id = "0d0af05ee8fd4dc29275718f2ce4dff1";
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let (shared, _commands) = Shared::new(initial_status(&config));
+        let daemon = Daemon::new(
+            config.clone(),
+            ConfigFile::none(),
+            store.clone(),
+            machine_id,
+            PathBuf::from("/run/raycat/xray-api.sock"),
+            speedtest::test_inbound(),
+            shared,
+        )
+        .unwrap();
+        // Первый запуск без кэша: подписку спрашиваем сразу.
+        assert!(daemon.subs[0].due.unwrap() <= Instant::now());
+
+        let source = Source::new(&config, &config.subscriptions[0], machine_id).unwrap();
+        let refreshed = updater::refresh(&source, &store, 0, now_unix());
+        assert!(matches!(refreshed.outcome, Outcome::Applied(_)));
+        let (mut state, _) = store.load("a");
+        state.failures = 2;
+        state.last_error = Some("нет связи".to_owned());
+        store.save_state("a", &state).unwrap();
+
+        let (shared, _commands) = Shared::new(initial_status(&config));
+        let restarted = Daemon::new(
+            config,
+            ConfigFile::none(),
+            store,
+            machine_id,
+            PathBuf::from("/run/raycat/xray-api.sock"),
+            speedtest::test_inbound(),
+            shared,
+        )
+        .unwrap();
+        let sub = &restarted.subs[0];
+        assert_eq!(sub.failures, 2);
+        assert_eq!(sub.last_error.as_deref(), Some("нет связи"));
+        assert_eq!(sub.next_update, Some(state.next_update));
+        let wait = sub.due.unwrap().saturating_duration_since(Instant::now());
+        assert!(wait > Duration::from_secs(10 * 3_600), "{wait:?}");
     }
 
     #[test]

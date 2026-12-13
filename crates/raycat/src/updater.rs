@@ -23,6 +23,10 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 /// Один бюджет на всё обновление: адреса, перенаправления и чтение тел. Раньше столько
 /// ждал каждый запрос, и серия из шести адресов растягивалась на минуты.
 pub(crate) const REFRESH_BUDGET: Duration = Duration::from_secs(90);
+/// Разброс первых запросов после рестарта: панели не опрашиваются все в одну секунду.
+const RESUME_JITTER: u64 = 60;
+/// Сколько действует переезд провайдера, если настроенный адрес так и не ответил.
+const REPLACED_TTL: u64 = 30 * 24 * 3_600;
 
 /// Откуда взят идентификатор эмулируемого устройства.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,14 +228,42 @@ impl Source {
         })
     }
 
+    /// Когда обновлять подписку после рестарта демона: кэшированный срок, но не раньше
+    /// текущего момента, плюс разброс. `None` — по подписке ещё ничего не известно.
+    pub(crate) fn resume(&self, store: &Store, now: u64) -> Option<Resume> {
+        let (state, _) = self.load(store);
+        if state.fetched_at == 0 && state.next_update == 0 && state.failures == 0 {
+            return None;
+        }
+        let wait = state.next_update.max(now).saturating_sub(now);
+        let jitter = fnv1a(self.name().as_bytes()) % RESUME_JITTER;
+        Some(Resume {
+            due_in: Duration::from_secs(wait.saturating_add(jitter)),
+            failures: state.failures,
+            last_error: state.last_error,
+            next_update: state.next_update,
+        })
+    }
+
     /// Куда обращаться по порядку: адрес, на который переехал провайдер, адрес из
     /// настроек, запасной адрес. Запасной адрес по http не берётся, если остальные по https.
-    fn candidates(&self, state: &SubState) -> Vec<Url> {
+    /// Переезд старше [`REPLACED_TTL`] уступает настроенному адресу, но остаётся запасным:
+    /// провайдер мог не вернуть старый адрес.
+    fn candidates(&self, state: &SubState, now: u64) -> Vec<Url> {
+        let replaced = state.replaced_url.as_deref().and_then(parse_url);
+        let replaced_is_fresh =
+            state.replaced_at == 0 || now.saturating_sub(state.replaced_at) <= REPLACED_TTL;
         let mut list = Vec::new();
-        if let Some(url) = state.replaced_url.as_deref().and_then(parse_url) {
+        if replaced_is_fresh && let Some(url) = replaced.clone() {
             list.push(url);
         }
         if let Some(url) = parse_url(self.config.url.expose())
+            && !list.contains(&url)
+        {
+            list.push(url);
+        }
+        if !replaced_is_fresh
+            && let Some(url) = replaced
             && !list.contains(&url)
         {
             list.push(url);
@@ -245,6 +277,14 @@ impl Source {
         }
         list
     }
+}
+
+/// Что восстановлено из кэша при старте демона.
+pub(crate) struct Resume {
+    pub(crate) due_in: Duration,
+    pub(crate) failures: u32,
+    pub(crate) last_error: Option<String>,
+    pub(crate) next_update: u64,
 }
 
 pub(crate) struct Cached {
@@ -416,7 +456,7 @@ fn refresh_until(
     deadline: Instant,
 ) -> Refresh {
     let (mut state, cached) = source.load(store);
-    let candidates = source.candidates(&state);
+    let candidates = source.candidates(&state, now);
     let mut send = |url: &Url| source.send(url, deadline);
     let fetched = {
         let mut latch = source
@@ -444,6 +484,11 @@ fn refresh_until(
             now,
             failures,
         ),
+    };
+    state.failures = if matches!(&outcome, Outcome::Failed(_)) {
+        failures.saturating_add(1)
+    } else {
+        0
     };
     state.next_update = now.saturating_add(next_in.as_secs());
     if let Err(error) = store.save_state(source.name(), &state) {
@@ -531,13 +576,21 @@ fn process(
         state.fetched_at = now;
     }
     state.last_error = None;
-    remember_addresses(source.name(), state, &analysis.info, fetched);
+    remember_addresses(source, state, &analysis.info, fetched, now);
     let next_in = interval(source.config.update_interval, analysis.info.update_interval);
     (Outcome::Applied(Box::new(analysis)), next_in, None)
 }
 
-/// Запоминает адреса из ответа: переезд провайдера и запасной адрес.
-fn remember_addresses(name: &str, state: &mut SubState, info: &ProviderInfo, fetched: &Fetched) {
+/// Запоминает адреса из ответа: переезд провайдера и запасной адрес. Когда снова
+/// отвечает настроенный адрес, старый переезд забывается и больше не идёт первым.
+fn remember_addresses(
+    source: &Source,
+    state: &mut SubState,
+    info: &ProviderInfo,
+    fetched: &Fetched,
+    now: u64,
+) {
+    let name = source.name();
     if let Some(url) = moved_to(info, &fetched.requested, &fetched.served) {
         let text = url.to_string();
         if state.replaced_url.as_deref() != Some(text.as_str()) {
@@ -548,6 +601,12 @@ fn remember_addresses(name: &str, state: &mut SubState, info: &ProviderInfo, fet
             );
             state.replaced_url = Some(text);
         }
+        state.replaced_at = now;
+    } else if parse_url(source.config.url.expose()).as_ref() == Some(&fetched.requested) {
+        if state.replaced_url.take().is_some() {
+            info!("подписка «{name}»: настроенный адрес снова отвечает, переезд забыт");
+        }
+        state.replaced_at = 0;
     }
     if let Some(fallback) = info.fallback_url.as_deref().and_then(parse_url) {
         let downgrade =
@@ -848,7 +907,7 @@ mod tests {
             ..SubState::default()
         };
         let hosts: Vec<String> = source
-            .candidates(&state)
+            .candidates(&state, 1_000)
             .into_iter()
             .map(|url| url.host)
             .collect();
@@ -861,7 +920,7 @@ mod tests {
             ]
         );
         let plain: Vec<String> = source
-            .candidates(&SubState::default())
+            .candidates(&SubState::default(), 1_000)
             .into_iter()
             .map(|url| url.host)
             .collect();
@@ -875,7 +934,7 @@ mod tests {
             fallback_url: Some("https://main.example.com/sub/aaaa".to_owned()),
             ..SubState::default()
         };
-        assert_eq!(source.candidates(&state).len(), 1);
+        assert_eq!(source.candidates(&state, 1_000).len(), 1);
     }
 
     #[test]
@@ -885,7 +944,102 @@ mod tests {
             fallback_url: Some("http://reserve.example.com/sub/bbbb".to_owned()),
             ..SubState::default()
         };
-        assert_eq!(source.candidates(&state).len(), 1);
+        assert_eq!(source.candidates(&state, 1_000).len(), 1);
+    }
+
+    #[test]
+    fn a_working_configured_address_forgets_the_move() {
+        let (_, source) = source_for("https://main.example.com/sub/aaaa");
+        let requested = url("https://main.example.com/sub/aaaa");
+        let fetched = Fetched {
+            response: response(200, &[], "ok"),
+            requested: requested.clone(),
+            served: requested,
+        };
+        let mut state = SubState {
+            replaced_url: Some("https://moved.example.com/sub/aaaa".to_owned()),
+            replaced_at: 900,
+            ..SubState::default()
+        };
+        remember_addresses(
+            &source,
+            &mut state,
+            &ProviderInfo::default(),
+            &fetched,
+            1_000,
+        );
+        assert_eq!(state.replaced_url, None);
+        assert_eq!(state.replaced_at, 0);
+        let hosts: Vec<String> = source
+            .candidates(&state, 1_000)
+            .into_iter()
+            .map(|url| url.host)
+            .collect();
+        assert_eq!(hosts, ["main.example.com"]);
+    }
+
+    #[test]
+    fn an_expired_move_does_not_go_before_the_configured_address() {
+        let (_, source) = source_for("https://main.example.com/sub/aaaa");
+        let state = SubState {
+            replaced_url: Some("https://moved.example.com/sub/aaaa".to_owned()),
+            replaced_at: 1,
+            ..SubState::default()
+        };
+        let now = 1 + REPLACED_TTL + 1;
+        let hosts: Vec<String> = source
+            .candidates(&state, now)
+            .into_iter()
+            .map(|url| url.host)
+            .collect();
+        assert_eq!(hosts, ["main.example.com", "moved.example.com"]);
+    }
+
+    #[test]
+    fn a_restart_resumes_from_the_cached_schedule() {
+        let panel = FakePanel::start(|_| http_response("200 OK", &[], LINKS));
+        let (_, source) = source_for(&panel.url("/sub/token1234"));
+        let temp = TempDir::new("resume");
+        let store = store(&temp);
+        refresh(&source, &store, 0, 1_000);
+        let (mut state, _) = store.load("тест");
+        state.failures = 3;
+        state.last_error = Some("нет связи".to_owned());
+        store.save_state("тест", &state).unwrap();
+
+        let resume = source.resume(&store, 2_000).unwrap();
+        assert_eq!(resume.failures, 3);
+        assert_eq!(resume.last_error.as_deref(), Some("нет связи"));
+        assert_eq!(resume.next_update, state.next_update);
+        let wait = state.next_update - 2_000;
+        assert!(resume.due_in >= Duration::from_secs(wait));
+        assert!(resume.due_in < Duration::from_secs(wait + RESUME_JITTER + 1));
+    }
+
+    #[test]
+    fn without_a_cached_answer_there_is_nothing_to_resume() {
+        let (_, source) = source_for("https://main.example.com/sub/aaaa");
+        let temp = TempDir::new("resume-empty");
+        let store = store(&temp);
+        assert!(source.resume(&store, 1_000).is_none());
+    }
+
+    #[test]
+    fn a_failing_subscription_resumes_with_its_backoff_and_failure_count() {
+        let panel = FakePanel::start(|_| http_response("200 OK", &[], LINKS));
+        let (_, source) = source_for(&panel.url("/sub/token1234"));
+        drop(panel);
+        let temp = TempDir::new("resume-failed");
+        let store = store(&temp);
+        let failed = refresh(&source, &store, 2, 1_000);
+        assert!(matches!(failed.outcome, Outcome::Failed(_)));
+
+        let resume = source.resume(&store, 1_100).unwrap();
+        assert_eq!(resume.failures, 3);
+        assert!(resume.last_error.is_some());
+        let wait = failed.next_in.as_secs().saturating_sub(100);
+        assert!(resume.due_in >= Duration::from_secs(wait));
+        assert!(resume.due_in < Duration::from_secs(wait + RESUME_JITTER + 1));
     }
 
     fn moved(new_url: Option<&str>, new_domain: Option<&str>) -> ProviderInfo {
@@ -1245,6 +1399,7 @@ mod tests {
         assert!(matches!(failed.outcome, Outcome::Failed(_)));
         assert_eq!(failed.next_in, retry_delay(3, true));
         assert!(store.load("тест").0.last_error.is_some());
+        assert_eq!(store.load("тест").0.failures, 3);
         assert_eq!(source.cached(&store).unwrap().nodes.len(), 2);
     }
 

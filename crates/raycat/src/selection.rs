@@ -2,6 +2,7 @@
 //! закрепление. Логика выбора живёт в `raycat-select`, здесь только сопоставление.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use raycat_config::Config;
@@ -9,11 +10,31 @@ use raycat_select::{Candidate, Health, PinTarget, Settings};
 use raycat_xray::TagTable;
 use raycat_xray_api::OutboundHealth;
 
+/// Последнее выданное время: шаг стенных часов назад не должен откатывать выбор.
+static LAST_NOW: AtomicU64 = AtomicU64::new(0);
+
 /// Текущее время как отсчёт от начала эпохи Unix: по нему observatory датирует проверки.
+/// Время не уменьшается, даже если стенные часы перевели назад.
 pub(crate) fn now() -> Duration {
-    SystemTime::now()
+    let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
+        .as_secs();
+    Duration::from_secs(non_decreasing(wall))
+}
+
+/// Новое значение монотонных часов: не меньше уже выданного.
+fn non_decreasing(wall: u64) -> u64 {
+    let mut last = LAST_NOW.load(Ordering::Relaxed);
+    loop {
+        if wall <= last {
+            return last;
+        }
+        match LAST_NOW.compare_exchange_weak(last, wall, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return wall,
+            Err(current) => last = current,
+        }
+    }
 }
 
 /// Ключ узла: «подписка/имя узла». Имя подписки не содержит «/», поэтому ключ
@@ -176,6 +197,13 @@ mod tests {
         let config = config("");
         let list = candidates(&config, &table(&config));
         assert!(list.iter().all(|c| c.rank == Candidate::UNRANKED));
+    }
+
+    #[test]
+    fn a_clock_step_back_does_not_rewind_the_selection_clock() {
+        let first = non_decreasing(1_000_000);
+        assert_eq!(non_decreasing(first), first);
+        assert!(non_decreasing(first.saturating_sub(1)) >= first);
     }
 
     #[test]

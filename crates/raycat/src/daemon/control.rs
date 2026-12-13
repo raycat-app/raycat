@@ -9,7 +9,7 @@ use raycat_proto::{
     CurrentNode, Event, Mode as ApiMode, Node as ApiNode, NodeStatus, Nodes, Pinned, Status,
     SubscriptionStatus, Tunnel, UpdateResult, Updates, XrayStatus,
 };
-use raycat_select::{Decision, Health, Reason, Status as SelectStatus};
+use raycat_select::{Decision, Health, Reason, Snapshot, Status as SelectStatus};
 use raycat_subscription::Usage;
 use raycat_xray_api::{ApiError, XrayApi};
 use tokio::sync::oneshot;
@@ -206,27 +206,6 @@ impl Daemon {
         }
     }
 
-    /// Подробности всех узлов по идентификатору «подписка/имя». У одинаковых имён в одной
-    /// подписке идентификатор получает номер, как в выборе узла.
-    fn node_details(&self) -> HashMap<String, details::Details> {
-        let mut infos = HashMap::new();
-        for sub in &self.subs {
-            let mut seen: HashMap<String, u32> = HashMap::new();
-            for node in &sub.nodes {
-                let base = selection::node_id(sub.source.name(), &node.name);
-                let count = seen.entry(base.clone()).or_insert(0);
-                *count += 1;
-                let id = if *count == 1 {
-                    base
-                } else {
-                    format!("{base} ({count})")
-                };
-                infos.insert(id, details::details(node));
-            }
-        }
-        infos
-    }
-
     async fn connect_api(&mut self) -> Option<XrayApi> {
         if let Some(api) = &self.xray_api {
             return Some(api.clone());
@@ -343,14 +322,20 @@ impl Daemon {
         }
     }
 
-    /// Обновляет состояние, которое видит API.
+    /// Обновляет состояние, которое видит API. Один снимок выбора на оба ответа:
+    /// Status и Nodes не должны показывать разные мгновения.
     pub(super) fn publish(&self) {
-        self.shared.publish_status(self.status());
-        self.shared.publish_nodes(self.nodes_view());
+        let snapshot = self.selector.snapshot(selection::now());
+        self.shared.publish_status(self.status_of(&snapshot));
+        self.shared.publish_nodes(self.nodes_view_of(snapshot));
     }
 
+    #[cfg(test)]
     pub(super) fn status(&self) -> Status {
-        let snapshot = self.selector.snapshot(selection::now());
+        self.status_of(&self.selector.snapshot(selection::now()))
+    }
+
+    fn status_of(&self, snapshot: &Snapshot) -> Status {
         let selected = snapshot
             .selected_id
             .as_deref()
@@ -401,14 +386,18 @@ impl Daemon {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn nodes_view(&self) -> Nodes {
-        let snapshot = self.selector.snapshot(selection::now());
-        let infos = self.node_details();
+        self.nodes_view_of(self.selector.snapshot(selection::now()))
+    }
+
+    fn nodes_view_of(&self, snapshot: Snapshot) -> Nodes {
         let mut nodes: Vec<ApiNode> = snapshot
             .nodes
             .into_iter()
             .map(|node| {
-                let info = infos.get(&node.id);
+                // Тег уникален: у одноимённых узлов подробности не перепутаются.
+                let info = self.node_details.get(&node.tag);
                 let secrets: &[String] = info.map_or(&[], |info| info.secrets.as_slice());
                 // Адрес сервера из текста ошибки убирается до того, как ответ уйдёт наружу.
                 let last_error = node
