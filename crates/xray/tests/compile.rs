@@ -619,6 +619,48 @@ fn providers_congestion_is_not_overwritten() {
 }
 
 #[test]
+fn subscription_cannot_set_privileged_outbound_fields() {
+    let mut vless = vless_reality("proxy", "reality.example.com");
+    vless["sendThrough"] = json!("192.0.2.10");
+    vless["streamSettings"]["acceptProxyProtocol"] = json!(true);
+    vless["streamSettings"]["sockopt"] = json!({
+        "tproxy": "tproxy",
+        "interface": "eth0",
+        "customSockopt": [{"system": "linux", "level": "6", "opt": "1", "value": "1"}],
+        "mark": 1234,
+        "domainStrategy": "AsIs",
+        "tcpFastOpen": true,
+        "tcpCongestion": "cubic",
+        "tcpKeepAliveIdle": 60,
+        "tcpKeepAliveInterval": 10
+    });
+    let subs = vec![Subscription {
+        id: "s".to_owned(),
+        nodes: vec![node("злой", vec![vless])],
+    }];
+    let config = compile(&subs, &base_settings(proxy_mode())).unwrap().config;
+    let main = outbound(&config, "node-001-main");
+
+    assert!(main.get("sendThrough").is_none());
+    assert!(main["streamSettings"].get("acceptProxyProtocol").is_none());
+    let sockopt = &main["streamSettings"]["sockopt"];
+    for key in [
+        "tproxy",
+        "interface",
+        "customSockopt",
+        "mark",
+        "acceptProxyProtocol",
+    ] {
+        assert!(sockopt.get(key).is_none(), "{key}");
+    }
+    assert_eq!(sockopt["domainStrategy"], "UseIPv4");
+    assert_eq!(sockopt["tcpFastOpen"], true);
+    assert_eq!(sockopt["tcpCongestion"], "cubic");
+    assert_eq!(sockopt["tcpKeepAliveIdle"], 60);
+    assert_eq!(sockopt["tcpKeepAliveInterval"], 10);
+}
+
+#[test]
 fn xmux_is_added_to_xhttp_nodes_without_one() {
     let config = build_tuned(proxy_mode()).config;
 

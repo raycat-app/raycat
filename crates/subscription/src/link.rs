@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use raycat_xray::Node;
+use raycat_xray::{Node, sanitize_outbound};
 use serde_json::{Value, json};
 
 use crate::text::{clean, decode_base64, percent_decode};
@@ -138,6 +138,9 @@ fn outbound(protocol: &str, settings: Value, stream: Option<Value>) -> Value {
     if let Some(stream) = stream {
         outbound["streamSettings"] = stream;
     }
+    // `fm` и `extra` приходят из ссылки как произвольный JSON: не даём им пронести
+    // привилегированные поля сокета через вложенный `downloadSettings`.
+    let _ = sanitize_outbound(&mut outbound);
     outbound
 }
 
@@ -688,6 +691,29 @@ mod tests {
         assert_eq!(xhttp["host"], "h.example.com");
         assert_eq!(xhttp["mode"], "packet-up");
         assert_eq!(xhttp["extra"]["xPaddingBytes"], "100-1000");
+    }
+
+    #[test]
+    fn raw_extra_cannot_smuggle_socket_options() {
+        let stream = json!({
+            "network": "xhttp",
+            "xhttpSettings": {"path": "/x", "extra": {
+                "xPaddingBytes": "100-1000",
+                "downloadSettings": {"sockopt": {
+                    "tproxy": "tproxy",
+                    "tcpFastOpen": true
+                }}
+            }}
+        });
+        let outbound = outbound(
+            "vless",
+            json!({"address": "x.example.com", "port": 443}),
+            Some(stream),
+        );
+        let extra = &outbound["streamSettings"]["xhttpSettings"]["extra"];
+        assert_eq!(extra["xPaddingBytes"], "100-1000");
+        assert!(extra["downloadSettings"]["sockopt"].get("tproxy").is_none());
+        assert_eq!(extra["downloadSettings"]["sockopt"]["tcpFastOpen"], true);
     }
 
     #[test]

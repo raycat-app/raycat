@@ -1,9 +1,12 @@
 use std::fs::File;
 use std::io::Read;
+use std::net::IpAddr;
+use std::path::Path;
 
 use crate::exec::sanitize;
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
+const DOCKER_ENV: &str = "/.dockerenv";
 const MAX_RESOLV_CONF: u64 = 64 * 1024;
 
 /// Серверы, до которых встроенный DNS Docker (`127.0.0.11`, сети пользователя)
@@ -15,6 +18,13 @@ const MAX_RESOLV_CONF: u64 = 64 * 1024;
 /// пространства контейнера, там их перехватывают правила. Docker отмечает случай
 /// комментарием: `# ExtServers: [host(192.168.0.1)]` и `# ExtServers: [1.1.1.1]`.
 pub fn docker_dns_via_host(resolv_conf: &str) -> Option<String> {
+    docker_dns_via_host_in(resolv_conf, false)
+}
+
+/// То же с явным признаком контейнера: без маркера Docker `resolv.conf` может быть
+/// смонтирован с хоста. Тогда приватный или loopback `nameserver` резолвит в обход
+/// правил контейнера; публичный явно заданный сервер (`1.1.1.1`) безопасен.
+pub fn docker_dns_via_host_in(resolv_conf: &str, container: bool) -> Option<String> {
     if let Some(servers) = resolv_conf
         .lines()
         .find_map(|line| line.strip_prefix("# ExtServers:"))
@@ -22,24 +32,68 @@ pub fn docker_dns_via_host(resolv_conf: &str) -> Option<String> {
     {
         return servers.contains("host(").then(|| sanitize(servers));
     }
+    let nameservers = nameservers(resolv_conf);
     // Docker без комментария ExtServers всё равно использует встроенный резолвер
     // 127.0.0.11, но откуда он берёт upstream, неизвестно. Считаем это утечкой:
     // лучше отказаться стартовать, чем пропустить DNS мимо туннеля.
-    let embedded = resolv_conf.lines().any(|line| {
-        line.strip_prefix("nameserver ")
-            .is_some_and(|server| server.trim() == "127.0.0.11")
-    });
-    embedded.then(|| "встроенный DNS Docker без явного upstream".to_owned())
+    if nameservers.contains(&"127.0.0.11") {
+        return Some("встроенный DNS Docker без явного upstream".to_owned());
+    }
+    if container {
+        let private: Vec<&str> = nameservers
+            .iter()
+            .copied()
+            .filter(|server| server.parse::<IpAddr>().is_ok_and(is_private_nameserver))
+            .collect();
+        if !private.is_empty() {
+            return Some(sanitize(&private.join(" ")));
+        }
+    }
+    None
+}
+
+fn nameservers(resolv_conf: &str) -> Vec<&str> {
+    resolv_conf
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next()? == "nameserver")
+                .then(|| words.next())
+                .flatten()
+        })
+        .collect()
+}
+
+/// Приватный или loopback-сервер: из контейнера он доступен напрямую, значит запросы
+/// не проходят через перехват. Публичный explicit DNS (`1.1.1.1`) сюда не попадает.
+fn is_private_nameserver(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
 }
 
 /// Предупреждение об утечке DNS для содержимого `resolv_conf`, если она есть.
 pub fn dns_leak_message(resolv_conf: &str) -> Option<String> {
-    docker_dns_via_host(resolv_conf).map(|servers| {
+    dns_leak_message_in(resolv_conf, false)
+}
+
+/// То же с явным признаком контейнера.
+pub fn dns_leak_message_in(resolv_conf: &str, container: bool) -> Option<String> {
+    docker_dns_via_host_in(resolv_conf, container).map(|servers| {
         format!(
-            "Docker разрешает имена для этого контейнера через резолвер хоста {servers} \
+            "Docker разрешает имена для этого контейнера через резолвер {servers} \
              в обход перехвата: приложения получают настоящие адреса, а их DNS-запросы \
-             утекают мимо туннеля. Задайте контейнеру явный DNS-сервер (compose: \
-             `dns: [1.1.1.1]`, docker run: `--dns 1.1.1.1`)"
+             утекают мимо туннеля. Задайте контейнеру явный публичный DNS (compose: \
+             `dns: [1.1.1.1]`, docker run: `--dns 1.1.1.1`) или не монтируйте \
+             resolv.conf хоста"
         )
     })
 }
@@ -52,7 +106,7 @@ pub fn dns_leak() -> Option<String> {
         .take(MAX_RESOLV_CONF)
         .read_to_string(&mut text)
         .ok()?;
-    dns_leak_message(&text)
+    dns_leak_message_in(&text, Path::new(DOCKER_ENV).exists())
 }
 
 #[cfg(test)]
@@ -86,6 +140,33 @@ mod tests {
         assert_eq!(docker_dns_via_host(""), None);
         let no_marker = "nameserver 127.0.0.11\noptions ndots:0\n";
         assert!(docker_dns_via_host(no_marker).is_some());
+    }
+
+    #[test]
+    fn container_private_nameserver_without_a_marker_is_a_leak() {
+        let private = "nameserver 192.168.0.1\n";
+        // На хосте тот же resolv.conf — обычная настройка, а не утечка.
+        assert_eq!(docker_dns_via_host_in(private, false), None);
+        assert_eq!(
+            docker_dns_via_host_in(private, true).as_deref(),
+            Some("192.168.0.1")
+        );
+        let message = dns_leak_message_in(private, true).unwrap();
+        assert!(message.contains("192.168.0.1"));
+        assert!(message.contains("dns: [1.1.1.1]"));
+
+        // Публичный explicit DNS не блокируем.
+        let public = "nameserver 1.1.1.1\n";
+        assert_eq!(docker_dns_via_host_in(public, true), None);
+        assert!(dns_leak_message_in(public, true).is_none());
+
+        // Loopback в контейнере тоже утечка, даже не 127.0.0.11.
+        assert!(docker_dns_via_host_in("nameserver 127.0.0.53\n", true).is_some());
+
+        // Маркер Docker с публичными upstream безопасен и в контейнере.
+        let explicit =
+            format!("{HEADER}# ExtServers: [1.1.1.1 8.8.8.8]\n# Overrides: [nameservers]\n");
+        assert_eq!(docker_dns_via_host_in(&explicit, true), None);
     }
 
     #[test]

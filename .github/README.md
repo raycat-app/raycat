@@ -94,10 +94,13 @@ docker compose exec raycat raycat tui
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh
-sudo raycat init --force    # запрос ссылки, приложения и режима
+printf '%s\n' "$URL" | sudo raycat init --subscription-file - --force
 sudo systemctl start raycat
 sudo raycat tui
 ```
+
+> [!TIP]
+> Не передавайте ссылку подписки флагом `--subscription`: она остаётся в `/proc/<pid>/cmdline` и истории оболочки. `--subscription-file -` читает её из stdin, а `--subscription-file ПУТЬ` — из файла с правами `0600`.
 
 Установщик проверяет происхождение архива через `gh attestation verify` и workflow
 `release-stable.yml` (для `--channel dev` — `release-dev.yml`). Нужен `gh`: без него установка
@@ -217,6 +220,7 @@ lan = true
 <tr><td><code>RAYCAT_MODE</code>, <code>RAYCAT_KILL_SWITCH</code>, <code>RAYCAT_LAN</code>, <code>RAYCAT_LISTEN</code></td><td>режим работы</td></tr>
 <tr><td><code>RAYCAT_PROXY_AUTH</code>, <code>RAYCAT_PROXY_AUTH_FILE</code></td><td>логин и пароль прокси</td></tr>
 <tr><td><code>RAYCAT_SEED</code>, <code>RAYCAT_LOG</code></td><td>устройство и уровень журнала</td></tr>
+<tr><td><code>RAYCAT_DNS</code></td><td>DNS-серверы для служебных запросов вместо <code>resolv.conf</code>; без него при отсутствии пригодного сервера используется <code>1.1.1.1</code>/<code>8.8.8.8</code> с предупреждением</td></tr>
 <tr><td><code>RAYCAT_CONFIG</code>, <code>RAYCAT_STATE_DIR</code>, <code>RAYCAT_SOCKET</code></td><td>пути</td></tr>
 </table>
 

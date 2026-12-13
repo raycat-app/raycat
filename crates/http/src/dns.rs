@@ -9,14 +9,17 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 use crate::client::remaining;
 use crate::socket;
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// Явный список DNS-серверов: заменяет `/etc/resolv.conf` для служебных запросов.
+const DNS_ENV: &str = "RAYCAT_DNS";
 /// Используется, если в настройках резолвера нет ни одного доступного отсюда сервера.
 const FALLBACK: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -41,7 +44,12 @@ pub(crate) fn resolve(
     deadline: Instant,
 ) -> Result<Vec<SocketAddr>> {
     let text = std::fs::read_to_string(RESOLV_CONF).unwrap_or_default();
-    let servers = upstreams(&text);
+    let explicit = std::env::var(DNS_ENV).ok();
+    let selected = select_upstreams(&text, explicit.as_deref())?;
+    if selected.fallback {
+        warn_fallback(&selected.servers);
+    }
+    let servers = selected.servers;
     let mut found = Vec::new();
     let mut last_err = None;
     for qtype in [TYPE_A, TYPE_AAAA] {
@@ -81,7 +89,7 @@ pub(crate) fn resolve(
 /// Встроенный резолвер Docker (`127.0.0.11`) перечисляет свои upstream в комментарии:
 /// `# ExtServers: [1.1.1.1 host(192.168.0.1)]`. Loopback-серверы пропускаются: они
 /// пересылают запрос откуда-то ещё и уже без метки.
-fn upstreams(resolv_conf: &str) -> Vec<IpAddr> {
+fn from_resolv_conf(resolv_conf: &str) -> Vec<IpAddr> {
     let docker = resolv_conf
         .lines()
         .find_map(|line| line.strip_prefix("# ExtServers:"))
@@ -100,7 +108,7 @@ fn upstreams(resolv_conf: &str) -> Vec<IpAddr> {
             .map(str::trim)
             .collect()
     });
-    let servers: Vec<IpAddr> = listed
+    listed
         .into_iter()
         .filter_map(|s| {
             s.parse::<IpAddr>()
@@ -108,12 +116,78 @@ fn upstreams(resolv_conf: &str) -> Vec<IpAddr> {
                 .ok()
         })
         .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
-        .collect();
-    if servers.is_empty() {
-        FALLBACK.to_vec()
-    } else {
-        servers
+        .collect()
+}
+
+struct Upstreams {
+    servers: Vec<IpAddr>,
+    /// Серверы из `FALLBACK`, а не из настроек: об этом нужно предупредить.
+    fallback: bool,
+}
+
+/// Выбирает серверы: явная настройка важнее resolv.conf, а если пригодных адресов
+/// нет — публичный резерв. Молча подменять резолвер нельзя: это утечка DNS и обход
+/// локальной политики.
+fn select_upstreams(resolv_conf: &str, explicit: Option<&str>) -> Result<Upstreams> {
+    if let Some(text) = explicit.filter(|text| !text.trim().is_empty()) {
+        return Ok(Upstreams {
+            servers: parse_explicit(text)?,
+            fallback: false,
+        });
     }
+    let servers = from_resolv_conf(resolv_conf);
+    if servers.is_empty() {
+        Ok(Upstreams {
+            servers: FALLBACK.to_vec(),
+            fallback: true,
+        })
+    } else {
+        Ok(Upstreams {
+            servers,
+            fallback: false,
+        })
+    }
+}
+
+fn parse_explicit(text: &str) -> Result<Vec<IpAddr>> {
+    let mut servers = Vec::new();
+    for item in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        let ip = item
+            .parse::<IpAddr>()
+            .map_err(|_| anyhow!("{DNS_ENV}: элемент не является IP-адресом"))?;
+        if ip.is_loopback() || ip.is_unspecified() {
+            bail!("{DNS_ENV}: loopback-сервер не подходит для запросов с меткой");
+        }
+        servers.push(ip);
+    }
+    if servers.is_empty() {
+        bail!("{DNS_ENV}: не задан ни один IP-адрес");
+    }
+    Ok(servers)
+}
+
+fn fallback_warning(servers: &[IpAddr]) -> String {
+    let names: Vec<String> = servers.iter().map(ToString::to_string).collect();
+    format!(
+        "в /etc/resolv.conf нет пригодного DNS-сервера, служебные запросы пойдут через {}; \
+         задайте свой: {DNS_ENV}=адрес[,адрес]",
+        names.join(", ")
+    )
+}
+
+/// Предупреждение пишется один раз на процесс, чтобы цикл обновления не залил журнал.
+fn warn_fallback(servers: &[IpAddr]) {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        let _ = writeln!(
+            io::stderr(),
+            "raycat: предупреждение: {}",
+            fallback_warning(servers)
+        );
+    });
 }
 
 /// Один запрос типа `qtype` об имени `host` к `server`; для NXDOMAIN — пустой список.
@@ -299,21 +373,56 @@ mod tests {
         let explicit = format!("{DOCKER}# ExtServers: [9.9.9.9 1.0.0.1]\n# Overrides: []\n");
         let quad9 = IpAddr::from([9, 9, 9, 9]);
         assert_eq!(
-            upstreams(&explicit),
+            from_resolv_conf(&explicit),
             vec![quad9, IpAddr::from([1, 0, 0, 1])]
         );
         let router = format!("{DOCKER}# ExtServers: [host(192.168.0.1) host(127.0.0.53)]\n");
-        assert_eq!(upstreams(&router), vec![IpAddr::from([192, 168, 0, 1])]);
+        assert_eq!(
+            from_resolv_conf(&router),
+            vec![IpAddr::from([192, 168, 0, 1])]
+        );
         let plain = "nameserver 9.9.9.9\nnameserver 127.0.0.53\nnameserver 2606:4700::1111\n";
         assert_eq!(
-            upstreams(plain),
+            from_resolv_conf(plain),
             vec![
                 IpAddr::from([9, 9, 9, 9]),
                 "2606:4700::1111".parse().unwrap()
             ]
         );
-        assert_eq!(upstreams("nameserver 127.0.0.53\n"), FALLBACK.to_vec());
-        assert_eq!(upstreams(""), FALLBACK.to_vec());
+        assert_eq!(
+            from_resolv_conf("nameserver 127.0.0.53\n"),
+            Vec::<IpAddr>::new()
+        );
+        assert_eq!(from_resolv_conf(""), Vec::<IpAddr>::new());
+    }
+
+    #[test]
+    fn fallback_is_announced_and_raycat_dns_wins() {
+        let selected = select_upstreams("nameserver 127.0.0.53\n", None).unwrap();
+        assert_eq!(selected.servers, FALLBACK.to_vec());
+        assert!(selected.fallback);
+        let warning = fallback_warning(&selected.servers);
+        assert!(warning.contains("1.1.1.1") && warning.contains("8.8.8.8"));
+        assert!(warning.contains(DNS_ENV), "{warning}");
+
+        let selected =
+            select_upstreams("nameserver 127.0.0.53\n", Some("9.9.9.9, 149.112.112.112")).unwrap();
+        assert_eq!(
+            selected.servers,
+            vec![
+                IpAddr::from([9, 9, 9, 9]),
+                IpAddr::from([149, 112, 112, 112])
+            ]
+        );
+        assert!(!selected.fallback);
+
+        let selected = select_upstreams("nameserver 9.9.9.9\n", Some("1.0.0.1")).unwrap();
+        assert_eq!(selected.servers, vec![IpAddr::from([1, 0, 0, 1])]);
+        assert!(!selected.fallback);
+
+        assert!(select_upstreams("", Some("127.0.0.53")).is_err());
+        assert!(select_upstreams("", Some("not-an-ip")).is_err());
+        assert!(select_upstreams("", Some(" ")).unwrap().fallback);
     }
 
     #[test]

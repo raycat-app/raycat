@@ -32,7 +32,9 @@ mod rules;
 mod ruleset;
 
 pub use cidr::{Cidr, CidrError};
-pub use dns::{dns_leak, dns_leak_message, docker_dns_via_host};
+pub use dns::{
+    dns_leak, dns_leak_message, dns_leak_message_in, docker_dns_via_host, docker_dns_via_host_in,
+};
 pub use install::{install, is_installed, remove, replace};
 pub use lan::resolve_lan;
 pub use rules::{

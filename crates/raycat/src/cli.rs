@@ -177,7 +177,7 @@ fn init_command() -> Command {
         "raycat init [ПАРАМЕТРЫ]",
     )
     .after_help(
-        "Примеры:\n  sudo raycat init\n  sudo raycat init --force\n  raycat init --config ./config.toml --subscription https://example.com/sub/… --mode gateway",
+        "Примеры:\n  sudo raycat init\n  sudo raycat init --force\n  printf '%s\\n' \"$URL\" | sudo raycat init --subscription-file - --mode gateway",
     )
     .arg(config_option())
     .arg(
@@ -192,7 +192,7 @@ fn init_command() -> Command {
             .long("subscription")
             .value_name("ССЫЛКА")
             .conflicts_with("subscription-file")
-            .help("Ссылка подписки; без неё мастер спросит")
+            .help("Ссылка подписки; видна в /proc/<pid>/cmdline — безопаснее --subscription-file -")
             .help_heading(OPTIONS),
     )
     .arg(
@@ -201,7 +201,7 @@ fn init_command() -> Command {
             .value_name("ПУТЬ")
             .value_parser(value_parser!(PathBuf))
             .conflicts_with("subscription")
-            .help("Файл с одной ссылкой подписки (до 4 КиБ)")
+            .help("Файл с одной ссылкой подписки (до 4 КиБ); - читает stdin")
             .help_heading(OPTIONS),
     )
     .arg(
@@ -783,8 +783,8 @@ mod tests {
                 "--app",
                 "incy",
                 "--lan",
-                "--subscription",
-                "https://example.com/sub/abcd1234",
+                "--subscription-file",
+                "-",
             ])
             .unwrap();
         let (name, sub) = matches.subcommand().unwrap();
@@ -793,6 +793,10 @@ mod tests {
         assert_eq!(
             sub.get_one::<String>("app").map(String::as_str),
             Some("incy")
+        );
+        assert_eq!(
+            sub.get_one::<PathBuf>("subscription-file"),
+            Some(&PathBuf::from("-"))
         );
         assert_eq!(sub.get_one::<String>("mode"), None);
     }

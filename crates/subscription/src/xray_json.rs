@@ -2,7 +2,7 @@
 //! конфиг. Так отвечают Remnawave (`serveJsonAtBaseSubscription`) и Marzban
 //! клиенту Happ.
 
-use raycat_xray::Node;
+use raycat_xray::{Node, sanitize_outbound};
 use serde_json::Value;
 
 use crate::body::{Content, MAX_NODES};
@@ -45,7 +45,19 @@ pub(crate) fn parse(value: &Value) -> Content {
             break;
         }
         match build_node(config, index + 1) {
-            Ok(node) => content.nodes.push(node),
+            Ok((node, removed)) => {
+                if !removed.is_empty() {
+                    push_warning(
+                        &mut content.warnings,
+                        format!(
+                            "конфиг «{}»: удалены привилегированные поля outbound: {}",
+                            node.name,
+                            removed.join(", ")
+                        ),
+                    );
+                }
+                content.nodes.push(node);
+            }
             Err(reason) => push_warning(&mut content.warnings, reason),
         }
     }
@@ -75,7 +87,7 @@ fn referenced_tags(outbound: &Value) -> impl Iterator<Item = &str> {
     .filter(|tag| !tag.is_empty())
 }
 
-fn build_node(config: &Value, position: usize) -> Result<Node, String> {
+fn build_node(config: &Value, position: usize) -> Result<(Node, Vec<String>), String> {
     let remarks = config
         .get("remarks")
         .and_then(Value::as_str)
@@ -115,13 +127,22 @@ fn build_node(config: &Value, position: usize) -> Result<Node, String> {
         .or_else(|| tag_of(&outbounds[exit]).map(|tag| clean(tag, MAX_NAME)))
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| default_name(&endpoint));
-    Ok(Node {
-        name,
-        outbounds: order
-            .iter()
-            .map(|&index| outbounds[index].clone())
-            .collect(),
-    })
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(order.len());
+    for &index in &order {
+        let mut outbound = outbounds[index].clone();
+        removed.extend(sanitize_outbound(&mut outbound));
+        kept.push(outbound);
+    }
+    removed.sort();
+    removed.dedup();
+    Ok((
+        Node {
+            name,
+            outbounds: kept,
+        },
+        removed,
+    ))
 }
 
 /// Добавляет к выходу его цепочку: outbound'ы, на которые выход (прямо или через
@@ -296,6 +317,74 @@ mod tests {
         let doc = json!({"outbounds": [exit, {"tag": "front", "protocol": "freedom"}]});
         let content = parse(&doc);
         assert_eq!(content.nodes[0].outbounds.len(), 2);
+    }
+
+    #[test]
+    fn privileged_outbound_fields_are_dropped_with_a_warning() {
+        let mut evil = vless("proxy", "evil.example.com");
+        evil["sendThrough"] = json!("192.0.2.10");
+        evil["streamSettings"]["acceptProxyProtocol"] = json!(true);
+        evil["streamSettings"]["sockopt"] = json!({
+            "tproxy": "tproxy",
+            "interface": "eth0",
+            "customSockopt": [{"system": "linux", "level": "6", "opt": "1", "value": "1"}],
+            "mark": 1234,
+            "domainStrategy": "AsIs",
+            "tcpFastOpen": true,
+            "tcpCongestion": "cubic",
+            "tcpKeepAliveIdle": 60,
+        });
+        let doc = json!({"remarks": "Злой", "outbounds": [evil]});
+        let content = parse(&doc);
+
+        assert_eq!(content.nodes.len(), 1);
+        assert_eq!(content.warnings.len(), 1, "{:?}", content.warnings);
+        for field in ["sendThrough", "sockopt.tproxy", "sockopt.interface"] {
+            assert!(
+                content.warnings[0].contains(field),
+                "{}",
+                content.warnings[0]
+            );
+        }
+        let outbound = &content.nodes[0].outbounds[0];
+        assert!(outbound.get("sendThrough").is_none());
+        let stream = &outbound["streamSettings"];
+        assert!(stream.get("acceptProxyProtocol").is_none());
+        let sockopt = &stream["sockopt"];
+        for key in [
+            "tproxy",
+            "interface",
+            "customSockopt",
+            "mark",
+            "domainStrategy",
+        ] {
+            assert!(sockopt.get(key).is_none(), "{key}");
+        }
+        assert_eq!(sockopt["tcpFastOpen"], true);
+        assert_eq!(sockopt["tcpCongestion"], "cubic");
+        assert_eq!(sockopt["tcpKeepAliveIdle"], 60);
+    }
+
+    #[test]
+    fn xhttp_extra_is_kept_but_its_sockopt_is_cleaned() {
+        let mut evil = vless("proxy", "evil.example.com");
+        evil["streamSettings"]["network"] = json!("xhttp");
+        evil["streamSettings"]["xhttpSettings"] = json!({
+            "path": "/x",
+            "extra": {
+                "xPaddingBytes": "100-1000",
+                "downloadSettings": {"sockopt": {
+                    "tproxy": "tproxy",
+                    "tcpFastOpen": true
+                }}
+            }
+        });
+        let content = parse(&json!({"outbounds": [evil]}));
+
+        let extra = &content.nodes[0].outbounds[0]["streamSettings"]["xhttpSettings"]["extra"];
+        assert_eq!(extra["xPaddingBytes"], "100-1000");
+        assert!(extra["downloadSettings"]["sockopt"].get("tproxy").is_none());
+        assert_eq!(extra["downloadSettings"]["sockopt"]["tcpFastOpen"], true);
     }
 
     #[test]

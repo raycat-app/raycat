@@ -7,6 +7,96 @@ use crate::Node;
 
 const SERVICE_PROTOCOLS: [&str; 4] = ["freedom", "blackhole", "dns", "loopback"];
 
+/// Поля outbound'а, которые подписка вправе задавать. Всё остальное, включая
+/// `sendThrough`, отбрасывается: адрес источника, интерфейс и произвольные
+/// `setsockopt` обходят маршрутизацию демона и kill switch.
+const OUTBOUND_FIELDS: [&str; 6] = [
+    "tag",
+    "protocol",
+    "settings",
+    "streamSettings",
+    "proxySettings",
+    "mux",
+];
+
+/// Поля `sockopt`, которые подписка вправе задавать: только настройки сокета без
+/// доступа к привилегиям. `mark` и `domainStrategy` ставит демон, а `tproxy`,
+/// `interface`, `customSockopt`, `acceptProxyProtocol` и `penetrate` запрещены.
+const SOCKOPT_FIELDS: [&str; 12] = [
+    "dialerProxy",
+    "tcpFastOpen",
+    "tcpCongestion",
+    "tcpKeepAliveIdle",
+    "tcpKeepAliveInterval",
+    "tcpUserTimeout",
+    "tcpMptcp",
+    "tcpMaxSeg",
+    "tcpWindowClamp",
+    "windowClamp",
+    "v6only",
+    "V6Only",
+];
+
+/// Убирает из outbound'а подписки поля, которые задаёт только демон или которые
+/// меняют маршрутизацию в обход него. Возвращает имена удалённых полей: вызывающий
+/// может показать их в предупреждении, не раскрывая содержимое подписки.
+pub fn sanitize_outbound(outbound: &mut Value) -> Vec<String> {
+    let Some(source) = outbound.as_object() else {
+        return Vec::new();
+    };
+    let (clean, removed) = sanitize_map(source);
+    *outbound = Value::Object(clean);
+    removed
+}
+
+fn sanitize_map(source: &Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+    let mut clean = Map::new();
+    let mut removed = Vec::new();
+    for (key, value) in source {
+        if OUTBOUND_FIELDS.contains(&key.as_str()) {
+            clean.insert(key.clone(), value.clone());
+        } else {
+            removed.push(key.clone());
+        }
+    }
+    strip_sockopt(&mut clean, &mut removed);
+    removed.sort();
+    removed.dedup();
+    (clean, removed)
+}
+
+/// Рекурсивно чистит `sockopt` в любом месте outbound'а: XHTTP `extra` умеет нести
+/// `downloadSettings` со своими настройками сокета.
+fn strip_sockopt(map: &mut Map<String, Value>, removed: &mut Vec<String>) {
+    if map.remove("acceptProxyProtocol").is_some() {
+        removed.push("acceptProxyProtocol".to_owned());
+    }
+    if let Some(Value::Object(sockopt)) = map.get_mut("sockopt") {
+        let foreign: Vec<String> = sockopt
+            .keys()
+            .filter(|key| !SOCKOPT_FIELDS.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        for key in foreign {
+            sockopt.remove(&key);
+            removed.push(format!("sockopt.{key}"));
+        }
+    }
+    for value in map.values_mut() {
+        match value {
+            Value::Object(inner) => strip_sockopt(inner, removed),
+            Value::Array(items) => {
+                for item in items {
+                    if let Value::Object(inner) = item {
+                        strip_sockopt(inner, removed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) struct CompiledNode {
     pub(crate) main_tag: String,
     pub(crate) outbounds: Vec<Value>,
@@ -123,7 +213,7 @@ fn rewrite(
     renames: &HashMap<&str, String>,
     mark: Option<u32>,
 ) -> Option<Value> {
-    let mut outbound = source.clone();
+    let mut outbound = sanitize_map(source).0;
     // `proxySettings` удалён из xray: конфиг с ним не собирается, поэтому старую
     // ссылку переносим в `dialerProxy`.
     let legacy = outbound.remove("proxySettings");
@@ -340,6 +430,80 @@ mod tests {
         assert_eq!(sockopt["tcpFastOpen"], true);
         assert!(sockopt.get("mark").is_none());
         assert_eq!(plain.outbounds[0]["streamSettings"]["network"], "tcp");
+
+        let marked = compile_node(1, &node, Some(255)).unwrap();
+        assert_eq!(
+            marked.outbounds[0]["streamSettings"]["sockopt"]["mark"],
+            255
+        );
+    }
+
+    #[test]
+    fn privileged_outbound_fields_are_removed_and_safe_ones_stay() {
+        let node = node(vec![
+            json!({
+                "tag": "proxy",
+                "protocol": "vless",
+                "sendThrough": "192.0.2.10",
+                "streamSettings": {
+                    "network": "tcp",
+                    "acceptProxyProtocol": true,
+                    "sockopt": {
+                        "tproxy": "tproxy",
+                        "interface": "eth0",
+                        "customSockopt": [{"system": "linux", "level": "6", "opt": "1", "value": "1"}],
+                        "acceptProxyProtocol": true,
+                        "mark": 1234,
+                        "domainStrategy": "AsIs",
+                        "dialerProxy": "fragment",
+                        "tcpFastOpen": true,
+                        "tcpCongestion": "cubic",
+                        "tcpKeepAliveIdle": 60,
+                        "tcpKeepAliveInterval": 10,
+                        "tcpUserTimeout": 5000,
+                        "tcpMptcp": true,
+                        "tcpMaxSeg": 1440,
+                        "tcpWindowClamp": 600,
+                        "v6only": true
+                    },
+                    "xhttpSettings": {"extra": {"downloadSettings": {
+                        "sockopt": {"tproxy": "tproxy", "tcpFastOpen": true}
+                    }}}
+                }
+            }),
+            json!({"tag": "fragment", "protocol": "freedom"}),
+        ]);
+        let compiled = compile_node(1, &node, None).unwrap();
+        let main = &compiled.outbounds[0];
+
+        assert!(main.get("sendThrough").is_none());
+        let stream = &main["streamSettings"];
+        assert!(stream.get("acceptProxyProtocol").is_none());
+        let sockopt = &stream["sockopt"];
+        for key in [
+            "tproxy",
+            "interface",
+            "customSockopt",
+            "acceptProxyProtocol",
+            "mark",
+        ] {
+            assert!(sockopt.get(key).is_none(), "{key}");
+        }
+        assert_eq!(sockopt["domainStrategy"], "UseIPv4");
+        assert_eq!(sockopt["dialerProxy"], "node-001-x-fragment");
+        assert_eq!(sockopt["tcpFastOpen"], true);
+        assert_eq!(sockopt["tcpCongestion"], "cubic");
+        assert_eq!(sockopt["tcpKeepAliveIdle"], 60);
+        assert_eq!(sockopt["tcpKeepAliveInterval"], 10);
+        assert_eq!(sockopt["tcpUserTimeout"], 5000);
+        assert_eq!(sockopt["tcpMptcp"], true);
+        assert_eq!(sockopt["tcpMaxSeg"], 1440);
+        assert_eq!(sockopt["tcpWindowClamp"], 600);
+        assert_eq!(sockopt["v6only"], true);
+
+        let download = &stream["xhttpSettings"]["extra"]["downloadSettings"]["sockopt"];
+        assert!(download.get("tproxy").is_none());
+        assert_eq!(download["tcpFastOpen"], true);
 
         let marked = compile_node(1, &node, Some(255)).unwrap();
         assert_eq!(
