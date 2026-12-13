@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{
-    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _,
+    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+    PermissionsExt as _,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -472,16 +473,30 @@ async fn events(
 /// всё ещё лежит тот же сокет: новый демон мог уже открыть свой.
 pub(crate) struct SocketFile {
     path: PathBuf,
+    /// Открытый `O_PATH` дескриптор держит inode занятым, пока guard жив. Без него
+    /// ядро может сразу переиспользовать номер inode для сокета нового демона, и
+    /// сравнение dev/ino ошибочно признает чужой сокет своим.
+    _pinned: File,
     dev: u64,
     ino: u64,
 }
 
 impl SocketFile {
     pub(crate) fn new(path: &Path) -> Result<Self> {
-        let meta = fs::symlink_metadata(path)
+        let pinned = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("не удалось открыть сокет {}", path.display()))?;
+        let meta = pinned
+            .metadata()
             .with_context(|| format!("не удалось проверить сокет {}", path.display()))?;
+        if !meta.file_type().is_socket() {
+            bail!("{} не является сокетом", path.display());
+        }
         Ok(Self {
             path: path.to_path_buf(),
+            _pinned: pinned,
             dev: meta.dev(),
             ino: meta.ino(),
         })
@@ -493,6 +508,8 @@ impl Drop for SocketFile {
         let Ok(meta) = fs::symlink_metadata(&self.path) else {
             return;
         };
+        // `_pinned` ещё открыт: его inode не мог достаться новому файлу, поэтому
+        // совпадение dev/ino действительно означает наш сокет.
         if meta.dev() == self.dev && meta.ino() == self.ino {
             let _ = fs::remove_file(&self.path);
         }

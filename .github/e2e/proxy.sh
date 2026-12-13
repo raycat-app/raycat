@@ -68,6 +68,21 @@ wait_for() {
   fail "не дождались: $what"
 }
 
+# После рестарта демон восстанавливает next_update и сбои (L2) и добавляет джиттер до
+# 60 с, поэтому первая неудачная попытка обновления может появиться в логе не сразу.
+wait_for_update() {
+  local what=$1
+  shift
+  local _
+  for _ in $(seq 120); do
+    if "$@" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  fail "не дождались: $what"
+}
+
 log_has() { grep -q -- "$1" "$work/raycat.log"; }
 # Строки лога после первых $1 строк.
 log_since() { grep -q -- "$2" <(tail -n "+$(($1 + 1))" "$work/raycat.log"); }
@@ -340,7 +355,7 @@ wait_for "прокси отвечает из кэша" via_http
 expect_site http
 expect_site socks
 log_since "$mark" "кэш от" || fail "в логе нет строки о кэше"
-wait_for "ошибка обновления в логе" log_since "$mark" "не удалось обновить"
+wait_for_update "ошибка обновления в логе" log_since "$mark" "не удалось обновить"
 wait_for "закрепление пережило перезапуск" status_is '.node.pinned == true and .node.id == "e2e/E2E"'
 "$raycat" use auto >/dev/null || fail "снятие закрепления не принято"
 wait_for "закрепление снято" status_is '.node.pinned == false'
