@@ -69,9 +69,14 @@ pub(crate) fn state_dir(env: &Env, root: bool) -> Result<PathBuf> {
     bail!("не удалось выбрать каталог состояния: задайте {STATE_VAR}")
 }
 
-/// Файл блокировки правил перехвата: рядом с состоянием, потому что в Docker `/run`
-/// часто только для чтения. Без каталога состояния — рядом с сокетом службы.
+/// Файл блокировки правил перехвата. Для root сначала пробуем общий
+/// `/run/raycat/netfilter.lock`: так два демона с разными state dir в одном netns
+/// видят друг друга. В Docker `/run` часто только для чтения, поэтому запасной
+/// вариант — каталог состояния.
 pub(crate) fn netfilter_lock(env: &Env, root: bool) -> PathBuf {
+    if root && Path::new("/run/raycat").is_dir() {
+        return PathBuf::from(ROOT_SOCKET).with_file_name("netfilter.lock");
+    }
     state_dir(env, root).map_or_else(
         |_| PathBuf::from(ROOT_SOCKET).with_file_name("netfilter.lock"),
         |dir| dir.join("netfilter.lock"),

@@ -269,7 +269,13 @@ where
 }
 
 fn lock_netfilter(store: &Store) -> Result<NetfilterLock> {
-    let path = store.root().join("netfilter.lock");
+    // Для root общий /run/raycat/netfilter.lock видят демоны с разными state dir;
+    // в Docker /run может быть только для чтения, тогда остаётся каталог состояния.
+    let path = if paths::is_root() && std::path::Path::new("/run/raycat").is_dir() {
+        std::path::Path::new("/run/raycat/netfilter.lock").to_path_buf()
+    } else {
+        store.root().join("netfilter.lock")
+    };
     NetfilterLock::acquire(&path)
         .with_context(|| format!("не удалось получить блокировку {}", path.display()))
 }
