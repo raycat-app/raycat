@@ -3,7 +3,7 @@
 # затем внешние изменения (образы и аттестации), затем публикация. Повторный запуск безопасен:
 # черновик обновляется и перезаливается, опубликованный выпуск не меняется, публикация
 # повторяется без ошибки. Ошибки называют файл или состояние выпуска.
-#   release.sh draft <тег> <коммит> <заметки> <каталог файлов>
+#   release.sh draft <тег> <коммит> <заметки> <каталог файлов: архивы, SHA256SUMS, *.spdx.json>
 #   release.sh verify <тег> <каталог файлов>
 #   release.sh publish <тег>
 set -euo pipefail
@@ -17,7 +17,7 @@ op=${1:?не указана операция: draft, verify или publish}
 asset_files() {
   local assets=$1
   [ -d "$assets" ] || fail "нет каталога файлов выпуска: $assets"
-  find "$assets" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name SHA256SUMS \) -print | LC_ALL=C sort
+  find "$assets" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name SHA256SUMS -o -name '*.spdx.json' \) -print | LC_ALL=C sort
 }
 
 draft() {

@@ -385,6 +385,13 @@ fi
 
 bash "$dir/package.sh" 0.2.0-dev.7 "$inputs" "$work/dev-c"
 check "проверка dev-выпуска: полный набор" ok "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok)"
+for arch in amd64 arm64 arm64-noaes; do
+  printf '{}\n' >"$work/dev-c/sbom-0.2.0-dev.7-$arch.spdx.json"
+done
+check "проверка dev-выпуска: SBOM" ok "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok)"
+rm "$work/dev-c/sbom-0.2.0-dev.7-arm64.spdx.json"
+check "проверка dev-выпуска: неполный SBOM" error "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok || echo error)"
+rm "$work/dev-c"/sbom-0.2.0-dev.7-*.spdx.json
 echo лишнее >"$work/dev-c/extra.txt"
 check "проверка dev-выпуска: лишний файл" error "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok || echo error)"
 rm "$work/dev-c/extra.txt"
@@ -521,7 +528,7 @@ case $sub in
     echo 1 >"$state/$tag.draft"
     for f in "$@"; do
       case $f in --*) continue ;; esac
-      case $f in *.tar.gz | *SHA256SUMS) ;; *) continue ;; esac
+      case $f in *.tar.gz | *SHA256SUMS | *.spdx.json) ;; *) continue ;; esac
       printf '%s\tsha256:%s\t%s\n' "$(basename "$f")" "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")" >>"$state/$tag.assets"
     done
     ;;
@@ -556,6 +563,9 @@ chmod +x "$work/gh-bin/gh"
 printf 'a' >"$work/rel-assets/raycat-0.2.0-x86_64-linux-musl.tar.gz"
 printf 'b' >"$work/rel-assets/raycat-0.2.0-aarch64-linux-musl.tar.gz"
 (cd "$work/rel-assets" && sha256sum raycat-*.tar.gz >SHA256SUMS)
+for arch in amd64 arm64 arm64-noaes; do
+  printf '{"spdxVersion":"SPDX-2.3"}\n' >"$work/rel-assets/sbom-0.2.0-$arch.spdx.json"
+done
 echo заметки >"$work/notes.md"
 
 rel() {
@@ -564,9 +574,10 @@ rel() {
 
 rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null
 check "выпуск: черновик создан" 1 "$(cat "$work/gh-state/v0.2.0.draft")"
-check "выпуск: в черновике все файлы" 3 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
+check "выпуск: в черновике все файлы" 6 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
+check "выпуск: SBOM в черновике" 3 "$(awk -F '\t' '$1 ~ /\.spdx\.json$/ {n++} END {print n+0}' "$work/gh-state/v0.2.0.assets")"
 rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null
-check "выпуск: повторный черновик не дублирует файлы" 3 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
+check "выпуск: повторный черновик не дублирует файлы" 6 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
 if rel verify v0.2.0 "$work/rel-assets" >/dev/null 2>&1; then
   check "выпуск: файлы и digest сходятся" ok ok
 else

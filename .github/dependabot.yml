@@ -33,6 +33,23 @@ updates:
       prefix: chore
       include: scope
 
+  # Docker: Dependabot читает только литеральные FROM, поэтому базовый alpine в
+  # deploy/Dockerfile вынесен отдельной стадией. Go-образ задаётся через build-arg
+  # из versions.toml и здесь не отслеживается.
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Moscow
+    cooldown:
+      default-days: 7
+    labels: [зависимости]
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
