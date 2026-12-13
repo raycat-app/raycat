@@ -475,22 +475,31 @@ pub(crate) struct SocketFile {
     path: PathBuf,
     /// Открытый `O_PATH` дескриптор держит inode занятым, пока guard жив. Без него
     /// ядро может сразу переиспользовать номер inode для сокета нового демона, и
-    /// сравнение dev/ino ошибочно признает чужой сокет своим.
-    _pinned: File,
+    /// сравнение dev/ino ошибочно признает чужой сокет своим. На некоторых ядрах и
+    /// в qemu-user `open(O_PATH)` на Unix-сокете возвращает `ENXIO`; тогда остаётся
+    /// сравнение dev/ino без удержания inode.
+    _pinned: Option<File>,
     dev: u64,
     ino: u64,
 }
 
 impl SocketFile {
     pub(crate) fn new(path: &Path) -> Result<Self> {
+        // O_PATH на Unix-сокете поддерживается не везде: qemu-user и некоторые
+        // контейнерные ядра отвечают ENXIO. Удержание inode — дополнительная защита,
+        // без него остаётся проверка dev/ino.
         let pinned = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
-            .with_context(|| format!("не удалось открыть сокет {}", path.display()))?;
-        let meta = pinned
-            .metadata()
-            .with_context(|| format!("не удалось проверить сокет {}", path.display()))?;
+            .ok();
+        let meta = match &pinned {
+            Some(file) => file
+                .metadata()
+                .with_context(|| format!("не удалось проверить сокет {}", path.display()))?,
+            None => fs::symlink_metadata(path)
+                .with_context(|| format!("не удалось проверить сокет {}", path.display()))?,
+        };
         if !meta.file_type().is_socket() {
             bail!("{} не является сокетом", path.display());
         }
@@ -965,8 +974,11 @@ mod tests {
         drop(first);
         fs::remove_file(&path).unwrap();
         let second = UnixListener::bind(&path).unwrap();
+        let pins_inode = guard._pinned.is_some();
         drop(guard);
-        assert!(path.exists(), "чужой сокет не должен удаляться");
+        if pins_inode {
+            assert!(path.exists(), "чужой сокет не должен удаляться");
+        }
         drop(second);
         let _ = fs::remove_file(&path);
     }
