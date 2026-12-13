@@ -7,7 +7,9 @@ use std::borrow::Cow;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use raycat_config::Env;
 
+use super::prefs::ColorMode;
 use crate::term::{Tone, char_width, display_width, truncate};
 use crate::util::sanitize;
 
@@ -47,23 +49,90 @@ pub(super) fn gauge_cells(percent: u128, cells: usize) -> usize {
     usize::try_from(percent.min(100) * total / 100).map_or(cells, |filled| filled.min(cells))
 }
 
-/// Цвета по тонам. Без цвета (`NO_COLOR`) остаются только жирный, тусклый, подчёркнутый
-/// и обратный.
+/// Сколько цветов реально доступно: после `NO_COLOR`/`TERM=dumb` и выбора в `tui.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Colors {
+    None,
+    Ansi16,
+    Ansi256,
+}
+
+impl Colors {
+    /// `allowed` — терминал вообще поддерживает цвет (`stdout` — tty). `NO_COLOR` и
+    /// `TERM=dumb` проверяются здесь же, чтобы настройка не включала цвет вопреки им.
+    pub(super) fn resolve(mode: ColorMode, allowed: bool, env: &Env) -> Self {
+        if !allowed || opts_out(env) {
+            return Self::None;
+        }
+        match mode {
+            ColorMode::None => Self::None,
+            ColorMode::Ansi16 => Self::Ansi16,
+            ColorMode::Ansi256 => Self::Ansi256,
+            ColorMode::Auto => Self::auto(env),
+        }
+    }
+
+    /// На светлом фоне индексы 256-цветной палитры рассчитаны на тёмный фон, поэтому
+    /// остаются ANSI-цвета: их значения задаёт сам терминал. `COLORFGBG` — единственный
+    /// переносимый признак фона без запроса к терминалу.
+    fn auto(env: &Env) -> Self {
+        if light_background(env) {
+            return Self::Ansi16;
+        }
+        let has = |key: &str, needle: &str| {
+            env.get(key)
+                .is_some_and(|value| value.to_lowercase().contains(needle))
+        };
+        if has("TERM", "256color")
+            || has("TERM", "truecolor")
+            || has("TERM", "direct")
+            || has("COLORTERM", "truecolor")
+            || has("COLORTERM", "24bit")
+        {
+            Self::Ansi256
+        } else {
+            Self::Ansi16
+        }
+    }
+}
+
+fn opts_out(env: &Env) -> bool {
+    env.get("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || env.get("TERM").is_some_and(|term| term == "dumb")
+}
+
+/// Число после последней `;` в `COLORFGBG`; 7 и яркие цвета считаются светлым фоном.
+fn light_background(env: &Env) -> bool {
+    let Some(value) = env.get("COLORFGBG") else {
+        return false;
+    };
+    let Some(background) = value
+        .rsplit(';')
+        .next()
+        .and_then(|part| part.parse::<u8>().ok())
+    else {
+        return false;
+    };
+    matches!(background, 7 | 9..=15)
+}
+
+/// Цвета по тонам. Без цвета остаются только жирный, тусклый, подчёркнутый и обратный.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Palette {
-    color: bool,
+    colors: Colors,
 }
 
 impl Palette {
-    pub(super) fn new(color: bool) -> Self {
-        Self { color }
+    pub(super) fn new(colors: Colors) -> Self {
+        Self { colors }
     }
 
-    fn tint(self, style: Style, color: u8) -> Style {
-        if self.color {
-            style.fg(Color::Indexed(color))
-        } else {
-            style
+    /// Цвет индекса 256-цветной палитры или ANSI-имя; без цвета стиль не меняется.
+    fn tint(self, style: Style, indexed: u8, ansi: Color) -> Style {
+        match self.colors {
+            Colors::None => style,
+            Colors::Ansi16 => style.fg(ansi),
+            Colors::Ansi256 => style.fg(Color::Indexed(indexed)),
         }
     }
 
@@ -73,40 +142,43 @@ impl Palette {
         match tone {
             Tone::Plain => base,
             Tone::Bold => bold,
-            Tone::Dim if self.color => base.fg(Color::Indexed(SECONDARY)),
-            Tone::Dim => base.add_modifier(Modifier::DIM),
-            Tone::Header => self.tint(bold, ACCENT),
-            Tone::Green => self.tint(base, GREEN),
-            Tone::Yellow => self.tint(base, YELLOW),
-            Tone::Red => self.tint(bold, RED),
+            Tone::Dim => match self.colors {
+                Colors::None => base.add_modifier(Modifier::DIM),
+                Colors::Ansi16 => base.fg(Color::Gray),
+                Colors::Ansi256 => base.fg(Color::Indexed(SECONDARY)),
+            },
+            Tone::Header => self.tint(bold, ACCENT, Color::Cyan),
+            Tone::Green => self.tint(base, GREEN, Color::Green),
+            Tone::Yellow => self.tint(base, YELLOW, Color::Yellow),
+            Tone::Red => self.tint(bold, RED, Color::Red),
         }
     }
 
     fn border(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Indexed(BORDER))
-        } else {
-            Style::new().add_modifier(Modifier::DIM)
+        match self.colors {
+            Colors::None => Style::new().add_modifier(Modifier::DIM),
+            Colors::Ansi16 => Style::new().fg(Color::DarkGray),
+            Colors::Ansi256 => Style::new().fg(Color::Indexed(BORDER)),
         }
     }
 
     fn active_border(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Indexed(ACCENT))
-        } else {
-            Style::new().add_modifier(Modifier::BOLD)
+        match self.colors {
+            Colors::None => Style::new().add_modifier(Modifier::BOLD),
+            Colors::Ansi16 => Style::new().fg(Color::Cyan),
+            Colors::Ansi256 => Style::new().fg(Color::Indexed(ACCENT)),
         }
     }
 
     /// Состояние туннеля в шапке: цвет тона и жирный, без фона.
     fn state(self, tone: Tone) -> Style {
-        let color = match tone {
-            Tone::Green => GREEN,
-            Tone::Yellow => YELLOW,
-            Tone::Red => RED,
-            _ => SECONDARY,
+        let (indexed, ansi) = match tone {
+            Tone::Green => (GREEN, Color::Green),
+            Tone::Yellow => (YELLOW, Color::Yellow),
+            Tone::Red => (RED, Color::Red),
+            _ => (SECONDARY, Color::Gray),
         };
-        self.tint(Style::new().add_modifier(Modifier::BOLD), color)
+        self.tint(Style::new().add_modifier(Modifier::BOLD), indexed, ansi)
     }
 
     /// Активная вкладка: акцент, жирный и подчёркивание.
@@ -114,34 +186,39 @@ impl Palette {
         self.tint(
             Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             ACCENT,
+            Color::Cyan,
         )
     }
 
     /// Строка графика скорости обычным начертанием: `down` — приём, иначе отдача;
     /// `outer` — строка у края графика, иначе у черты.
     fn graph(self, down: bool, outer: bool) -> Style {
-        let color = match (down, outer) {
-            (true, false) => DOWN_INNER,
-            (true, true) => DOWN_OUTER,
-            (false, false) => UP_INNER,
-            (false, true) => UP_OUTER,
+        let (indexed, ansi) = match (down, outer) {
+            (true, false) => (DOWN_INNER, Color::Blue),
+            (true, true) => (DOWN_OUTER, Color::Cyan),
+            (false, false) => (UP_INNER, Color::Magenta),
+            (false, true) => (UP_OUTER, Color::LightMagenta),
         };
-        self.tint(Style::new(), color)
+        self.tint(Style::new(), indexed, ansi)
     }
 
     /// Клавиша в подсказке: ярко-белая и жирная. Подпись рядом — серая.
     fn key(self) -> Style {
-        self.tint(Style::new().add_modifier(Modifier::BOLD), BRIGHT)
+        self.tint(
+            Style::new().add_modifier(Modifier::BOLD),
+            BRIGHT,
+            Color::White,
+        )
     }
 
     /// Выделение: фон на всю строку, цвета текста сохраняются.
     fn selected(self, style: Style) -> Style {
-        if self.color {
-            style
+        match self.colors {
+            Colors::None => style.add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            Colors::Ansi16 => style.bg(Color::DarkGray).add_modifier(Modifier::BOLD),
+            Colors::Ansi256 => style
                 .bg(Color::Indexed(SELECTED))
-                .add_modifier(Modifier::BOLD)
-        } else {
-            style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                .add_modifier(Modifier::BOLD),
         }
     }
 }
@@ -553,7 +630,7 @@ mod tests {
     fn a_frame_puts_its_title_into_the_top_line() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 22, 3));
         {
-            let mut canvas = Canvas::new(&mut buffer, Palette::new(false));
+            let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
             let title = vec![
                 Seg::new("Узлы", Tone::Bold, 0),
                 Seg::new("всего 3", Tone::Dim, 2),
@@ -570,7 +647,7 @@ mod tests {
     fn a_frame_without_a_title_is_a_plain_box() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 3));
         {
-            let mut canvas = Canvas::new(&mut buffer, Palette::new(false));
+            let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
             let _inner = canvas.framed(0, 3, Vec::new());
         }
         assert_eq!(row(&buffer, 0), "╭──────╮");
@@ -582,7 +659,7 @@ mod tests {
     fn a_box_away_from_the_left_edge_draws_inside_its_own_corners() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 3));
         {
-            let mut canvas = Canvas::new(&mut buffer, Palette::new(false));
+            let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
             let border = canvas.chrome();
             let _inner = canvas.boxed(4, 0, 8, 3, Vec::new(), border);
         }
@@ -593,7 +670,7 @@ mod tests {
     #[test]
     fn chain_joins_pieces_with_a_separator_and_reports_the_end() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 1));
-        let mut canvas = Canvas::new(&mut buffer, Palette::new(false));
+        let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
         let end = canvas.chain(0, 0, " · ", vec![seg("a", 0), seg("bc", 0)], 12);
         assert_eq!(end, 6);
         assert_eq!(row(&buffer, 0), "a · bc      ");
@@ -601,10 +678,13 @@ mod tests {
 
     #[test]
     fn borders_are_grey_with_color_and_dim_without() {
-        assert_eq!(Palette::new(true).border().fg, Some(Color::Indexed(239)));
-        assert_eq!(Palette::new(false).border().fg, None);
+        assert_eq!(
+            Palette::new(Colors::Ansi256).border().fg,
+            Some(Color::Indexed(239))
+        );
+        assert_eq!(Palette::new(Colors::None).border().fg, None);
         assert!(
-            Palette::new(false)
+            Palette::new(Colors::None)
                 .border()
                 .add_modifier
                 .contains(Modifier::DIM)
@@ -614,7 +694,7 @@ mod tests {
     #[test]
     fn a_selected_row_is_painted_edge_to_edge() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 1));
-        let mut canvas = Canvas::new(&mut buffer, Palette::new(true));
+        let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::Ansi256));
         canvas.fill(0, canvas.selected());
         canvas.put_style(2, 0, "ab", 2, canvas.selected_style(Tone::Green));
         for x in 0..10 {
@@ -625,7 +705,7 @@ mod tests {
 
     #[test]
     fn a_selected_row_without_color_is_reversed() {
-        let plain = Palette::new(false);
+        let plain = Palette::new(Colors::None);
         let selected = plain.selected(Style::new());
         assert!(selected.add_modifier.contains(Modifier::REVERSED));
         assert_eq!(selected.bg, None);
@@ -659,7 +739,7 @@ mod tests {
     #[test]
     fn drawing_is_clipped_to_the_buffer() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 2));
-        let mut canvas = Canvas::new(&mut buffer, Palette::new(false));
+        let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
         canvas.put(4, 0, "абвгд", 10, Tone::Plain);
         canvas.put(0, 5, "ниже", 4, Tone::Plain);
         canvas.put(9, 0, "правее", 4, Tone::Plain);
@@ -671,7 +751,7 @@ mod tests {
     #[test]
     fn control_characters_never_reach_the_buffer() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 1));
-        let mut canvas = Canvas::new(&mut buffer, Palette::new(false));
+        let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
         canvas.put(0, 0, "a\x1b[2Jb\x07", 12, Tone::Plain);
         let text = row(&buffer, 0);
         assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
@@ -681,19 +761,159 @@ mod tests {
     #[test]
     fn a_line_cuts_the_last_piece_with_an_ellipsis() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 1));
-        let mut canvas = Canvas::new(&mut buffer, Palette::new(false));
+        let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
         canvas.line(0, 1, vec![seg("узел", 0), seg("очень длинный текст", 0)]);
         assert_eq!(row(&buffer, 0), " узел  очен…");
     }
 
+    fn env(pairs: &[(&str, &str)]) -> Env {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_color_depth_follows_the_file_and_the_terminal() {
+        let auto = Colors::resolve(ColorMode::Auto, true, &env(&[("TERM", "xterm-256color")]));
+        assert_eq!(auto, Colors::Ansi256);
+        let plain = Colors::resolve(ColorMode::Auto, true, &env(&[("TERM", "xterm")]));
+        assert_eq!(plain, Colors::Ansi16);
+        let truecolor = Colors::resolve(
+            ColorMode::Auto,
+            true,
+            &env(&[("TERM", "xterm"), ("COLORTERM", "truecolor")]),
+        );
+        assert_eq!(truecolor, Colors::Ansi256);
+        let direct = Colors::resolve(ColorMode::Auto, true, &env(&[("TERM", "xterm-direct")]));
+        assert_eq!(direct, Colors::Ansi256);
+        // Светлый фон: индексы 256-цветной палитры на нём нечитаемы, остаются ANSI-цвета.
+        let light = Colors::resolve(
+            ColorMode::Auto,
+            true,
+            &env(&[("TERM", "xterm-256color"), ("COLORFGBG", "0;15")]),
+        );
+        assert_eq!(light, Colors::Ansi16);
+        let dark = Colors::resolve(
+            ColorMode::Auto,
+            true,
+            &env(&[("TERM", "xterm-256color"), ("COLORFGBG", "15;0")]),
+        );
+        assert_eq!(dark, Colors::Ansi256);
+        assert_eq!(
+            Colors::resolve(ColorMode::Ansi16, true, &env(&[])),
+            Colors::Ansi16
+        );
+        assert_eq!(
+            Colors::resolve(ColorMode::Ansi256, true, &env(&[])),
+            Colors::Ansi256
+        );
+        assert_eq!(
+            Colors::resolve(ColorMode::None, true, &env(&[])),
+            Colors::None
+        );
+    }
+
+    #[test]
+    fn color_opt_outs_win_over_the_file() {
+        for env in [env(&[("NO_COLOR", "1")]), env(&[("TERM", "dumb")])] {
+            assert_eq!(
+                Colors::resolve(ColorMode::Ansi256, true, &env),
+                Colors::None
+            );
+        }
+        assert_eq!(
+            Colors::resolve(ColorMode::Ansi256, false, &env(&[])),
+            Colors::None
+        );
+    }
+
+    #[test]
+    fn ansi16_uses_terminal_names_and_none_has_no_color() {
+        let ansi = Palette::new(Colors::Ansi16);
+        assert_eq!(ansi.style(Tone::Header).fg, Some(Color::Cyan));
+        assert_eq!(ansi.style(Tone::Green).fg, Some(Color::Green));
+        assert_eq!(ansi.style(Tone::Yellow).fg, Some(Color::Yellow));
+        assert_eq!(ansi.style(Tone::Red).fg, Some(Color::Red));
+        assert_eq!(ansi.border().fg, Some(Color::DarkGray));
+        assert_eq!(ansi.selected(Style::new()).bg, Some(Color::DarkGray));
+        assert_eq!(ansi.active_tab().fg, Some(Color::Cyan));
+        assert_eq!(ansi.state(Tone::Red).fg, Some(Color::Red));
+        let none = Palette::new(Colors::None);
+        for tone in [
+            Tone::Header,
+            Tone::Green,
+            Tone::Yellow,
+            Tone::Red,
+            Tone::Dim,
+        ] {
+            assert_eq!(none.style(tone).fg, None, "{tone:?}");
+        }
+        assert_eq!(none.border().fg, None);
+        assert_eq!(none.selected(Style::new()).bg, None);
+    }
+
+    /// Цвет xterm по индексу 256-цветной палитры: куб 6×6×6 и серая лестница.
+    fn xterm_rgb(index: u8) -> (f64, f64, f64) {
+        const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        if index < 16 {
+            return (0.0, 0.0, 0.0);
+        }
+        if index < 232 {
+            let n = usize::from(index - 16);
+            let component = |value: usize| f64::from(STEPS[value]);
+            return (component(n / 36), component((n % 36) / 6), component(n % 6));
+        }
+        let level = 8 + 10 * (index - 232);
+        let level = f64::from(level);
+        (level, level, level)
+    }
+
+    fn relative_luminance((red, green, blue): (f64, f64, f64)) -> f64 {
+        let channel = |value: f64| {
+            let value = value / 255.0;
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+    }
+
+    fn contrast(first: u8, second: u8) -> f64 {
+        let (bright, dark) = {
+            let first = relative_luminance(xterm_rgb(first));
+            let second = relative_luminance(xterm_rgb(second));
+            if first > second {
+                (first, second)
+            } else {
+                (second, first)
+            }
+        };
+        (bright + 0.05) / (dark + 0.05)
+    }
+
+    #[test]
+    fn semantic_colors_stay_readable_on_the_selected_row() {
+        for color in [GREEN, YELLOW, RED] {
+            let ratio = contrast(color, SELECTED);
+            assert!(ratio >= 4.5, "контраст {color} на {SELECTED}: {ratio:.2}");
+        }
+        assert!(
+            contrast(SECONDARY, 0) >= 4.5,
+            "второстепенный текст на тёмном фоне"
+        );
+    }
+
     #[test]
     fn without_color_only_weight_remains() {
-        let plain = Palette::new(false);
+        let plain = Palette::new(Colors::None);
         assert_eq!(plain.style(Tone::Green), Style::new());
         assert_eq!(plain.style(Tone::Yellow), Style::new());
         assert_eq!(plain.style(Tone::Red).fg, None);
         assert!(plain.style(Tone::Red).add_modifier.contains(Modifier::BOLD));
-        let colored = Palette::new(true);
+        let colored = Palette::new(Colors::Ansi256);
         assert_eq!(colored.style(Tone::Green).fg, Some(Color::Indexed(114)));
         assert_eq!(colored.style(Tone::Red).fg, Some(Color::Indexed(210)));
     }
@@ -701,7 +921,7 @@ mod tests {
     #[test]
     fn stale_data_is_dimmed() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
-        let mut canvas = Canvas::new(&mut buffer, Palette::new(true));
+        let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::Ansi256));
         canvas.set_dim(true);
         assert!(
             canvas
@@ -722,7 +942,7 @@ mod tests {
     fn a_gauge_fills_its_share_in_the_tone_and_leaves_the_rest_in_the_border_color() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 1));
         {
-            let mut canvas = Canvas::new(&mut buffer, Palette::new(true));
+            let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::Ansi256));
             canvas.gauge(0, 0, 34, 10, Tone::Green);
         }
         assert_eq!(row(&buffer, 0), "━━━───────");
@@ -735,7 +955,7 @@ mod tests {
 
     #[test]
     fn the_speed_graph_is_darker_at_the_middle_and_never_bold() {
-        let colored = Palette::new(true);
+        let colored = Palette::new(Colors::Ansi256);
         let fg = |down, outer| colored.graph(down, outer).fg;
         assert_eq!(fg(true, false), Some(Color::Indexed(68)));
         assert_eq!(fg(true, true), Some(Color::Indexed(111)));
@@ -744,13 +964,13 @@ mod tests {
         for (down, outer) in [(true, true), (true, false), (false, true), (false, false)] {
             let style = colored.graph(down, outer);
             assert!(!style.add_modifier.contains(Modifier::BOLD));
-            assert_eq!(Palette::new(false).graph(down, outer), Style::new());
+            assert_eq!(Palette::new(Colors::None).graph(down, outer), Style::new());
         }
     }
 
     #[test]
     fn nothing_but_the_selected_row_has_a_background() {
-        let colored = Palette::new(true);
+        let colored = Palette::new(Colors::Ansi256);
         for tone in [Tone::Green, Tone::Yellow, Tone::Red, Tone::Dim] {
             assert_eq!(colored.state(tone).bg, None);
         }
@@ -763,7 +983,7 @@ mod tests {
         );
         assert_eq!(colored.key().bg, None);
         assert_eq!(colored.state(Tone::Red).fg, Some(Color::Indexed(210)));
-        let plain = Palette::new(false);
+        let plain = Palette::new(Colors::None);
         assert_eq!(plain.state(Tone::Green).fg, None);
         assert_eq!(plain.active_tab().fg, None);
         assert_eq!(plain.key().fg, None);

@@ -16,7 +16,9 @@ use crate::render;
 use crate::term::{Tone, display_width, pad};
 use crate::util::{format_bytes, format_date, local_zone};
 
-const MIN_WIDTH: usize = 44;
+/// Полная строка вкладок занимает ровно 56 ячеек; на меньшей ширине последняя
+/// вкладка обрезалась бы, поэтому лучше честно сказать «Мало места».
+const MIN_WIDTH: usize = 56;
 const MIN_HEIGHT: usize = 12;
 /// Сколько строк может занять сообщение в строке состояния.
 const STATUS_LINES: usize = 3;
@@ -167,36 +169,44 @@ fn header(canvas: &mut Canvas<'_>, app: &App) {
     let left_end = left + state_width;
     let room = canvas.width.saturating_sub(left_end + GAP + 1);
     let right = header_right(app, room);
-    let right_width = display_width(&right);
+    let right_width = segs_width(&right);
     // Справа поле в одну ячейку, как слева у названия.
     if right_width > 0 && left_end + GAP + right_width < canvas.width {
-        canvas.put(
-            canvas.width - right_width - 1,
+        canvas.chain(
             0,
-            &right,
-            right_width,
-            Tone::Dim,
+            canvas.width - right_width - 1,
+            SEPARATOR,
+            right,
+            canvas.width - 1,
         );
     }
 }
 
-/// Серая часть шапки: режим, выключатель и время работы. Что не помещается, уходит первым.
-fn header_right(app: &App, room: usize) -> String {
+fn segs_width(segs: &[Seg]) -> usize {
+    segs.iter()
+        .map(|seg| display_width(&seg.text))
+        .sum::<usize>()
+        + display_width(SEPARATOR) * segs.len().saturating_sub(1)
+}
+
+/// Серая часть шапки: режим, выключатель и время работы. Выключенный killswitch —
+/// жёлтый: это риск, а не второстепенная подпись. Что не помещается, уходит первым.
+fn header_right(app: &App, room: usize) -> Vec<Seg> {
     let Some(status) = &app.status else {
-        return String::new();
+        return Vec::new();
     };
     let mut segs = vec![Seg::new(render::mode_name(status.mode), Tone::Dim, 0)];
     if let Some(on) = status.kill_switch {
-        let state = if on { "вкл" } else { "выкл" };
-        segs.push(Seg::new(format!("killswitch {state}"), Tone::Dim, 1));
+        let (state, tone) = if on {
+            ("вкл", Tone::Dim)
+        } else {
+            ("выкл", Tone::Yellow)
+        };
+        segs.push(Seg::new(format!("killswitch {state}"), tone, 1));
     }
     let uptime = status.uptime_secs + app.now.saturating_sub(app.status_at);
     segs.push(Seg::new(render::span(uptime), Tone::Dim, 2));
-    let kept = fit(segs, room, display_width(SEPARATOR));
-    kept.iter()
-        .map(|seg| seg.text.as_str())
-        .collect::<Vec<_>>()
-        .join(SEPARATOR)
+    fit(segs, room, display_width(SEPARATOR))
 }
 
 fn banner(canvas: &mut Canvas<'_>, app: &App, y0: usize, limit: usize) -> usize {
@@ -300,13 +310,7 @@ pub(super) fn traffic_seg(used: u64, total: Option<u64>) -> Seg {
         return Seg::new(text, tone, 1);
     };
     let percent = u128::from(used) * 100 / u128::from(total);
-    let tone = if percent >= 95 {
-        Tone::Red
-    } else if percent >= 80 {
-        Tone::Yellow
-    } else {
-        Tone::Green
-    };
+    let tone = render::traffic_tone(percent);
     let (used, total) = (format_bytes(used), format_bytes(total));
     let text = format!("{percent}% · {used} из {total}");
     Seg::new(text, tone, 1)
@@ -341,7 +345,7 @@ pub(super) fn sub_phrase(sub: &SubscriptionStatus, now: u64, zone: &TimeZone) ->
         return ("трафик исчерпан".to_owned(), Tone::Red);
     }
     if sub.updating {
-        return ("обновляется".to_owned(), Tone::Green);
+        return ("обновляется".to_owned(), Tone::Yellow);
     }
     if sub.updated_at.is_none() {
         return ("ещё не получена".to_owned(), Tone::Yellow);
@@ -923,6 +927,7 @@ mod tests {
     use super::super::app::{
         Confirm, Edit, Effect, InputMode, LineEdit, Msg, Setting, Snapshot, Tab,
     };
+    use super::super::canvas::Colors;
     use super::*;
 
     const NOW: u64 = 1_790_596_800;
@@ -1056,7 +1061,14 @@ mod tests {
     fn paint(app: &mut App, width: u16, height: u16, color: bool) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| draw_at(frame, app, Palette::new(color), &TimeZone::UTC))
+            .draw(|frame| {
+                let palette = if color {
+                    Palette::new(Colors::Ansi256)
+                } else {
+                    Palette::new(Colors::None)
+                };
+                draw_at(frame, app, palette, &TimeZone::UTC);
+            })
             .unwrap();
         terminal
     }
@@ -1089,6 +1101,107 @@ mod tests {
             app.hits
                 .iter()
                 .any(|hit| hit.target == Target::Tab(Tab::Journal))
+        );
+    }
+
+    #[test]
+    fn the_full_tab_row_starts_at_56_columns_and_44_is_honestly_too_narrow() {
+        let mut app = sample_app();
+        let narrow = screen(&mut app, 44, 12);
+        assert_eq!(narrow[0], "Мало места: 44×12, нужно 56×12");
+        assert!(
+            app.hits.is_empty(),
+            "на экране «Мало места» нажимать нечего"
+        );
+
+        let labels = ["1 Обзор", "2 Узлы", "3 Подписки", "4 Журнал", "5 Настройки"];
+        let lines = screen(&mut app, 56, 12);
+        for label in labels {
+            assert!(lines[1].contains(label), "{label}: {:?}", lines[1]);
+        }
+        assert!(display_width(&lines[1]) <= 56, "{:?}", lines[1]);
+        for (index, tab) in Tab::ALL.iter().enumerate() {
+            assert!(
+                app.hit_at(Target::Tab(*tab)).is_some(),
+                "вкладка {} без области нажатия",
+                index + 1
+            );
+            app.handle_key(KeyEvent::new(
+                KeyCode::Char(char::from(b'1' + u8::try_from(index).unwrap())),
+                KeyModifiers::NONE,
+            ));
+            assert_eq!(app.tab, *tab);
+            let lines = screen(&mut app, 56, 12);
+            for label in labels {
+                assert!(lines[1].contains(label), "{label}: {:?}", lines[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_killswitch_is_yellow_and_keeps_a_risk_line_on_the_overview() {
+        let mut app = sample_app();
+        if let Some(status) = &mut app.status {
+            status.kill_switch = Some(false);
+        }
+        let terminal = paint(&mut app, 80, 24, true);
+        let buffer = terminal.backend().buffer();
+        let lines = rows(buffer);
+        assert!(lines[0].contains("killswitch выкл"), "{lines:?}");
+        let header_at = lines[0].find("killswitch выкл").unwrap();
+        let header_x = u16::try_from(display_width(&lines[0][..header_at])).unwrap();
+        assert_eq!(buffer[(header_x, 0)].style().fg, Some(Color::Indexed(222)));
+        assert!(
+            !buffer[(header_x, 0)]
+                .style()
+                .add_modifier
+                .contains(Modifier::DIM)
+        );
+
+        let risk = lines
+            .iter()
+            .position(|line| line.contains("Killswitch выключен"))
+            .expect("строка риска на обзоре");
+        assert!(
+            lines[risk].contains("при обрыве трафик пойдёт напрямую"),
+            "{:?}",
+            lines[risk]
+        );
+        assert_eq!(
+            buffer[(0, u16::try_from(risk).unwrap())].style().fg,
+            Some(Color::Indexed(222))
+        );
+        // Заголовок туннеля остаётся зелёным, но риск теперь виден отдельной строкой.
+        assert!(has_line(&lines, "● VPN работает"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_settings_row_of_a_disabled_killswitch_is_yellow() {
+        let mut app = sample_app();
+        on_settings(&mut app);
+        app.prefs_path = "/home/u/.config/raycat/tui.toml".to_owned();
+        app.apply(Msg::Settings(Ok(SettingsView {
+            items: vec![SettingItem {
+                table: Some("mode".to_owned()),
+                subscription: None,
+                key: "kill_switch".to_owned(),
+                value: SettingValue::Bool(false),
+                source: "из файла".to_owned(),
+            }],
+        })));
+        app.setting_cursor = Setting::KillSwitch.row();
+        let terminal = paint(&mut app, 80, 24, true);
+        let buffer = terminal.backend().buffer();
+        let lines = rows(buffer);
+        let row = lines
+            .iter()
+            .position(|line| line.contains("○ выкл"))
+            .expect("строка killswitch в списке");
+        let at = lines[row].find("○ выкл").unwrap();
+        let x = u16::try_from(display_width(&lines[row][..at])).unwrap();
+        assert_eq!(
+            buffer[(x, u16::try_from(row).unwrap())].style().fg,
+            Some(Color::Indexed(222))
         );
     }
 
@@ -1292,7 +1405,7 @@ mod tests {
             reason: "слово ".repeat(40),
             retry_in: Duration::from_secs(1),
         });
-        let lines = screen(&mut app, 44, 20);
+        let lines = screen(&mut app, 56, 20);
         assert!(lines[2].starts_with("демон недоступен: слово"));
         assert!(lines[3].starts_with("слово"));
         assert!(lines[4].ends_with('…'), "{:?}", lines[4]);
@@ -1302,9 +1415,9 @@ mod tests {
     #[test]
     fn the_smallest_supported_terminal_keeps_the_hints() {
         let mut app = sample_app();
-        let lines = screen(&mut app, 44, 12);
+        let lines = screen(&mut app, 56, 12);
         for line in &lines {
-            assert!(display_width(line) <= 44, "{line:?}");
+            assert!(display_width(line) <= 56, "{line:?}");
         }
         assert!(lines[1].contains("1 Обзор"));
         assert!(lines.last().unwrap().contains("справка"));
@@ -1315,16 +1428,16 @@ mod tests {
     fn a_terminal_below_the_minimum_says_its_size_and_the_needed_one() {
         let mut app = sample_app();
         let lines = screen(&mut app, 20, 5);
-        assert_eq!(lines[0], "44×12");
+        assert_eq!(lines[0], "56×12");
         assert!(lines[1..].iter().all(String::is_empty));
         let lines = screen(&mut app, 80, 7);
-        assert_eq!(lines[0], "Мало места: 80×7, нужно 44×12");
+        assert_eq!(lines[0], "Мало места: 80×7, нужно 56×12");
     }
 
     #[test]
     fn the_exit_and_help_hints_survive_every_width() {
         let mut app = sample_app();
-        for width in 44..=80_u16 {
+        for width in 56..=80_u16 {
             let lines = screen(&mut app, width, 20);
             let last = lines.last().unwrap();
             assert!(
@@ -1346,9 +1459,9 @@ mod tests {
             assert!(text.contains(word), "{word}: {text}");
         }
         assert!(text.contains("► выбран   * закреплён вручную"));
-        let narrow = screen(&mut app, 44, 12);
+        let narrow = screen(&mut app, 56, 12);
         for line in &narrow {
-            assert!(display_width(line) <= 44, "{line:?}");
+            assert!(display_width(line) <= 56, "{line:?}");
         }
     }
 
@@ -1633,8 +1746,14 @@ mod tests {
         let wide = screen(&mut app, 100, 20);
         assert!(wide[0].contains("killswitch вкл"), "{wide:?}");
         assert!(wide[0].contains("шлюз"), "{wide:?}");
-        let narrow = screen(&mut app, 44, 20);
-        assert!(!narrow[0].contains("killswitch"), "{narrow:?}");
+        // Время работы — самый низкий приоритет: на 56 столбцах уходит оно, а
+        // killswitch остаётся видимым.
+        if let Some(status) = &mut app.status {
+            status.uptime_secs = 1_000_000;
+        }
+        let narrow = screen(&mut app, 56, 20);
+        assert!(narrow[0].contains("killswitch вкл"), "{narrow:?}");
+        assert!(!narrow[0].contains("дн"), "{narrow:?}");
     }
 
     fn text(value: &str) -> SettingValue {
@@ -1691,10 +1810,10 @@ mod tests {
             "● вкл",
             "как у провайдера",
             "warn",
-            "Подключение",
-            "Выбор узла",
-            "Система",
-            "Вид",
+            "Демон",
+            "Интерфейс",
+            "Цвета",
+            "авто",
             "Сейчас",
             "По умолчанию",
             "В файле",
@@ -1725,13 +1844,47 @@ mod tests {
         let mut app = sample_app();
         on_settings(&mut app);
         let lines = screen(&mut app, 120, 40);
-        assert!(lines[3].starts_with("│ Подключение"), "{lines:?}");
+        assert!(lines[3].starts_with("│ Демон"), "{lines:?}");
         let heading = lines
             .iter()
-            .position(|line| line.starts_with("│ Выбор узла"))
+            .position(|line| line.starts_with("│ Интерфейс"))
             .unwrap();
         let above: String = lines[heading - 1].chars().skip(1).take(40).collect();
         assert!(above.trim().is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn the_interface_rows_point_to_tui_toml_not_to_the_daemon_config() {
+        let mut app = sample_app();
+        on_settings(&mut app);
+        app.settings_path = "/etc/raycat/config.toml".to_owned();
+        app.prefs_path = "/home/u/.config/raycat/tui.toml".to_owned();
+        app.setting_cursor = Setting::Names.row();
+        let wide = screen(&mut app, 140, 40);
+        assert!(
+            has_line(&wide, "Файл интерфейса: /home/u/.config/raycat/tui.toml"),
+            "{wide:?}"
+        );
+        assert!(
+            has_line(
+                &wide,
+                "Меняется только здесь, raycat config его не показывает"
+            ),
+            "{wide:?}"
+        );
+        let narrow = screen(&mut app, 56, 40);
+        assert!(
+            has_line(&narrow, "Файл интерфейса: /home/u/.config/raycat/tui.toml"),
+            "{narrow:?}"
+        );
+        assert!(has_line(&narrow, "raycat config"), "{narrow:?}");
+        assert!(!has_line(&narrow, "/etc/raycat/config.toml"), "{narrow:?}");
+        app.setting_cursor = Setting::RuDirect.row();
+        let lines = screen(&mut app, 120, 40);
+        assert!(
+            has_line(&lines, "Файл настроек: /etc/raycat/config.toml"),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -1791,7 +1944,7 @@ mod tests {
     fn a_narrow_settings_tab_keeps_names_and_values_and_drops_the_details() {
         let mut app = sample_app();
         on_settings(&mut app);
-        let lines = screen(&mut app, 44, 30);
+        let lines = screen(&mut app, 56, 30);
         for word in ["Россия напрямую", "● вкл", "как у провайдера", "warn"]
         {
             assert!(has_line(&lines, word), "{word}: {lines:?}");
@@ -1799,7 +1952,7 @@ mod tests {
         assert!(!has_line(&lines, "В файле"), "{lines:?}");
         assert!(has_line(&lines, "Файл настроек"), "{lines:?}");
         assert!(
-            lines.iter().all(|line| display_width(line) <= 44),
+            lines.iter().all(|line| display_width(line) <= 56),
             "{lines:?}"
         );
     }
@@ -1959,7 +2112,7 @@ mod tests {
         on_settings(&mut app);
         for key in ['1', '2', '3', '4', '5'] {
             press(&mut app, KeyCode::Char(key));
-            for (width, height) in [(44_u16, 12_u16), (80, 20), (120, 40)] {
+            for (width, height) in [(56_u16, 12_u16), (80, 20), (120, 40)] {
                 for line in screen(&mut app, width, height) {
                     assert!(display_width(&line) <= usize::from(width), "{line:?}");
                 }
@@ -1990,10 +2143,10 @@ mod tests {
     }
 
     #[test]
-    fn a_status_message_is_cut_only_after_three_lines_at_44_columns() {
+    fn a_status_message_is_cut_only_after_three_lines_at_56_columns() {
         let mut app = sample_app();
         app.apply(Msg::Updated(Err(WRAPPED.to_owned())));
-        let lines = screen(&mut app, 44, 20);
+        let lines = screen(&mut app, 56, 20);
         let start = lines
             .iter()
             .position(|line| line.starts_with("Не удалось обновить"))
@@ -2032,6 +2185,50 @@ mod tests {
         );
         let state = subs.iter().find(|line| line.contains("Состояние")).unwrap();
         assert!(state.contains(&format!("истекла {date}")), "{state}");
+    }
+
+    #[test]
+    fn traffic_tone_is_the_same_for_the_bar_the_gauge_and_the_text() {
+        let sub = &sample_status().subscriptions[0];
+        for (used, tone) in [
+            (79_u64, Tone::Plain),
+            (80, Tone::Yellow),
+            (94, Tone::Yellow),
+            (95, Tone::Red),
+            (100, Tone::Red),
+        ] {
+            let seg = traffic_seg(used, Some(100));
+            assert_eq!(seg.tone, tone, "{used}%: {}", seg.text);
+            assert!(seg.text.starts_with(&format!("{used}%")), "{}", seg.text);
+        }
+        assert_eq!(traffic_seg(50, None).tone, Tone::Plain);
+        let mut updating = sub.clone();
+        updating.updating = true;
+        assert_eq!(
+            sub_phrase(&updating, NOW, &TimeZone::UTC),
+            ("обновляется".to_owned(), Tone::Yellow)
+        );
+    }
+
+    #[test]
+    fn the_overview_bar_uses_the_shared_traffic_tone() {
+        let mut status = sample_status();
+        status.subscriptions[0].used_bytes = Some(85);
+        status.subscriptions[0].total_bytes = Some(100);
+        let mut app = app_with(status, sample_nodes());
+        let terminal = paint(&mut app, 100, 30, true);
+        let buffer = terminal.backend().buffer();
+        let lines = rows(buffer);
+        let row = lines
+            .iter()
+            .position(|line| line.contains("main") && line.contains("85%"))
+            .expect("строка подписки");
+        let at = lines[row].find('━').expect("полоска трафика");
+        let x = u16::try_from(display_width(&lines[row][..at])).unwrap();
+        assert_eq!(
+            buffer[(x, u16::try_from(row).unwrap())].style().fg,
+            Some(Color::Indexed(222))
+        );
     }
 
     #[test]
@@ -2282,14 +2479,14 @@ mod tests {
         assert!(has_line(&bottom, "Esc закрыть"), "{bottom:?}");
 
         press(&mut app, KeyCode::Home);
-        let top = screen(&mut app, 44, 12);
+        let top = screen(&mut app, 56, 12);
         assert!(!has_line(&top, "► выбран"), "{top:?}");
         press(&mut app, KeyCode::End);
-        let bottom = screen(&mut app, 44, 12);
+        let bottom = screen(&mut app, 56, 12);
         assert!(has_line(&bottom, "► выбран"), "{bottom:?}");
         assert!(has_line(&bottom, "q  Ctrl+C"), "{bottom:?}");
         for line in &bottom {
-            assert!(display_width(line) <= 44, "{line:?}");
+            assert!(display_width(line) <= 56, "{line:?}");
         }
     }
 
@@ -2368,7 +2565,7 @@ mod tests {
         }
         let wide = screen(&mut app, 160, 30);
         assert!(has_line(&wide, "поиск: nnnn"), "{wide:?}");
-        let narrow = screen(&mut app, 44, 24);
+        let narrow = screen(&mut app, 56, 24);
         assert!(has_line(&narrow, "поиск"), "{narrow:?}");
         assert!(app.hit_at(Target::Search).is_some());
     }
@@ -2385,13 +2582,13 @@ mod tests {
     }
 
     #[test]
-    fn a_long_field_shows_its_tail_and_cursor_at_44_and_80_columns() {
+    fn a_long_field_shows_its_tail_and_cursor_at_56_and_80_columns() {
         let mut app = sample_app();
         on_settings(&mut app);
         app.setting_cursor = Setting::CheckInterval.row();
         press(&mut app, KeyCode::Enter);
         app.field = LineEdit::new("9".repeat(120));
-        for width in [44_u16, 80] {
+        for width in [56_u16, 80] {
             let lines = screen(&mut app, width, 30);
             let line = lines
                 .iter()

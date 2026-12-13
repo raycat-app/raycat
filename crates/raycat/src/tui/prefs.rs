@@ -12,17 +12,71 @@ use crate::names::NameStyle;
 
 const FILE: &str = "tui.toml";
 
-/// Вид интерфейса: значки в именах и маски скрытых узлов.
+/// Сколько цветов использовать: `auto` — по возможностям терминала и фону.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ColorMode {
+    #[default]
+    Auto,
+    Ansi16,
+    Ansi256,
+    None,
+}
+
+impl ColorMode {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "auto" | "авто" => Some(Self::Auto),
+            "16" | "ansi16" => Some(Self::Ansi16),
+            "256" | "ansi256" => Some(Self::Ansi256),
+            "none" | "no" | "нет" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Значение в `tui.toml`.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ansi16 => "16",
+            Self::Ansi256 => "256",
+            Self::None => "none",
+        }
+    }
+
+    /// Значение для строки «Настроек».
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "авто",
+            Self::Ansi16 => "16 цветов",
+            Self::Ansi256 => "256 цветов",
+            Self::None => "без цвета",
+        }
+    }
+
+    /// Следующее значение по кругу; порядок тот же, что в файле.
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Ansi16,
+            Self::Ansi16 => Self::Ansi256,
+            Self::Ansi256 => Self::None,
+            Self::None => Self::Auto,
+        }
+    }
+}
+
+/// Вид интерфейса: значки в именах, маски скрытых узлов и палитра.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Prefs {
     pub(crate) names: NameStyle,
     pub(crate) hidden: Vec<String>,
+    pub(crate) colors: ColorMode,
 }
 
 #[derive(Deserialize)]
 struct File {
     names: Option<String>,
     hidden: Option<String>,
+    colors: Option<String>,
 }
 
 /// Пустая переменная считается незаданной.
@@ -54,10 +108,19 @@ fn parse(text: &str) -> Prefs {
         .and_then(|file| file.names.as_deref())
         .and_then(NameStyle::parse)
         .unwrap_or_default();
+    let colors = file
+        .as_ref()
+        .and_then(|file| file.colors.as_deref())
+        .and_then(ColorMode::parse)
+        .unwrap_or_default();
     let hidden = file
         .and_then(|file| file.hidden)
         .map_or_else(Vec::new, |list| split_masks(&list));
-    Prefs { names, hidden }
+    Prefs {
+        names,
+        hidden,
+        colors,
+    }
 }
 
 /// Маски через запятую; пробелы по краям и пустые элементы отбрасываются.
@@ -78,9 +141,10 @@ pub(crate) fn save(path: &Path, prefs: &Prefs) -> io::Result<()> {
 
 fn text(prefs: &Prefs) -> String {
     format!(
-        "names = \"{}\"\nhidden = \"{}\"\n",
+        "names = \"{}\"\nhidden = \"{}\"\ncolors = \"{}\"\n",
         prefs.names.key(),
-        escape(&prefs.hidden.join(", "))
+        escape(&prefs.hidden.join(", ")),
+        prefs.colors.key()
     )
 }
 
@@ -132,6 +196,32 @@ mod tests {
         assert_eq!(parse(""), Prefs::default());
         assert_eq!(parse("names = \"флаги\""), Prefs::default());
         assert_eq!(parse("names = [broken"), Prefs::default());
+        assert_eq!(parse("colors = \"16m\""), Prefs::default());
+    }
+
+    #[test]
+    fn every_color_mode_is_read_and_written() {
+        for mode in [
+            ColorMode::Auto,
+            ColorMode::Ansi16,
+            ColorMode::Ansi256,
+            ColorMode::None,
+        ] {
+            let prefs = Prefs {
+                colors: mode,
+                ..Prefs::default()
+            };
+            assert_eq!(ColorMode::parse(mode.key()), Some(mode), "{mode:?}");
+            assert_eq!(parse(&text(&prefs)).colors, mode, "{mode:?}");
+        }
+        assert_eq!(
+            parse("colors = \"16\"").colors,
+            ColorMode::Ansi16,
+            "явные 16 цветов"
+        );
+        assert_eq!(parse("colors = \"none\"").colors, ColorMode::None);
+        assert_eq!(ColorMode::Auto.next(), ColorMode::Ansi16);
+        assert_eq!(ColorMode::None.next(), ColorMode::Auto);
     }
 
     #[test]
@@ -146,6 +236,7 @@ mod tests {
         let prefs = Prefs {
             names: NameStyle::AsIs,
             hidden: vec!["Обход*".to_owned(), "a\"b\\c".to_owned()],
+            colors: ColorMode::Ansi16,
         };
         assert_eq!(parse(&text(&prefs)), prefs);
     }

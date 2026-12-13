@@ -17,6 +17,10 @@ use crate::util::{format_bytes, format_date, format_duration, format_moment, san
 const LABEL_WIDTH: usize = 14;
 const DAY: u64 = 86_400;
 const WARN_BEFORE_EXPIRY: u64 = 3 * DAY;
+/// Порог трафика, после которого процент жёлтый, и после которого — красный. Один
+/// для полоски на «Обзоре», gauge и текста подписки.
+pub(crate) const TRAFFIC_WARN_PERCENT: u128 = 80;
+pub(crate) const TRAFFIC_CRITICAL_PERCENT: u128 = 95;
 /// Задержка (мс) ниже `LATENCY_FAST_MS` зелёная, ниже `LATENCY_SLOW_MS` жёлтая, дальше красная.
 pub(crate) const LATENCY_FAST_MS: u64 = 500;
 pub(crate) const LATENCY_SLOW_MS: u64 = 1000;
@@ -54,6 +58,17 @@ pub(crate) fn ahead(now: u64, then: u64) -> String {
     }
 }
 
+/// Тон процента трафика: до 80 — обычный, 80–94 — жёлтый, с 95 — красный.
+pub(crate) fn traffic_tone(percent: u128) -> Tone {
+    if percent >= TRAFFIC_CRITICAL_PERCENT {
+        Tone::Red
+    } else if percent >= TRAFFIC_WARN_PERCENT {
+        Tone::Yellow
+    } else {
+        Tone::Plain
+    }
+}
+
 pub(crate) fn traffic_text(used: u64, total: Option<u64>) -> (String, Tone) {
     let used_text = format_bytes(used);
     match total {
@@ -61,16 +76,9 @@ pub(crate) fn traffic_text(used: u64, total: Option<u64>) -> (String, Tone) {
         Some(0) => (format!("{used_text} (без ограничения)"), Tone::Plain),
         Some(total) => {
             let percent = u128::from(used) * 100 / u128::from(total);
-            let tone = if percent >= 100 {
-                Tone::Red
-            } else if percent >= 90 {
-                Tone::Yellow
-            } else {
-                Tone::Plain
-            };
             (
                 format!("{used_text} из {} ({percent}%)", format_bytes(total)),
-                tone,
+                traffic_tone(percent),
             )
         }
     }
@@ -1027,10 +1035,21 @@ mod tests {
         assert!(expiry(on, NOW + 30 * DAY, NOW, utc).starts_with("до "));
         assert!(expiry(on, NOW - DAY, NOW, utc).contains("\x1b[91mистёк"));
         assert_eq!(expiry(plain(), 0, NOW, utc), "бессрочно");
-        assert!(traffic(on, 95, Some(100)).contains("\x1b[93m"));
-        assert!(traffic(on, 100, Some(100)).contains("\x1b[91m"));
+        assert!(traffic(on, 94, Some(100)).contains("\x1b[93m"));
+        assert!(traffic(on, 95, Some(100)).contains("\x1b[91m"));
         assert!(!traffic(on, 10, Some(100)).contains('\x1b'));
         assert_eq!(traffic(plain(), 0, None), "0 Б");
+    }
+
+    #[test]
+    fn the_traffic_thresholds_are_the_same_everywhere() {
+        assert_eq!(traffic_tone(0), Tone::Plain);
+        assert_eq!(traffic_tone(79), Tone::Plain);
+        assert_eq!(traffic_tone(80), Tone::Yellow);
+        assert_eq!(traffic_tone(94), Tone::Yellow);
+        assert_eq!(traffic_tone(95), Tone::Red);
+        assert_eq!(traffic_tone(100), Tone::Red);
+        assert_eq!(traffic_tone(250), Tone::Red);
     }
 
     #[test]

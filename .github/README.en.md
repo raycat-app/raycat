@@ -128,7 +128,7 @@ Builds are available for x86_64, arm64 and armv7, including Raspberry Pi.
 
 `raycat tui` shows the status, nodes, subscriptions, log and settings on one screen and supports a mouse. The main settings can be changed directly in the interface.
 
-The interface appearance (country icons and hidden masks) is stored separately from the daemon settings: `$XDG_CONFIG_HOME/raycat/tui.toml`, by default `~/.config/raycat/tui.toml`, or `/root/.config/raycat/tui.toml` when run via `sudo`. In Docker this file is lost without a separate volume; one is added to the `compose.yml` example.
+The interface appearance (country icons, hidden masks and the palette `colors = "auto|16|256|none"`) is stored separately from the daemon settings: `$XDG_CONFIG_HOME/raycat/tui.toml`, by default `~/.config/raycat/tui.toml`, or `/root/.config/raycat/tui.toml` when run via `sudo`. `auto` uses `TERM` and `COLORFGBG`; `NO_COLOR` and `TERM=dumb` disable colour for any value. In Docker this file is lost without a separate volume; one is added to the `compose.yml` example.
 
 <p align="center">
   <img src="assets/tui-nodes.png" alt="raycat tui: nodes" width="49%">

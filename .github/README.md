@@ -127,7 +127,7 @@ workflow: `--signer-workflow владелец/репозиторий/.github/wor
 
 `raycat tui` выводит состояние, узлы, подписки, журнал и настройки на одном экране и поддерживает мышь. Основные настройки изменяются прямо в интерфейсе.
 
-Вид интерфейса (значки стран и скрытые маски) хранится отдельно от настроек демона: `$XDG_CONFIG_HOME/raycat/tui.toml`, по умолчанию `~/.config/raycat/tui.toml`, при запуске через `sudo` — `/root/.config/raycat/tui.toml`. В Docker без отдельного тома этот файл теряется; том для него добавлен в пример `compose.yml`.
+Вид интерфейса (значки стран, скрытые маски и палитра `colors = "auto|16|256|none"`) хранится отдельно от настроек демона: `$XDG_CONFIG_HOME/raycat/tui.toml`, по умолчанию `~/.config/raycat/tui.toml`, при запуске через `sudo` — `/root/.config/raycat/tui.toml`. `auto` учитывает `TERM` и `COLORFGBG`, а `NO_COLOR` и `TERM=dumb` отключают цвет при любом значении. В Docker без отдельного тома этот файл теряется; том для него добавлен в пример `compose.yml`.
 
 <p align="center">
   <img src="assets/tui-nodes.png" alt="raycat tui: узлы" width="49%">

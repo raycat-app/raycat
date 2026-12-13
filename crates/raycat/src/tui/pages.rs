@@ -66,21 +66,27 @@ const SUB_TITLE_SCREEN: usize = 80;
 const NODE_TABLE_PERCENT: usize = 70;
 
 /// Разделы вкладки «Настройки» в порядке показа. Заголовок раздела — строка списка,
-/// которую выбор клавишами пропускает.
-const SECTIONS: [(&str, &[Setting]); 4] = [
-    ("Подключение", &[Setting::RuDirect, Setting::KillSwitch]),
+/// которую выбор клавишами пропускает. Настройки демона и вида TUI разделены: у них
+/// разные файлы и разные футеры.
+const SECTIONS: [(&str, &[Setting]); 2] = [
     (
-        "Выбор узла",
+        "Демон",
         &[
+            Setting::RuDirect,
+            Setting::KillSwitch,
             Setting::CheckInterval,
             Setting::Failures,
             Setting::SwitchGain,
             Setting::ReturnDelay,
+            Setting::Xhttp,
+            Setting::LogLevel,
         ],
     ),
-    ("Система", &[Setting::Xhttp, Setting::LogLevel]),
-    ("Вид", &[Setting::Names]),
+    ("Интерфейс", &[Setting::Names, Setting::Colors]),
 ];
+
+/// Постоянная строка риска на «Обзоре»: зелёное «VPN работает» не должно её скрывать.
+const KILLSWITCH_OFF: &str = "Killswitch выключен: при обрыве трафик пойдёт напрямую";
 /// Ниже этой ширины правая панель подробностей не помещается: её текст идёт строками
 /// под списком.
 const SETTINGS_SPLIT: usize = 90;
@@ -137,6 +143,15 @@ pub(super) fn overview(
     zone: &TimeZone,
 ) {
     let mut y = top;
+    if app
+        .status
+        .as_ref()
+        .is_some_and(|status| status.kill_switch == Some(false))
+        && y < end
+    {
+        canvas.line(y, 0, vec![Seg::new(KILLSWITCH_OFF, Tone::Yellow, 0)]);
+        y += 1;
+    }
     let count = app
         .status
         .as_ref()
@@ -484,11 +499,7 @@ fn sub_brief_row(
     match (sub.used_bytes, sub.total_bytes.filter(|total| *total > 0)) {
         (Some(used), Some(total)) => {
             let percent = u128::from(used) * 100 / u128::from(total);
-            let bar_tone = match percent {
-                0..=70 => Tone::Green,
-                71..=90 => Tone::Yellow,
-                _ => Tone::Red,
-            };
+            let bar_tone = render::traffic_tone(percent);
             inner.gauge(columns.bar, row, percent, BAR_CELLS, bar_tone);
             let text = format!("{percent}%");
             let at = columns.bar + BAR_CELLS + 1;
@@ -1707,6 +1718,9 @@ fn list_value(setting: Setting, shown: &Shown) -> (String, Tone) {
     if is_switch(setting) {
         return if shown.value == "вкл" {
             ("● вкл".to_owned(), Tone::Green)
+        } else if setting == Setting::KillSwitch {
+            // Выключенный killswitch — риск, а не второстепенная настройка.
+            ("○ выкл".to_owned(), Tone::Yellow)
         } else {
             ("○ выкл".to_owned(), Tone::Dim)
         };
@@ -1718,7 +1732,7 @@ fn list_value(setting: Setting, shown: &Shown) -> (String, Tone) {
 fn action_hint(setting: Setting) -> &'static str {
     match setting {
         Setting::LogLevel => "Enter — следующий уровень",
-        _ if is_switch(setting) || setting == Setting::Names => "Пробел — переключить",
+        _ if is_switch(setting) || setting.is_view() => "Пробел — переключить",
         _ => "Enter — изменить",
     }
 }
@@ -1902,25 +1916,35 @@ fn settings_details(
         }
     }
     if let Some(footer) = inner.height.checked_sub(2) {
-        let path = if app.settings_path.is_empty() {
-            "не найден".to_owned()
+        let (file, note) = settings_source(app, setting);
+        inner.line(footer, 0, vec![Seg::new(file, Tone::Dim, 0)]);
+        inner.line(footer + 1, 0, vec![Seg::new(note, Tone::Dim, 0)]);
+    }
+}
+
+/// Футер «Настроек»: у настроек демона один файл, у вида TUI — `tui.toml`, который
+/// `raycat config` не показывает.
+fn settings_source(app: &App, setting: Setting) -> (String, &'static str) {
+    if setting.is_view() {
+        let path = if app.prefs_path.is_empty() {
+            "~/.config/raycat/tui.toml"
         } else {
-            app.settings_path.clone()
+            app.prefs_path.as_str()
         };
-        inner.line(
-            footer,
-            0,
-            vec![Seg::new(format!("Файл настроек: {path}"), Tone::Dim, 0)],
-        );
-        inner.line(
-            footer + 1,
-            0,
-            vec![Seg::new(
-                "Остальное в файле, raycat config покажет итог",
-                Tone::Dim,
-                0,
-            )],
-        );
+        (
+            format!("Файл интерфейса: {path}"),
+            "Меняется только здесь, raycat config его не показывает",
+        )
+    } else {
+        let path = if app.settings_path.is_empty() {
+            "не найден"
+        } else {
+            app.settings_path.as_str()
+        };
+        (
+            format!("Файл настроек: {path}"),
+            "Остальное в файле, raycat config покажет итог",
+        )
     }
 }
 
@@ -2008,19 +2032,12 @@ fn settings_text(canvas: &mut Canvas<'_>, app: &App, top: usize) {
     } else {
         (action_hint(setting).to_owned(), Tone::Dim)
     };
-    let path = if app.settings_path.is_empty() {
-        "не найден".to_owned()
-    } else {
-        app.settings_path.clone()
-    };
+    let (file, note) = settings_source(app, setting);
     let lines = [
         (first, first_tone),
         (action, action_tone),
-        (format!("Файл настроек: {path}"), Tone::Dim),
-        (
-            "Остальное в файле, raycat config покажет итог".to_owned(),
-            Tone::Dim,
-        ),
+        (file, Tone::Dim),
+        (note.to_owned(), Tone::Dim),
     ];
     for (row, (text, tone)) in lines.into_iter().enumerate() {
         canvas.line(top + row, 0, vec![Seg::new(text, tone, 0)]);
