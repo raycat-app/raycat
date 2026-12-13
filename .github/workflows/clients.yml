@@ -61,11 +61,10 @@ jobs:
     uses: ./.github/workflows/client-update.yml # zizmor: ignore[self-repository]
     permissions:
       checks: read
-      actions: write
+      actions: read
       contents: write
       issues: write
       pull-requests: write
-      statuses: write
     with:
       app: ${{ matrix.app }}
       platform: ${{ matrix.platform }}

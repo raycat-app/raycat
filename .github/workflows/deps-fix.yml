@@ -146,7 +146,6 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
-          permission-workflows: write
       - name: Коммит, ветка и pull request
         id: pr
         if: ${{ steps.open.outputs.open == '0' }}
@@ -234,7 +233,6 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
-          permission-workflows: write
       - name: Ожидание проверок PR
         run: |
           # PR открыт токеном приложения, на нём идут обычные проверки. Бот ждёт

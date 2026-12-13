@@ -1,0 +1,5 @@
+# Владелец файлов, от которых зависит CI и выпуск: изменение требует ревью владельца.
+/.github/ @sleepyhead-dev
+/Cargo.lock @sleepyhead-dev
+/Cargo.toml @sleepyhead-dev
+/deploy/ @sleepyhead-dev

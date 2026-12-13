@@ -6,6 +6,9 @@ name: Заголовок PR
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  # В merge queue заголовок уже проверен на PR: job сразу успешен, чтобы обязательная
+  # проверка «Заголовок PR» отчиталась на коммите группы.
+  merge_group:
   workflow_dispatch:
     inputs:
       pr:
@@ -18,6 +21,7 @@ jobs:
   title:
     name: Заголовок PR
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       pull-requests: read
     steps:
@@ -62,3 +66,7 @@ jobs:
             echo "::error::Описание после типа начинается со строчной буквы: «feat: автопереключение узлов»."
             exit 1
           fi
+      # В merge queue проверять нечего: заголовок прошёл проверку до постановки в очередь.
+      - name: Заголовок (merge queue)
+        if: ${{ github.event_name == 'merge_group' }}
+        run: echo "Заголовок PR проверен до постановки в очередь."
