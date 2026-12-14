@@ -29,6 +29,7 @@ volumes:
   state:
   state2:
   state3:
+  state4:
 
 # Служебные контейнеры из того же образа не шлюзы: HEALTHCHECK образа у них провалился бы.
 x-idle-health: &idle-health
@@ -206,6 +207,28 @@ services:
     volumes:
       - ..:/e2e:ro
       - state2:/var/lib/raycat
+    network_mode: service:holder
+    depends_on:
+      <<: *after-panel
+      holder:
+        condition: service_started
+
+  # Второй экземпляр в том же netns, но с другим state dir: должен отказаться
+  # от установки правил, потому что nsfs-flock уже держит gw2.
+  gw4:
+    profiles: [lifecycle]
+    image: raycat:ci
+    container_name: raycat-e2e-gw4
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    environment:
+      RAYCAT_CONFIG: /e2e/gateway/config.toml
+    volumes:
+      - ..:/e2e:ro
+      - state4:/var/lib/raycat
     network_mode: service:holder
     depends_on:
       <<: *after-panel

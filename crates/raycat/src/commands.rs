@@ -392,9 +392,8 @@ pub(crate) fn netfilter_cleanup(sub: &ArgMatches, env: &Env) -> Result<()> {
         env,
         Path::exists,
     );
-    let lock = paths::netfilter_lock(env, paths::is_root());
-    let _lock = NetfilterLock::acquire(&lock)
-        .with_context(|| format!("не удалось получить блокировку {}", lock.display()))?;
+    let _lock =
+        NetfilterLock::acquire().context("не удалось получить блокировку правил перехвата")?;
     let rules = match file.as_deref() {
         Some(path) => cleanup_rules(path, env),
         None => Rules::default(),

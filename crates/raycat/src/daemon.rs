@@ -268,16 +268,8 @@ where
     }
 }
 
-fn lock_netfilter(store: &Store) -> Result<NetfilterLock> {
-    // Для root общий /run/raycat/netfilter.lock видят демоны с разными state dir;
-    // в Docker /run может быть только для чтения, тогда остаётся каталог состояния.
-    let path = if paths::is_root() && std::path::Path::new("/run/raycat").is_dir() {
-        std::path::Path::new("/run/raycat/netfilter.lock").to_path_buf()
-    } else {
-        store.root().join("netfilter.lock")
-    };
-    NetfilterLock::acquire(&path)
-        .with_context(|| format!("не удалось получить блокировку {}", path.display()))
+fn lock_netfilter() -> Result<NetfilterLock> {
+    NetfilterLock::acquire().context("не удалось получить блокировку правил перехвата")
 }
 
 async fn install_gateway(rules: &Rules) -> Result<()> {
@@ -446,10 +438,7 @@ impl Daemon {
     ) -> Result<Self> {
         let now = Instant::now();
         let gateway = plan::gateway_rules(&config)?;
-        let netfilter_lock = gateway
-            .as_ref()
-            .map(|_| lock_netfilter(&store))
-            .transpose()?;
+        let netfilter_lock = gateway.as_ref().map(|_| lock_netfilter()).transpose()?;
         let pin = stored_pin(&store, &config);
         let selector = Selector::new(selection::settings(&config, pin), Vec::new());
         let resumed_at = now_unix();

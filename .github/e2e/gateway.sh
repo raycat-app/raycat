@@ -31,6 +31,7 @@ sidecar=raycat-e2e-sidecar
 holder=raycat-e2e-holder
 gw2=raycat-e2e-gw2
 gw3=raycat-e2e-gw3
+gw4=raycat-e2e-gw4
 holder2=raycat-e2e-holder2
 site=http://site.e2e.test/
 canary=http://11.30.0.50/
@@ -385,6 +386,18 @@ echo "== штатная остановка снимает правила, ава
 "${compose[@]}" --profile lifecycle up --detach holder gw2 >/dev/null
 wait_for "правила в пространстве holder" 60 docker exec "$holder" nft list table inet raycat
 wait_for "xray в gw2" 60 docker exec "$gw2" pidof xray
+echo "== второй экземпляр в том же netns с другим state dir отказывается"
+"${compose[@]}" --profile lifecycle up --detach gw4 >/dev/null
+code=
+for _ in $(seq 1 30); do
+  code=$(docker inspect -f '{{.State.ExitCode}}' "$gw4" 2>/dev/null || true)
+  [ -n "$code" ] && [ "$code" -ne 0 ] && break
+  sleep 1
+done
+[ -n "$code" ] && [ "$code" -ne 0 ] || fail "второй экземпляр в том же netns не отказался"
+log_has "$gw4" "другой экземпляр" || fail "нет сообщения о занятом netns"
+docker rm -f "$gw4" >/dev/null 2>&1 || true
+echo "  gw4 отказался от второго экземпляра"
 docker stop "$gw2" >/dev/null
 code=$(docker inspect -f '{{.State.ExitCode}}' "$gw2")
 [ "$code" = 0 ] || fail "gw2 завершился с кодом $code после docker stop"

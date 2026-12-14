@@ -4,53 +4,34 @@
 //! снятия правил. Второй экземпляр получает понятную ошибку вместо того, чтобы
 //! молча перезаписывать чужие правила.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-/// Блокировка `flock` на время жизни значения: снимается при `Drop`, в том числе
-/// после аварии процесса.
+/// Блокировка `flock` на inode сетевого пространства имён.
+///
+/// `/proc/self/ns/net` — один и тот же nsfs-inode у всех процессов и контейнеров в
+/// общем netns, поэтому flock видит второй экземпляр даже при разных state dir и
+/// разных каталогах `/run`. Для разных netns блокировки независимы.
 #[derive(Debug)]
 pub struct NetfilterLock {
     _file: File,
 }
 
 impl NetfilterLock {
-    /// Занимает блокировку, не дожидаясь: чужая блокировка — ошибка с объяснением.
-    /// Каталог блокировки создаётся с правами 0700, файл — 0600.
-    pub fn acquire(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .with_context(|| format!("не удалось создать каталог {}", parent.display()))?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("не удалось открыть файл блокировки {}", path.display()))?;
+    /// Занимает блокировку netns, не дожидаясь: чужая блокировка — ошибка.
+    pub fn acquire() -> Result<Self> {
+        let file = File::open("/proc/self/ns/net")
+            .context("не удалось открыть /proc/self/ns/net для блокировки правил")?;
         match flock(&file) {
             Ok(()) => Ok(Self { _file: file }),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => bail!(
-                "правилами перехвата уже управляет другой экземпляр raycat: файл {} занят. \
-                 Остановите его (systemctl stop raycat) и повторите",
-                path.display()
+                "правилами перехвата уже управляет другой экземпляр raycat в этом netns. \
+                 Остановите его (systemctl stop raycat / docker stop) и повторите"
             ),
-            Err(error) => {
-                Err(error).with_context(|| format!("не удалось заблокировать {}", path.display()))
-            }
+            Err(error) => Err(error).context("не удалось заблокировать netns для правил"),
         }
     }
 }
@@ -75,28 +56,13 @@ mod tests {
 
     #[test]
     fn the_second_instance_gets_a_clear_error() {
-        let dir = tempfile::tempdir().expect("временный каталог");
-        let path = dir.path().join("netfilter.lock");
-        let first = NetfilterLock::acquire(&path).expect("первая блокировка");
-        let error = NetfilterLock::acquire(&path)
+        let first = NetfilterLock::acquire().expect("первая блокировка");
+        let error = NetfilterLock::acquire()
             .expect_err("вторая блокировка не должна получиться")
             .to_string();
         assert!(error.contains("другой экземпляр"), "{error}");
-        assert!(error.contains("netfilter.lock"), "{error}");
+        assert!(error.contains("netns"), "{error}");
         drop(first);
-        NetfilterLock::acquire(&path).expect("после освобождения блокировка берётся");
-    }
-
-    #[test]
-    fn the_directory_and_file_are_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().expect("временный каталог");
-        let path = dir.path().join("run/netfilter.lock");
-        let _lock = NetfilterLock::acquire(&path).expect("блокировка");
-        let file = fs::metadata(&path).expect("файл блокировки");
-        assert_eq!(file.permissions().mode() & 0o777, 0o600);
-        let parent = fs::metadata(path.parent().expect("каталог")).expect("каталог блокировки");
-        assert_eq!(parent.permissions().mode() & 0o777, 0o700);
+        NetfilterLock::acquire().expect("после освобождения блокировка берётся");
     }
 }
