@@ -547,6 +547,46 @@ fn missing_pin_warns_and_falls_back_to_normal_choice() {
 }
 
 #[test]
+fn a_pin_by_duplicate_id_selects_the_matching_node() {
+    let mut duplicate = candidate("a2", 0, "main", "Two", 0);
+    duplicate.id = "main/Two".to_owned();
+    let mut second = candidate("a3", 0, "main", "Two", 0);
+    second.id = "main/Two (2)".to_owned();
+    let mut settings = settings();
+    settings.pin = Some(PinTarget {
+        subscription: "main".to_owned(),
+        node: "Two (2)".to_owned(),
+    });
+    let mut selector = Selector::new(settings, vec![duplicate.clone(), second]);
+    let decision = selector.step(secs(1), &[]);
+    assert_eq!(decision.selected_id.as_deref(), Some("main/Two (2)"));
+    assert_eq!(decision.selected.as_deref(), Some("a3"));
+    let snapshot = selector.snapshot(secs(1));
+    let pinned: Vec<&str> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.pinned)
+        .map(|node| node.id.as_str())
+        .collect();
+    assert_eq!(pinned, ["main/Two (2)"]);
+
+    selector.set_pin(Some(PinTarget {
+        subscription: "main".to_owned(),
+        node: "Two".to_owned(),
+    }));
+    let decision = selector.step(secs(2), &[]);
+    assert_eq!(decision.selected_id.as_deref(), Some("main/Two"));
+    let snapshot = selector.snapshot(secs(2));
+    let pinned: Vec<&str> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.pinned)
+        .map(|node| node.id.as_str())
+        .collect();
+    assert_eq!(pinned, ["main/Two"]);
+}
+
+#[test]
 fn pin_can_be_set_and_cleared_at_runtime() {
     let mut selector = selector();
     drive(&mut selector, &[(0, healthy(), "a1", true)]);

@@ -17,6 +17,7 @@ use std::os::unix::fs::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -79,7 +80,9 @@ impl Store {
     pub(crate) fn machine_id(&self) -> Result<String> {
         let path = self.path(MACHINE_ID_FILE);
         match fs::read_to_string(&path) {
-            Ok(text) => checked_machine_id(&text, &path),
+            Ok(text) if !text.trim().is_empty() => checked_machine_id(&text, &path),
+            // Пустой файл — возможная гонка с другим создателем: коротко ждём дозаписи.
+            Ok(_) => read_machine_id_retry(&path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => create_machine_id(&path),
             Err(error) => {
                 Err(error).with_context(|| format!("не удалось прочитать {}", path.display()))
@@ -126,6 +129,28 @@ impl Store {
         write_atomic(&dir.join("state.json"), &json)
     }
 
+    /// Обновляет только `next_update` в уже существующем состоянии подписки.
+    /// Нужен после смены `update_interval`, чтобы рестарт не вернул старый срок.
+    pub(crate) fn update_next_update(&self, name: &str, next_update: u64) -> Result<()> {
+        let dir = self.subscription_dir(name);
+        let path = dir.join("state.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("не удалось прочитать {}", path.display()));
+            }
+        };
+        let mut state: SubState = serde_json::from_slice(&bytes)
+            .with_context(|| format!("не удалось разобрать {}", path.display()))?;
+        if state.next_update == next_update {
+            return Ok(());
+        }
+        state.next_update = next_update;
+        self.save_state(name, &state)
+    }
+
     /// Закрепление, сделанное через API.
     pub(crate) fn load_pin(&self) -> StoredPin {
         let Ok(bytes) = fs::read(self.path(PIN_FILE)) else {
@@ -168,26 +193,48 @@ struct PinFile {
     node: Option<String>,
 }
 
+const MACHINE_ID_READ_ATTEMPTS: usize = 20;
+const MACHINE_ID_READ_RETRY: Duration = Duration::from_millis(10);
+
+/// Читает machine-id, переживая короткую гонку с создателем: файл может появиться
+/// пустым (старая версия писала прямо в целевой путь) или ещё не быть видимым.
+fn read_machine_id_retry(path: &Path) -> Result<String> {
+    let mut last_error = None;
+    for attempt in 0..MACHINE_ID_READ_ATTEMPTS {
+        match fs::read_to_string(path) {
+            Ok(text) if !text.trim().is_empty() => return checked_machine_id(&text, path),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => last_error = Some(error),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("не удалось прочитать {}", path.display()));
+            }
+        }
+        if attempt + 1 < MACHINE_ID_READ_ATTEMPTS {
+            std::thread::sleep(MACHINE_ID_READ_RETRY);
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(error).with_context(|| format!("не удалось прочитать {}", path.display()));
+    }
+    bail!(
+        "файл {} повреждён: ожидается 32 шестнадцатеричных символа; исправьте или удалите его",
+        path.display()
+    )
+}
+
+/// Создаёт machine-id атомарно: temp 0600 + sync, затем `hard_link` на целевой путь.
+/// `hard_link` не перезаписывает файл, созданный параллельным процессом: при гонке
+/// читаем победивший идентификатор, поэтому у всех один и тот же machine-id.
 fn create_machine_id(path: &Path) -> Result<String> {
     let id = random_hex()?;
-    let created = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(FILE_MODE)
-        .open(path);
-    match created {
-        Ok(mut file) => {
-            writeln!(file, "{id}")
-                .and_then(|()| file.sync_all())
-                .with_context(|| format!("не удалось записать {}", path.display()))?;
-            Ok(id)
-        }
-        // Одновременно запущенная команда успела раньше: идентификатор один на всех.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let text = fs::read_to_string(path)
-                .with_context(|| format!("не удалось прочитать {}", path.display()))?;
-            checked_machine_id(&text, path)
-        }
+    let temp = temp_path(path)?;
+    let data = format!("{id}\n");
+    let result = write_temp(&temp, data.as_bytes()).and_then(|()| fs::hard_link(&temp, path));
+    let _ = fs::remove_file(&temp);
+    match result {
+        Ok(()) => Ok(id),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_machine_id_retry(path),
         Err(error) => Err(error).with_context(|| format!("не удалось создать {}", path.display())),
     }
 }
@@ -335,6 +382,11 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn tests_key(name: &str) -> String {
+    key(name)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::TempDir;
@@ -472,6 +524,57 @@ mod tests {
             fs::read_to_string(temp.path().join("machine-id")).unwrap(),
             "not an id"
         );
+    }
+
+    #[test]
+    fn concurrent_machine_id_creation_agrees_on_one_id() {
+        let temp = TempDir::new("machine-race");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.machine_id().unwrap()
+            }));
+        }
+        let mut ids: Vec<String> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 1, "параллельные вызовы дали разные id: {ids:?}");
+        let id = ids.pop().unwrap();
+        assert_eq!(store.machine_id().unwrap(), id);
+        assert_eq!(mode(&temp.path().join("machine-id")), 0o600);
+        let leftover: Vec<String> = names(temp.path())
+            .into_iter()
+            .filter(|name| name != "machine-id" && name != "subscriptions")
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "остались временные файлы: {leftover:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_machine_id_from_a_race_is_read_after_a_short_retry() {
+        let temp = TempDir::new("machine-empty-race");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let path = temp.path().join("machine-id");
+        fs::write(&path, "").unwrap();
+        let writer_path = path.clone();
+        let valid = "a".repeat(32);
+        let written = valid.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            fs::write(&writer_path, format!("{written}\n")).unwrap();
+        });
+        assert_eq!(store.machine_id().unwrap(), valid);
+        writer.join().unwrap();
     }
 
     #[test]

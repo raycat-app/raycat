@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,6 +89,7 @@ impl Client {
             inner,
             deadline,
             io_timeout: self.io_timeout,
+            stop: None,
         };
         write_request(&mut stream, req)?;
         let mut response = response::read_response(&mut stream, req.method, self.max_body)?;
@@ -116,6 +118,28 @@ impl Client {
         req: &Request<'_>,
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<Response> {
+        self.stream_inner(url, req, sink, None)
+    }
+
+    /// Как [`Client::stream`], но чтение сокета периодически проверяет `stop`: отмена
+    /// теста скорости не ждёт, пока молчащий сервер закроет соединение.
+    pub fn stream_with_stop(
+        &self,
+        url: &Url,
+        req: &Request<'_>,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        stop: &AtomicBool,
+    ) -> Result<Response> {
+        self.stream_inner(url, req, sink, Some(stop))
+    }
+
+    fn stream_inner(
+        &self,
+        url: &Url,
+        req: &Request<'_>,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Response> {
         check_request(req)?;
         let deadline = Instant::now() + self.total_timeout;
         let (inner, peer) = self.connect(url, None, deadline)?;
@@ -123,6 +147,7 @@ impl Client {
             inner,
             deadline,
             io_timeout: self.io_timeout,
+            stop,
         };
         write_request(&mut stream, req)?;
         let mut response = response::stream_response(&mut stream, req.method, sink)?;
@@ -218,6 +243,7 @@ impl Client {
             inner: Inner::Tcp(tcp),
             deadline,
             io_timeout: self.io_timeout,
+            stop: None,
         };
         let authority = if host.contains(':') {
             format!("[{host}]:{port}")
@@ -299,7 +325,7 @@ fn bounded<T: Send + 'static>(
     }
 }
 
-fn write_request(stream: &mut Stream, req: &Request<'_>) -> Result<()> {
+fn write_request(stream: &mut Stream<'_>, req: &Request<'_>) -> Result<()> {
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.target);
     for (name, value) in req.headers {
         head.extend([name.as_str(), ": ", value.as_str(), "\r\n"]);
@@ -361,15 +387,19 @@ enum Inner {
 
 /// Соединение, у сокета которого тайм-ауты выставляются заново перед каждым чтением
 /// и записью: операция ждёт не дольше `min(io_timeout, время до deadline)`.
-struct Stream {
+/// При отменяемом тесте скорости чтение просыпается чаще, чтобы проверить `stop`.
+struct Stream<'a> {
     inner: Inner,
     deadline: Instant,
     io_timeout: Duration,
+    stop: Option<&'a AtomicBool>,
 }
 
-impl Stream {
-    fn arm(&self) -> io::Result<()> {
-        let timeout = Some(self.io_timeout.min(remaining(self.deadline)?));
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+impl Stream<'_> {
+    fn set_timeouts(&self, timeout: Duration) -> io::Result<()> {
+        let timeout = Some(timeout);
         match &self.inner {
             Inner::Tcp(s) => {
                 s.set_read_timeout(timeout)?;
@@ -380,6 +410,19 @@ impl Stream {
                 s.sock.set_write_timeout(timeout)
             }
         }
+    }
+
+    fn arm(&self) -> io::Result<()> {
+        let timeout = self.io_timeout.min(remaining(self.deadline)?);
+        self.set_timeouts(timeout)
+    }
+
+    fn arm_read(&self) -> io::Result<()> {
+        let mut timeout = self.io_timeout.min(remaining(self.deadline)?);
+        if self.stop.is_some() {
+            timeout = timeout.min(STOP_POLL);
+        }
+        self.set_timeouts(timeout)
     }
 
     /// Тайм-аут сокета приходит как `EAGAIN`. Сокет ждёт меньшее из тайм-аута
@@ -404,18 +447,41 @@ impl Stream {
     }
 }
 
-impl Read for Stream {
+impl Read for Stream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.arm()?;
-        let result = match &mut self.inner {
-            Inner::Tcp(s) => s.read(buf),
-            Inner::Tls(s) => s.read(buf),
-        };
-        result.map_err(|e| self.timed_out(e))
+        let started = Instant::now();
+        loop {
+            self.arm_read()?;
+            let result = match &mut self.inner {
+                Inner::Tcp(s) => s.read(buf),
+                Inner::Tls(s) => s.read(buf),
+            };
+            match result {
+                Ok(read) => return Ok(read),
+                Err(error)
+                    if self.stop.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "замер остановлен",
+                        ));
+                    }
+                    if remaining(self.deadline).is_err() || started.elapsed() >= self.io_timeout {
+                        return Err(self.timed_out(error));
+                    }
+                }
+                Err(error) => return Err(self.timed_out(error)),
+            }
+        }
     }
 }
 
-impl Write for Stream {
+impl Write for Stream<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.arm()?;
         let result = match &mut self.inner {
@@ -498,6 +564,7 @@ mod tests {
             inner: Inner::Tcp(client),
             deadline: Instant::now() + Duration::from_millis(200),
             io_timeout: Duration::from_secs(5),
+            stop: None,
         };
         let started = Instant::now();
         assert!(response::read_response(&mut stream, "GET", 1024).is_err());
@@ -514,6 +581,7 @@ mod tests {
                 inner: Inner::Tcp(client),
                 deadline: Instant::now() + deadline,
                 io_timeout,
+                stop: None,
             };
             stream.read(&mut [0; 8]).unwrap_err().to_string()
         };
@@ -538,6 +606,30 @@ mod tests {
         .to_string();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(error.contains("не уложилось в срок"), "{error}");
+    }
+
+    #[test]
+    fn stopping_a_stream_interrupts_a_silent_read() {
+        let (client, _server) = tcp_pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&stop);
+        let mut stream = Stream {
+            inner: Inner::Tcp(client),
+            deadline: Instant::now() + Duration::from_secs(5),
+            io_timeout: Duration::from_secs(5),
+            stop: Some(stop.as_ref()),
+        };
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                setter.store(true, Ordering::SeqCst);
+            });
+            let error = stream.read(&mut [0u8; 8]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(error.to_string().contains("замер остановлен"), "{error}");
+        });
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

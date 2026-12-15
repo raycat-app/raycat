@@ -29,6 +29,9 @@ type Reply = oneshot::Sender<Result<SpeedtestResult, Refusal>>;
 
 /// Предел одного замера: дольше — замер останавливается, а пришедшее идёт в результат.
 const MEASURE_LIMIT: Duration = Duration::from_secs(15);
+/// Сколько при отмене ждать, пока blocking-потоки заметят stop и завершатся.
+/// Заблокированное чтение сокета всё равно ограничено сроком клиента.
+const CANCEL_DRAIN: Duration = Duration::from_secs(1);
 
 /// Узел, через который идёт тест: `id` для ответа и тег в xray.
 struct NodeTarget {
@@ -64,10 +67,10 @@ impl Daemon {
             }
         };
         let previous = stored_pin(&self.store, &self.config);
-        let pin = PinTarget {
+        let pin = selection::pin_from_id(&node.id).unwrap_or(PinTarget {
             subscription: node.subscription.clone(),
             node: node.name.clone(),
-        };
+        });
         self.selector.set_pin(Some(pin));
         self.next_select = Instant::now();
         self.speedtest_active = true;
@@ -98,7 +101,10 @@ impl Daemon {
         let _ = ack.send(());
     }
 
-    fn speedtest_node(&self, query: Option<&str>) -> Result<raycat_select::NodeInfo, Refusal> {
+    pub(super) fn speedtest_node(
+        &self,
+        query: Option<&str>,
+    ) -> Result<raycat_select::NodeInfo, Refusal> {
         let snapshot = self.selector.snapshot(selection::now());
         let found = match query {
             Some(id) => snapshot.nodes.into_iter().find(|node| node.id == id),
@@ -128,9 +134,31 @@ async fn run(job: Job) {
         measure_limit,
         cancel,
     } = job;
-    let outcome = tokio::select! {
-        outcome = measure(&shared, &inbound, &request, &target, &addresses, apply_timeout, measure_limit) => outcome,
-        () = cancel.notified() => Err(anyhow::anyhow!("тест отменён")),
+    let stop = Arc::new(AtomicBool::new(false));
+    let outcome = {
+        let measuring = measure(
+            &shared,
+            &inbound,
+            &request,
+            &target,
+            &addresses,
+            apply_timeout,
+            measure_limit,
+            &stop,
+        );
+        tokio::pin!(measuring);
+        tokio::select! {
+            outcome = &mut measuring => outcome,
+            () = cancel.notified() => {
+                stop.store(true, Ordering::SeqCst);
+                // Даём blocking-потокам заметить stop и выйти; ждём ограниченно,
+                // чтобы отмена не превращалась в бесконечное ожидание чужого сокета.
+                match tokio::time::timeout(CANCEL_DRAIN, &mut measuring).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(anyhow::anyhow!("тест отменён")),
+                }
+            }
+        }
     };
     restore(&shared, previous).await;
     shared.end_speedtest();
@@ -152,6 +180,7 @@ async fn run(job: Job) {
     let _ = reply.send(answer);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn measure(
     shared: &Shared,
     inbound: &SpeedtestInbound,
@@ -160,8 +189,9 @@ async fn measure(
     addresses: &[speedtest::Address],
     apply_timeout: Duration,
     limit: Duration,
+    stop: &AtomicBool,
 ) -> Result<SpeedtestResult> {
-    wait_applied(shared, &target.tag, apply_timeout).await?;
+    wait_applied(shared, &target.tag, apply_timeout, stop).await?;
     let proxy = Url::parse(&format!("http://127.0.0.1:{}", inbound.port))
         .context("адрес служебного входа xray")?;
     let base = Client {
@@ -175,7 +205,7 @@ async fn measure(
     for (index, streams) in speedtest::runs(request.streams).into_iter().enumerate() {
         let share = speedtest::share(request.size, streams);
         let (run, position) =
-            measure_run(shared, &base, pool, index + 1, streams, share, limit).await?;
+            measure_run(shared, &base, pool, index + 1, streams, share, limit, stop).await?;
         // Следующий замер сначала пробует тот адрес, с которого пошёл этот.
         pool = &pool[position..];
         used = pool.first().cloned();
@@ -200,6 +230,7 @@ enum Attempt {
 
 /// Один замер: все потоки параллельно. Если адрес подвёл, замер повторяется с запасным, но
 /// не дольше `limit`. Возвращает замер и место адреса, с которого он пошёл, в `addresses`.
+#[allow(clippy::too_many_arguments)]
 async fn measure_run(
     shared: &Shared,
     base: &Client,
@@ -208,11 +239,15 @@ async fn measure_run(
     streams: u8,
     share: u64,
     limit: Duration,
+    job_stop: &AtomicBool,
 ) -> Result<(SpeedtestRun, usize)> {
     shared.speedtest_step(index, 0);
     let deadline = Instant::now() + limit;
     let mut reason = "нет адресов для замера".to_owned();
     for (position, address) in addresses.iter().enumerate() {
+        if job_stop.load(Ordering::Relaxed) {
+            bail!("тест отменён");
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -221,21 +256,35 @@ async fn measure_run(
             total_timeout: remaining,
             ..base.clone()
         });
-        match attempt(shared, &client, address, index, streams, share).await? {
-            Attempt::Done(run) => {
+        match attempt(shared, &client, address, index, streams, share, job_stop).await {
+            Ok(Attempt::Done(run)) => {
                 // Остановленный пределом времени замер годен, пока к нему что-то пришло.
                 if Instant::now() >= deadline && run.bytes < speedtest::MIN_BYTES {
                     bail!("замер дольше {} с, пришло меньше 64 КиБ", limit.as_secs());
                 }
                 return Ok((run, position));
             }
-            Attempt::Retry(text) => reason = text,
+            Ok(Attempt::Retry(text)) => reason = text,
+            Err(error) => return Err(error),
         }
     }
     bail!("{reason}")
 }
 
-/// Все потоки на одном адресе. Сбой любого потока останавливает остальные.
+/// Выставляет stop при любом выходе из `attempt`, включая отмену и досрочную
+/// ошибку: blocking-потоки не должны продолжать качать трафик после теста.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Все потоки на одном адресе. Сбой любого потока останавливает остальные;
+/// после Fatal/отмены дожидаемся завершения blocking-потоков, чтобы они не
+/// остались работать в фоне.
+#[allow(clippy::too_many_arguments)]
 async fn attempt(
     shared: &Shared,
     client: &Arc<Client>,
@@ -243,10 +292,12 @@ async fn attempt(
     index: usize,
     streams: u8,
     share: u64,
+    job_stop: &AtomicBool,
 ) -> Result<Attempt> {
     let total = share * u64::from(streams);
     let done = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    let _stop_on_drop = StopOnDrop(Arc::clone(&stop));
     let mut set = JoinSet::new();
     for _ in 0..streams {
         let url = Url::parse(&address.request_url(share))?;
@@ -257,24 +308,47 @@ async fn attempt(
     }
     let mut samples = Vec::new();
     let mut failure = None;
+    let mut fatal = None;
     let mut tick = tokio::time::interval(speedtest::PROGRESS_STEP);
     loop {
         tokio::select! {
             joined = set.join_next() => match joined {
-                Some(joined) => match joined.context("поток замера прервался")? {
-                    Ok(sample) => samples.push(sample),
-                    Err(speedtest::Failure::Retry(text)) => {
-                        stop.store(true, Ordering::Relaxed);
-                        failure.get_or_insert(text);
+                Some(joined) => match joined {
+                    Ok(Ok(sample)) => {
+                        if fatal.is_none() {
+                            samples.push(sample);
+                        }
                     }
-                    Err(speedtest::Failure::Fatal(text)) => bail!("{text}"),
+                    Ok(Err(speedtest::Failure::Retry(text))) => {
+                        if fatal.is_none() {
+                            stop.store(true, Ordering::SeqCst);
+                            failure.get_or_insert(text);
+                        }
+                    }
+                    Ok(Err(speedtest::Failure::Fatal(text))) => {
+                        stop.store(true, Ordering::SeqCst);
+                        fatal.get_or_insert(text);
+                    }
+                    Err(error) => {
+                        stop.store(true, Ordering::SeqCst);
+                        fatal.get_or_insert_with(|| format!("поток замера прервался: {error}"));
+                    }
                 },
                 None => break,
             },
             _ = tick.tick() => {
+                if job_stop.load(Ordering::SeqCst) {
+                    stop.store(true, Ordering::SeqCst);
+                }
                 shared.speedtest_step(index, speedtest::percent(done.load(Ordering::Relaxed), total));
             }
         }
+    }
+    if let Some(text) = fatal {
+        bail!("{text}");
+    }
+    if job_stop.load(Ordering::SeqCst) {
+        bail!("тест отменён");
     }
     if let Some(text) = failure {
         return Ok(Attempt::Retry(text));
@@ -286,9 +360,17 @@ async fn attempt(
 }
 
 /// Ждёт, пока xray применит узел: иначе замер пошёл бы через прежний узел.
-async fn wait_applied(shared: &Shared, tag: &str, timeout: Duration) -> Result<()> {
+async fn wait_applied(
+    shared: &Shared,
+    tag: &str,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while shared.xray_pin().as_deref() != Some(tag) {
+        if stop.load(Ordering::SeqCst) {
+            bail!("тест отменён");
+        }
         if Instant::now() >= deadline {
             bail!(
                 "xray не применил узел за {} с: см. raycat status",
@@ -674,5 +756,124 @@ mod tests {
         assert_eq!(streams_text(1), "1 поток");
         assert_eq!(streams_text(3), "3 потока");
         assert_eq!(streams_text(8), "8 потоков");
+    }
+    #[test]
+    fn the_stop_guard_sets_stop_on_drop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = StopOnDrop(Arc::clone(&stop));
+            assert!(!stop.load(Ordering::SeqCst));
+        }
+        assert!(stop.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_fatal_stream_sets_stop_and_drains_the_other_streams() {
+        let (shared, _commands) = Shared::new(status());
+        assert!(shared.begin_speedtest(1));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut first = true;
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                read_head(&mut sock);
+                let _ = sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                let _ = read_head(&mut sock);
+                if first {
+                    first = false;
+                    let _ =
+                        sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    // Второй поток ждёт, пока Fatal первого выставит stop, и только
+                    // потом присылает данные — fetch должен их отвергнуть.
+                    thread::sleep(Duration::from_millis(100));
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n");
+                    let _ = sock.write_all(&vec![b'x'; 128 * 1024]);
+                }
+            }
+        });
+        let proxy = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = Arc::new(Client {
+            proxy: Some(proxy),
+            total_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(5),
+            ..Client::default()
+        });
+        let job_stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = attempt(
+            &shared,
+            &client,
+            &custom("http://203.0.113.7:8080/file"),
+            1,
+            2,
+            1_000_000,
+            &job_stop,
+        )
+        .await;
+        let error = match result {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("ожидалась Fatal-ошибка"),
+        };
+        assert!(error.contains("400"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
+        shared.end_speedtest();
+    }
+    #[tokio::test]
+    async fn cancelling_a_running_measure_stops_streams_and_restores_the_pin() {
+        let (shared, mut commands) = Shared::new(status());
+        shared.set_xray_pin(Some("node-001-main".to_owned()));
+        assert!(shared.begin_speedtest(1));
+        let port = fake_proxy(&[("/stall", Served::Stall(1000))]);
+        let previous = Some(PinTarget {
+            subscription: "main".to_owned(),
+            node: "NL-2".to_owned(),
+        });
+        let (reply, answer) = oneshot::channel();
+        tokio::spawn(run(Job {
+            shared: Arc::clone(&shared),
+            inbound: SpeedtestInbound {
+                port,
+                ..speedtest::test_inbound()
+            },
+            request: SpeedtestRequest {
+                node: None,
+                size: 1_000_000,
+                streams: Some(1),
+                url: Some("http://203.0.113.7:8080/stall".to_owned()),
+            },
+            addresses: vec![custom("http://203.0.113.7:8080/stall")],
+            target: target(),
+            previous: previous.clone(),
+            reply,
+            apply_timeout: Duration::from_secs(5),
+            measure_limit: Duration::from_secs(5),
+            cancel: shared.speedtest_cancel_handle().unwrap_or_default(),
+        }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = Instant::now();
+        assert!(shared.cancel_speedtest());
+        let Some(Command::SpeedtestRestore { pin, ack }) = commands.recv().await else {
+            panic!("закрепление не возвращено");
+        };
+        assert_eq!(pin, previous);
+        let _ = ack.send(());
+        let refusal = answer.await.unwrap().unwrap_err();
+        assert!(
+            matches!(refusal, Refusal::Unavailable(ref text) if text.contains("отменён")),
+            "{refusal:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "отмена ждала слишком долго: {:?}",
+            started.elapsed()
+        );
+        assert!(shared.speedtest_progress().is_none());
     }
 }

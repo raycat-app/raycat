@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use raycat_config::edit::{self, Change, Target};
 use raycat_config::{Config, Env, LogLevel, Mode, Subscription, format_duration};
@@ -17,11 +18,13 @@ use toml_edit::Value;
 
 use super::{Daemon, Sub, stored_pin};
 use crate::api::Refusal;
-use crate::log;
+use crate::log::{self, warn};
 use crate::paths;
 use crate::plan;
+use crate::schedule;
 use crate::selection;
 use crate::updater::Source;
+use crate::util::now_unix;
 
 /// Что `PATCH /v1/settings` умеет менять: таблица и ключ.
 const EDITABLE: &[(&str, &str)] = &[
@@ -335,8 +338,36 @@ impl Daemon {
                 restart_required,
             });
         }
-        let rules = plan::gateway_rules(&effective)
-            .map_err(|error| Refusal::Invalid(format!("{error:#}")))?;
+        // Предыдущая проверка guard может менять правила LAN и держит очередь netfilter:
+        // забираем её результат до расчёта и замены правил.
+        self.finish_guard().await;
+        let previous_config = self.config.clone();
+        // Если секция [lan] не менялась, уже определённая сеть переиспользуется без
+        // новых `ip`/`/proc` запросов. Иначе расчёт уходит в blocking-задачу с общим
+        // дедлайном netfilter, а не выполняется синхронно в потоке рантайма.
+        let reuse_rules = effective.lan == self.config.lan
+            && match effective.mode {
+                Mode::Proxy { .. } | Mode::Gateway { lan: false, .. } => true,
+                Mode::Gateway { lan: true, .. } => self
+                    .gateway
+                    .as_ref()
+                    .and_then(|rules| rules.lan.as_ref())
+                    .is_some(),
+            };
+        let rules = if reuse_rules {
+            plan::gateway_rules_reusing(&effective, self.gateway.as_ref())
+                .map_err(|error| Refusal::Invalid(format!("{error:#}")))?
+        } else {
+            let config = effective.clone();
+            self.netfilter
+                .run(
+                    "расчёт правил перехвата",
+                    super::NETFILTER_TIMEOUT,
+                    move |deadline| plan::gateway_rules_until(&config, deadline),
+                )
+                .await
+                .map_err(|error| Refusal::Invalid(format!("{error:#}")))?
+        };
         // Источники собираются по имени подписки: позиция в `self.subs` здесь ещё старая.
         let mut sources: Vec<(String, Arc<Source>)> = Vec::new();
         for sub in &self.subs {
@@ -362,10 +393,11 @@ impl Daemon {
                     return Err(Refusal::Unavailable(text.to_owned()));
                 }
             }
-            let changed = match (&self.gateway, &rules) {
-                (Some(old), Some(new)) => super::replace_gateway(old, new).await,
-                (None, Some(new)) => super::install_gateway(new).await,
-                (Some(old), None) => super::remove_gateway(old).await,
+            let previous = self.gateway.clone();
+            let changed = match (previous.as_ref(), &rules) {
+                (Some(old), Some(new)) => self.replace_gateway(old, new).await,
+                (None, Some(new)) => self.install_gateway(new).await,
+                (Some(old), None) => self.remove_gateway(old).await,
                 (None, None) => Ok(()),
             };
             changed.map_err(|error| Refusal::Unavailable(format!("{error:#}")))?;
@@ -382,17 +414,71 @@ impl Daemon {
             log::init(effective.log.level.into());
         }
         let pin = stored_pin(&self.store, &effective);
-        self.selector
-            .set_settings(selection::settings(&effective, pin));
+        let mut selection_settings = selection::settings(&effective, pin);
+        if self.speedtest_active {
+            // Временное закрепление теста скорости не должно перетираться
+            // закреплением из файла/настроек до его завершения.
+            selection_settings
+                .pin
+                .clone_from(&self.selector.settings().pin);
+        }
+        self.selector.set_settings(selection_settings);
         self.next_select = Instant::now();
+        self.reschedule_subscriptions(&previous_config, &effective);
         self.config = effective;
-        let before = self.applied.clone();
-        self.reconcile();
+        let xray_restart = self.reconcile()?;
         Ok(Reloaded {
             changed: true,
-            xray_restart: self.applied != before,
+            xray_restart,
             restart_required,
         })
+    }
+
+    /// Пересчитывает сроки подписок после смены `update_interval`. Запрос в полёте
+    /// помечается новым поколением: его `finished` посчитает срок уже по новому
+    /// интервалу и не перетрёт расписание старым `next_in`.
+    fn reschedule_subscriptions(&mut self, old: &Config, new: &Config) {
+        let now = Instant::now();
+        let now_unix = now_unix();
+        for sub in &mut self.subs {
+            let name = sub.source.name();
+            let Some(before) = old
+                .subscriptions
+                .iter()
+                .find(|subscription| subscription.name == name)
+            else {
+                continue;
+            };
+            let Some(after) = new
+                .subscriptions
+                .iter()
+                .find(|subscription| subscription.name == name)
+            else {
+                continue;
+            };
+            if before.update_interval == after.update_interval {
+                continue;
+            }
+            sub.interval_epoch = sub.interval_epoch.saturating_add(1);
+            if sub.in_flight {
+                continue;
+            }
+            let Some(updated_at) = sub.updated_at else {
+                continue;
+            };
+            if sub.failures > 0 {
+                // Пауза повтора после сбоя связи не привязана к обычному интервалу.
+                continue;
+            }
+            let delay = schedule::interval(after.update_interval, sub.provider_interval);
+            let next = updated_at.saturating_add(delay.as_secs());
+            let wait = Duration::from_secs(next.saturating_sub(now_unix));
+            sub.due = Some(now + wait);
+            sub.next_update = Some(next);
+            if let Err(error) = self.store.update_next_update(name, next) {
+                warn!("подписка «{name}»: не удалось сохранить новое расписание: {error:#}");
+            }
+        }
     }
 
     /// `POST /v1/reload`: перечитывает файл. Битый файл — ошибка, демон остаётся на старом

@@ -266,16 +266,21 @@ pub(crate) fn fetch(
     let mut first = None;
     let mut last = started;
     let mut bytes = 0;
-    let outcome = client.stream(url, &request, &mut |piece| {
-        let now = Instant::now();
-        first.get_or_insert(now);
-        last = now;
-        let room = share.saturating_sub(bytes);
-        let take = u64::try_from(piece.len()).unwrap_or(u64::MAX).min(room);
-        bytes += take;
-        done.fetch_add(take, Ordering::Relaxed);
-        bytes < share && !stop.load(Ordering::Relaxed)
-    });
+    let outcome = client.stream_with_stop(
+        url,
+        &request,
+        &mut |piece| {
+            let now = Instant::now();
+            first.get_or_insert(now);
+            last = now;
+            let room = share.saturating_sub(bytes);
+            let take = u64::try_from(piece.len()).unwrap_or(u64::MAX).min(room);
+            bytes += take;
+            done.fetch_add(take, Ordering::Relaxed);
+            bytes < share && !stop.load(Ordering::Relaxed)
+        },
+        stop,
+    );
     let response = match outcome {
         Ok(response) => Some(response),
         // Обрыв или истёкший срок: объём, который уже пришёл, остаётся в замере.
