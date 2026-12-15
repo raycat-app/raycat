@@ -608,9 +608,11 @@ fn rename_atomic(from: &Path, to: &Path) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "путь содержит NUL"))?;
     let to = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "путь содержит NUL"))?;
-    // SAFETY: обе строки — валидные NUL-терминированные пути.
+    // SAFETY: обе строки — валидные NUL-терминированные пути. Прямой syscall, а не
+    // libc::renameat2: у musl нет обёртки с таким именем, символ не линкуется.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,

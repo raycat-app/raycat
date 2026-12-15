@@ -206,12 +206,12 @@ mod tests {
     fn lowercase_query_parameters_and_percent_encoded_secrets_are_redacted() {
         let urls = [
             "https://sub.example.com/api/sub/abcd?token=abcdefghijklmnop",
-            "https://sub.example.com/api/sub/abcd?Token=SuperSecretValue&access=short",
+            "https://sub.example.com/api/sub/abcd?Token=SuperSecret1234&access=short",
         ];
         assert_eq!(redact_in("token: abcdefghijklmnop", &urls), "token: …mnop");
         assert_eq!(
-            redact_in("Token=SuperSecretValue access=short", &urls),
-            "Token=…alue access=…hort"
+            redact_in("Token=SuperSecret1234 access=short", &urls),
+            "Token=…1234 access=…hort"
         );
         let encoded = "https://sub.example.com/api/sub/abcd?token=ab%63d%65fghijk";
         assert_eq!(
