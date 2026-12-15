@@ -5,7 +5,9 @@
 //! нужно, и он спрашивает upstream-серверы сам, через помеченные сокеты: обычный DNS,
 //! записи A и AAAA, UDP с повтором по TCP для усечённых ответов. Имена без точки
 //! (контейнеры, сервисы compose) остаются системному резолверу: Docker отвечает на них
-//! сам, никого снаружи не спрашивая.
+//! сам, никого снаружи не спрашивая. Локальные записи `/etc/hosts` (в том числе имена
+//! с точкой) проверяются до внешнего DNS: они не требуют сети и не должны теряться
+//! из-за kill switch.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -18,7 +20,8 @@ use crate::client::remaining;
 use crate::socket;
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
-const HOSTS: &str = "/etc/hosts";
+const HOSTS_FILE: &str = "/etc/hosts";
+const MAX_HOSTS_BYTES: u64 = 1024 * 1024;
 /// Явный список DNS-серверов: заменяет `/etc/resolv.conf` для служебных запросов.
 const DNS_ENV: &str = "RAYCAT_DNS";
 /// Используется, если в настройках резолвера нет ни одного доступного отсюда сервера.
@@ -31,28 +34,11 @@ const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 const MAX_TCP_ANSWER: usize = 64 * 1024;
 
-/// Нужно ли искать `host` в обход системного резолвера. Имена из `/etc/hosts`
-/// (например, локальная панель `panel.lan`) остаются системному резолверу: glibc
-/// отвечает на них из файла, не отправляя DNS-запрос наружу.
+/// Нужно ли искать `host` в обход системного резолвера. Имена без точки (контейнеры,
+/// сервисы compose) остаются системному резолверу: Docker отвечает на них сам.
+/// Локальные записи `/etc/hosts` проверяются внутри [`resolve`] до внешнего DNS.
 pub(crate) fn needs_marked_lookup(host: &str) -> bool {
-    if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    let hosts = std::fs::read_to_string(HOSTS).unwrap_or_default();
-    !hosts_has_name(&hosts, host)
-}
-
-fn hosts_has_name(hosts: &str, host: &str) -> bool {
-    let target = host.trim_end_matches('.');
-    hosts.lines().any(|line| {
-        let line = line.split('#').next().unwrap_or("");
-        let mut fields = line.split_whitespace();
-        let Some(address) = fields.next() else {
-            return false;
-        };
-        address.parse::<IpAddr>().is_ok()
-            && fields.any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(target))
-    })
+    host.contains('.') && host.parse::<IpAddr>().is_err()
 }
 
 /// Адреса `host`, полученные от upstream-серверов через сокеты с меткой `mark`:
@@ -63,6 +49,53 @@ pub(crate) fn resolve(
     mark: u32,
     deadline: Instant,
 ) -> Result<Vec<SocketAddr>> {
+    let hosts = read_hosts();
+    resolve_with_hosts(host, port, mark, deadline, &hosts)
+}
+
+fn read_hosts() -> String {
+    let mut text = String::new();
+    if let Ok(file) = std::fs::File::open(HOSTS_FILE) {
+        let _ = file.take(MAX_HOSTS_BYTES).read_to_string(&mut text);
+    }
+    text
+}
+
+/// Записи `/etc/hosts` для `host`: адреса с портом. Сравнение имён без учёта регистра
+/// и конечной точки; закомментированные строки и мусор пропускаются.
+fn hosts_lookup(text: &str, host: &str, port: u16) -> Vec<SocketAddr> {
+    let wanted = host.trim_end_matches('.');
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut tokens = line.split_whitespace();
+        let Some(address) = tokens.next() else {
+            continue;
+        };
+        let Ok(ip) = address.parse::<IpAddr>() else {
+            continue;
+        };
+        if tokens.any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(wanted)) {
+            found.push(SocketAddr::new(ip, port));
+        }
+    }
+    found
+}
+
+fn resolve_with_hosts(
+    host: &str,
+    port: u16,
+    mark: u32,
+    deadline: Instant,
+    hosts: &str,
+) -> Result<Vec<SocketAddr>> {
+    let local = hosts_lookup(hosts, host, port);
+    if !local.is_empty() {
+        return Ok(local);
+    }
     let text = std::fs::read_to_string(RESOLV_CONF).unwrap_or_default();
     let explicit = std::env::var(DNS_ENV).ok();
     let selected = select_upstreams(&text, explicit.as_deref())?;
@@ -454,16 +487,33 @@ mod tests {
     }
 
     #[test]
-    fn etc_hosts_names_are_left_to_the_system_resolver() {
-        let text = "127.0.0.1 localhost\n\
-                    192.168.0.10 panel.lan panel  # локальная панель\n\
-                    2001:db8::10 v6.example.net.\n\
-                    not-an-address fake.example.com";
-        assert!(hosts_has_name(text, "panel.lan"));
-        assert!(hosts_has_name(text, "PANEL"));
-        assert!(hosts_has_name(text, "v6.example.net"));
-        assert!(!hosts_has_name(text, "fake.example.com"));
-        assert!(!hosts_has_name(text, "other.example.com"));
+    fn hosts_file_answers_dotted_names_before_external_dns() {
+        let hosts = "127.0.0.1 localhost\n192.168.10.5 db.internal db # service\n::1 v6.internal\n";
+        let expected = vec![SocketAddr::from(([192, 168, 10, 5], 5432))];
+        assert_eq!(hosts_lookup(hosts, "db.internal", 5432), expected);
+        assert_eq!(hosts_lookup(hosts, "DB.INTERNAL.", 5432), expected);
+        assert_eq!(
+            hosts_lookup(hosts, "v6.internal", 443),
+            vec![SocketAddr::new(IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]), 443)]
+        );
+        assert_eq!(
+            hosts_lookup(hosts, "other.internal", 80),
+            Vec::<SocketAddr>::new()
+        );
+        assert_eq!(
+            hosts_lookup("not-an-ip host.internal", "host.internal", 80),
+            Vec::<SocketAddr>::new()
+        );
+
+        let resolved = resolve_with_hosts(
+            "db.internal",
+            5432,
+            0x1111,
+            Instant::now() + Duration::from_secs(1),
+            hosts,
+        )
+        .unwrap();
+        assert_eq!(resolved, expected);
     }
 
     #[test]

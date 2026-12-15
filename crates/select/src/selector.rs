@@ -110,6 +110,7 @@ impl Selector {
 
     pub fn snapshot(&self, now: Duration) -> Snapshot {
         let pin = self.settings.pin.as_ref();
+        let pinned_index = pin.and_then(|pin| self.pin_index(pin));
         let nodes = self
             .nodes
             .iter()
@@ -133,9 +134,7 @@ impl Selector {
                     alive_for_secs: self.alive_for(index, now).map(|age| age.as_secs()),
                     last_error: state.last_error.clone(),
                     selected: self.current == Some(index),
-                    pinned: pin.is_some_and(|pin| {
-                        pin.subscription == candidate.subscription && pin.node == candidate.name
-                    }),
+                    pinned: pinned_index == Some(index),
                 }
             })
             .collect();
@@ -165,12 +164,24 @@ impl Selector {
         }
     }
 
+    /// Позиция закреплённого узла. Сначала сравнивается стабильный id (у одноимённых
+    /// узлов это «подписка/имя (2)»), затем — прежняя пара подписка/имя.
+    fn pin_index(&self, pin: &PinTarget) -> Option<usize> {
+        let id = format!("{}/{}", pin.subscription, pin.node);
+        self.nodes
+            .iter()
+            .position(|node| node.candidate.id == id)
+            .or_else(|| {
+                self.nodes.iter().position(|node| {
+                    node.candidate.subscription == pin.subscription
+                        && node.candidate.name == pin.node
+                })
+            })
+    }
+
     fn pin_lookup(&self) -> Option<Result<usize, Warning>> {
         let pin = self.settings.pin.as_ref()?;
-        let found = self.nodes.iter().position(|node| {
-            node.candidate.subscription == pin.subscription && node.candidate.name == pin.node
-        });
-        Some(found.ok_or_else(|| Warning::PinNotFound {
+        Some(self.pin_index(pin).ok_or_else(|| Warning::PinNotFound {
             subscription: pin.subscription.clone(),
             node: pin.node.clone(),
         }))

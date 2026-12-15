@@ -253,10 +253,25 @@ impl Source {
 
     /// Когда обновлять подписку после рестарта демона: кэшированный срок, но не раньше
     /// текущего момента, плюс разброс. `None` — по подписке ещё ничего не известно.
+    /// Будущий срок из файла состояния принимается только при годном кэше ответа:
+    /// иначе тело подписки потеряно или повреждено, и ждать его следующего срока нельзя.
     pub(crate) fn resume(&self, store: &Store, now: u64) -> Option<Resume> {
         let (state, _) = self.load(store);
         if state.fetched_at == 0 && state.next_update == 0 && state.failures == 0 {
             return None;
+        }
+        let cached = self.cached(store).is_some();
+        // Сбой без кэша — это ожидание повтора с нарастающей паузой; оно не связано
+        // с потерянным телом ответа и сохраняется. Признак прошлого рабочего ответа
+        // (fetched_at > 0) без годного тела сбрасывает срок и просит обновление сразу.
+        let keep_schedule = cached || (state.fetched_at == 0 && state.failures > 0);
+        if !keep_schedule {
+            return Some(Resume {
+                due_in: Duration::ZERO,
+                failures: state.failures,
+                last_error: state.last_error,
+                next_update: 0,
+            });
         }
         let wait = state.next_update.max(now).saturating_sub(now);
         let jitter = fnv1a(self.name().as_bytes()) % RESUME_JITTER;
@@ -601,6 +616,25 @@ pub(crate) struct Refresh {
     pub(crate) next_in: Duration,
     /// Сведения из ответа-заглушки; только при [`Outcome::Rejected`].
     pub(crate) stub: Option<Stub>,
+}
+
+impl Refresh {
+    /// Срок до следующего обновления по новому `update_interval`, если он сменился,
+    /// пока запрос был в полёте. Для сбоя связи сохраняется пауза повтора.
+    pub(crate) fn next_in_for(&self, update_interval: Option<Duration>) -> Duration {
+        match &self.outcome {
+            Outcome::Applied(analysis) => interval(update_interval, analysis.info.update_interval),
+            Outcome::Rejected(_) => {
+                let provider = self
+                    .stub
+                    .as_ref()
+                    .and_then(|stub| stub.info.update_interval);
+                let regular = interval(update_interval, provider);
+                rejected_delay(regular, None)
+            }
+            Outcome::Failed(_) => self.next_in,
+        }
+    }
 }
 
 /// Ответ провайдера, который нельзя применить, но в котором есть сведения: срок, название,
@@ -1402,6 +1436,39 @@ mod tests {
         let temp = TempDir::new("resume-empty");
         let store = store(&temp);
         assert!(source.resume(&store, 1_000).is_none());
+    }
+
+    #[test]
+    fn a_future_schedule_without_a_usable_body_resumes_immediately() {
+        let panel = FakePanel::start(|_| http_response("200 OK", &[], LINKS));
+        let (_, source) = source_for(&panel.url("/sub/token1234"));
+        let temp = TempDir::new("resume-broken-body");
+        let store = store(&temp);
+        refresh(&source, &store, 0, 1_000);
+        let (mut state, _) = store.load("тест");
+        assert!(state.next_update > 2_000);
+        state.failures = 2;
+        state.last_error = Some("сбой".to_owned());
+        store.save_state("тест", &state).unwrap();
+
+        let body_path = temp
+            .path()
+            .join("subscriptions")
+            .join(crate::store::tests_key("тест"))
+            .join("body");
+        std::fs::remove_file(&body_path).unwrap();
+        let missing = source.resume(&store, 2_000).unwrap();
+        assert_eq!(missing.due_in, Duration::ZERO);
+        assert_eq!(missing.next_update, 0);
+        assert_eq!(missing.failures, 2);
+        assert_eq!(missing.last_error.as_deref(), Some("сбой"));
+
+        std::fs::write(&body_path, "не ссылка").unwrap();
+        let broken = source.resume(&store, 2_000).unwrap();
+        assert_eq!(broken.due_in, Duration::ZERO);
+        assert_eq!(broken.next_update, 0);
+        assert_eq!(broken.failures, 2);
+        assert_eq!(broken.last_error.as_deref(), Some("сбой"));
     }
 
     #[test]

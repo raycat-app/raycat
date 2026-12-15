@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use raycat_config::{Config, Mode, ProxyAuth, Subscription};
@@ -14,13 +15,20 @@ use crate::util::fnv1a;
 /// Правила перехвата для режима шлюза; `None` в режиме прокси. Для шлюза локальной
 /// сети здесь определяются интерфейс и подсети, которых нет в настройках.
 pub(crate) fn gateway_rules(config: &Config) -> Result<Option<Rules>> {
+    gateway_rules_until(config, Instant::now() + std::time::Duration::from_secs(30))
+}
+
+/// [`gateway_rules`] с общим дедлайном операции: автоопределение локальной сети
+/// запускает `ip` и не должно пережить этот срок.
+pub(crate) fn gateway_rules_until(config: &Config, deadline: Instant) -> Result<Option<Rules>> {
     match config.mode {
         Mode::Proxy { .. } => Ok(None),
         Mode::Gateway { kill_switch, lan } => {
             let lan = if lan {
-                let lan = raycat_netfilter::resolve_lan(
+                let lan = raycat_netfilter::resolve_lan_until(
                     config.lan.interface.as_deref(),
                     &config.lan.subnets,
+                    deadline,
                 )
                 .context("не удалось определить сеть устройств шлюза")?;
                 Some(lan)
@@ -36,6 +44,30 @@ pub(crate) fn gateway_rules(config: &Config) -> Result<Option<Rules>> {
             Ok(Some(rules))
         }
     }
+}
+
+/// Правила шлюза, когда секция `[lan]` не менялась: уже определённая сеть берётся
+/// из прежних правил, без новых `ip`-запросов и чтения `/proc/net/*`.
+pub(crate) fn gateway_rules_reusing(
+    config: &Config,
+    previous: Option<&Rules>,
+) -> anyhow::Result<Option<Rules>> {
+    let Mode::Gateway { kill_switch, lan } = config.mode else {
+        return Ok(None);
+    };
+    let lan = if lan {
+        let lan = previous
+            .and_then(|rules| rules.lan.clone())
+            .context("не удалось переиспользовать правила локальной сети")?;
+        Some(lan)
+    } else {
+        None
+    };
+    Ok(Some(Rules {
+        kill_switch,
+        lan,
+        ..Rules::default()
+    }))
 }
 
 /// Режим для строки лога и вывода `check`.
@@ -623,6 +655,35 @@ mod tests {
 
         let off = config("type = \"gateway\"\nkill_switch = false", "");
         assert!(!gateway_rules(&off).unwrap().unwrap().kill_switch);
+    }
+
+    #[test]
+    fn unchanged_lan_configuration_reuses_previous_rules() {
+        let gateway = config("type = \"gateway\"\nlan = true", "");
+        let previous = Rules {
+            kill_switch: true,
+            lan: Some(Lan {
+                interface: "eth0".to_owned(),
+                subnets: vec!["10.77.0.0/24".parse().unwrap()],
+            }),
+            ..Rules::default()
+        };
+        let reused = gateway_rules_reusing(&gateway, Some(&previous))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.lan, previous.lan);
+        assert!(reused.kill_switch);
+
+        let off = config("type = \"gateway\"\nlan = true\nkill_switch = false", "");
+        let changed_switch = gateway_rules_reusing(&off, Some(&previous))
+            .unwrap()
+            .unwrap();
+        assert!(!changed_switch.kill_switch);
+        assert_eq!(changed_switch.lan, previous.lan);
+        assert!(gateway_rules_reusing(&off, None).is_err());
+
+        let proxy = config("type = \"proxy\"\nlisten = \"127.0.0.1:7891\"", "");
+        assert_eq!(gateway_rules_reusing(&proxy, None).unwrap(), None);
     }
 
     #[test]

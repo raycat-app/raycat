@@ -15,10 +15,9 @@ use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use raycat_config::{Config, Mode, ProxyAuth, Subscription};
 use raycat_netfilter::{NetfilterLock, Rules};
 use raycat_proto::{
@@ -151,7 +150,7 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
     // Правила ставятся до запуска xray, а при сбое подписки они остаются: это kill switch.
     let install = daemon.gateway.clone();
     if let Some(rules) = install
-        && let Err(error) = install_gateway(&rules).await
+        && let Err(error) = daemon.install_gateway(&rules).await
     {
         shutdown(server, &mut daemon).await;
         return Err(error);
@@ -233,69 +232,115 @@ async fn stop_startup(
 async fn shutdown(server: tokio::task::JoinHandle<io::Result<()>>, daemon: &mut Daemon) {
     server.abort();
     daemon.process.stop().await;
+    // Не снимаем правила, пока предыдущая проверка guard или иначе истёкшая
+    // операция ещё держит очередь netfilter.
+    daemon.finish_guard().await;
+    daemon.netfilter.wait_idle().await;
     let rules = daemon.gateway.clone();
     if let Some(rules) = rules
-        && let Err(error) = remove_gateway(&rules).await
+        && let Err(error) = daemon.remove_gateway(&rules).await
     {
         error!("{error:#}");
     }
 }
 
-/// Снимает признак занятости guard и при панике blocking-задачи, чтобы проверки
-/// не остановились навсегда.
-struct GuardBusy(Arc<AtomicBool>);
+/// Сериализует все операции с netfilter (`install`/`replace`/`remove`/`guard`/
+/// `refresh_lan`): замок переносится в blocking-задачу и держится до её конца, даже
+/// если вызывающий уже перестал ждать. Поэтому следующая операция не начнётся, пока
+/// предыдущая tracking-задача жива.
+#[derive(Clone)]
+struct Netfilter {
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
 
-impl Drop for GuardBusy {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+impl Netfilter {
+    fn new() -> Self {
+        Self {
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Дедлайн для команд внутри задачи: чуть раньше общего, чтобы задача успела
+    /// вернуть результат до внешнего таймаута.
+    fn job_deadline(deadline: tokio::time::Instant) -> std::time::Instant {
+        deadline
+            .into_std()
+            .checked_sub(NETFILTER_GRACE)
+            .unwrap_or_else(std::time::Instant::now)
+    }
+
+    async fn run<T, F>(&self, what: &str, timeout: Duration, job: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(std::time::Instant) -> Result<T> + Send + 'static,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let Ok(permit) = tokio::time::timeout_at(deadline, self.gate.clone().lock_owned()).await
+        else {
+            bail!(
+                "{what}: не дождалась предыдущей операции netfilter за {} с",
+                timeout.as_secs()
+            );
+        };
+        let job_deadline = Self::job_deadline(deadline);
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job(job_deadline)
+        });
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(anyhow!("{what}: задача не выполнена: {error}")),
+            Err(_) => Err(anyhow!("{what}: не уложилась в {} с", timeout.as_secs())),
+        }
+    }
+
+    /// Ждёт, пока все предыдущие операции освободят очередь. Нужно на остановке:
+    /// даже задача, чей срок ожидания истёк, должна завершиться до снятия правил,
+    /// иначе shutdown завершился бы при живой tracking-задаче.
+    async fn wait_idle(&self) {
+        let _permit = self.gate.lock().await;
     }
 }
 
-/// Запускает `nft`/`ip` вне потока рантайма и не ждёт дольше [`NETFILTER_TIMEOUT`].
-/// Зависший `spawn_blocking` нельзя прервать, но демон перестаёт его ждать.
-async fn netfilter_task<T, F>(what: &str, job: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T> + Send + 'static,
-{
-    match tokio::time::timeout(NETFILTER_TIMEOUT, tokio::task::spawn_blocking(job)).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => Err(anyhow!("{what}: задача не выполнена: {error}")),
-        Err(_) => Err(anyhow!(
-            "{what}: не уложилась в {} с",
-            NETFILTER_TIMEOUT.as_secs()
-        )),
-    }
-}
+const NETFILTER_GRACE: Duration = Duration::from_secs(1);
 
 fn lock_netfilter() -> Result<NetfilterLock> {
     NetfilterLock::acquire().context("не удалось получить блокировку правил перехвата")
 }
 
-async fn install_gateway(rules: &Rules) -> Result<()> {
-    let rules = rules.clone();
-    netfilter_task(
-        "установка правил перехвата",
-        move || gateway::install(&rules),
-    )
-    .await
-}
+impl Daemon {
+    async fn install_gateway(&mut self, rules: &Rules) -> Result<()> {
+        let rules = rules.clone();
+        self.netfilter
+            .run(
+                "установка правил перехвата",
+                NETFILTER_TIMEOUT,
+                move |deadline| gateway::install(&rules, deadline),
+            )
+            .await
+    }
 
-async fn replace_gateway(old: &Rules, new: &Rules) -> Result<()> {
-    let (old, new) = (old.clone(), new.clone());
-    netfilter_task("замена правил перехвата", move || {
-        gateway::replace(&old, &new)
-    })
-    .await
-}
+    async fn replace_gateway(&mut self, old: &Rules, new: &Rules) -> Result<()> {
+        let (old, new) = (old.clone(), new.clone());
+        self.netfilter
+            .run(
+                "замена правил перехвата",
+                NETFILTER_TIMEOUT,
+                move |deadline| gateway::replace(&old, &new, deadline),
+            )
+            .await
+    }
 
-async fn remove_gateway(rules: &Rules) -> Result<()> {
-    let rules = rules.clone();
-    netfilter_task("снятие правил перехвата", move || {
-        gateway::remove(&rules);
-        Ok(())
-    })
-    .await
+    async fn remove_gateway(&mut self, rules: &Rules) -> Result<()> {
+        let rules = rules.clone();
+        self.netfilter
+            .run(
+                "снятие правил перехвата",
+                NETFILTER_TIMEOUT,
+                move |deadline| gateway::remove(&rules, deadline),
+            )
+            .await
+    }
 }
 
 async fn wait_until(at: Option<Instant>) {
@@ -338,6 +383,12 @@ struct Sub {
     /// Последний ответ провайдера — заглушка (срок вышел, подписка не найдена, лимит
     /// устройств): `Some(true)` — лимит устройств. Сбрасывается любым другим исходом.
     stub: Option<bool>,
+    /// `profile-update-interval` последнего ответа: нужен при смене `update_interval`.
+    provider_interval: Option<Duration>,
+    /// Поколение расписания: растёт при смене `update_interval` через reload.
+    interval_epoch: u64,
+    /// Поколение, с которым был запущен текущий запрос обновления.
+    refresh_epoch: u64,
 }
 
 /// Запрос `POST /v1/update`, ждущий результата обновления подписок.
@@ -389,8 +440,11 @@ struct Daemon {
     next_guard: Instant,
     /// Когда в следующий раз пересчитать автоматическую локальную сеть.
     next_lan_check: Instant,
-    /// Проверка правил уже идёт в blocking-задаче: вторую не запускаем.
-    guard_busy: Arc<AtomicBool>,
+    /// Очередь всех мутаций netfilter.
+    netfilter: Netfilter,
+    /// Tracking-задача проверки правил: результат забирается, даже если первый срок
+    /// ожидания истёк; пока она жива, новую проверку и мутации не начинаем.
+    guard_task: Option<tokio::task::JoinHandle<(Latch, Rules, Option<String>)>>,
     shared: Arc<Shared>,
     selector: Selector,
     /// Тег, закреплённый сейчас в балансировщике xray; `None` после его запуска.
@@ -470,6 +524,9 @@ impl Daemon {
                         .filter(|&at| at > 0),
                     last_error: resume.and_then(|resume| resume.last_error),
                     stub: None,
+                    provider_interval: None,
+                    interval_epoch: 0,
+                    refresh_epoch: 0,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -501,7 +558,8 @@ impl Daemon {
             rules_refusal: None,
             next_guard: now + gateway::GUARD_INTERVAL,
             next_lan_check: now + gateway::LAN_REFRESH_INTERVAL,
-            guard_busy: Arc::new(AtomicBool::new(false)),
+            netfilter: Netfilter::new(),
+            guard_task: None,
             shared,
             selector,
             pinned_in_xray: None,
@@ -541,6 +599,7 @@ impl Daemon {
                 sub.nodes = cached.nodes;
                 sub.title = cached.info.title;
                 sub.usage = cached.info.usage;
+                sub.provider_interval = cached.info.update_interval;
                 sub.routing = cached.info.routing;
                 sub.updated_at = Some(cached.fetched_at);
             } else {
@@ -548,7 +607,7 @@ impl Daemon {
             }
         }
         if self.subs.iter().any(|sub| !sub.nodes.is_empty()) {
-            self.reconcile();
+            let _ = self.reconcile();
         } else {
             self.gather_until = Some(Instant::now() + STARTUP_WAIT);
         }
@@ -556,12 +615,13 @@ impl Daemon {
 
     fn finish_gathering(&mut self) {
         self.gather_until = None;
-        self.reconcile();
+        let _ = self.reconcile();
     }
 
     /// Собирает конфиг из текущих узлов; если он изменился, записывает его и
-    /// планирует перезапуск xray.
-    fn reconcile(&mut self) {
+    /// планирует перезапуск xray. Список кандидатов выбора обновляется и тогда,
+    /// когда JSON конфига не изменился: от этого зависит ранг по `priority`.
+    fn reconcile(&mut self) -> Result<bool, Refusal> {
         let inputs: Vec<(&Subscription, &[Node], Option<&Routing>)> = self
             .subs
             .iter()
@@ -584,7 +644,13 @@ impl Daemon {
             Err(error) => {
                 let text = format!("конфиг xray не собран: {error:#}");
                 log::write(self.plan_problem.level(&text), format_args!("{text}"));
-                return;
+                // Пока рабочего конфига ещё не было, применять нечего: перечитывание
+                // остальных ключей не должно падать из-за пустых подписок. Если же
+                // старый xray работает, новый конфиг не собран — это ошибка, а не 200 OK.
+                if self.applied.is_some() {
+                    return Err(Refusal::Invalid(text));
+                }
+                return Ok(false);
             }
         };
         self.plan_problem.clear();
@@ -605,46 +671,50 @@ impl Daemon {
                 warn!("{message}");
             }
         }
-        if self.applied.as_deref() == Some(plan.json.as_slice()) {
-            return;
-        }
-        if let Err(error) = self.store.write_file(XRAY_CONFIG, &plan.json) {
-            error!("{error:#}");
-            return;
-        }
-        if self.applied.is_none() {
-            info!("конфиг xray собран, узлов: {}", plan.nodes);
-        } else {
-            info!(
-                "узлы изменились: было {}, стало {}",
-                self.applied_nodes, plan.nodes
-            );
-        }
-        if plan.skipped > 0 {
-            warn!(
-                "узлов, которые xray не поддерживает, пропущено: {}",
-                plan.skipped
-            );
-        }
-        let first = self.applied.is_none();
         let candidates = selection::candidates(&self.config, &plan.tags);
         let live: HashSet<String> = candidates
             .iter()
             .map(|candidate| candidate.id.clone())
             .collect();
-        self.checks.keep(&live);
-        self.node_details = details::from_config(&plan.json, &plan.tags);
-        self.selector.set_candidates(candidates);
-        // Теги узлов в запущенном xray теперь не те: выбор ждёт его перезапуска.
-        self.xray_current = false;
-        self.applied = Some(plan.json);
-        self.applied_nodes = plan.nodes;
-        if first {
-            self.restart = Restart::Now;
-        } else if self.restart != Restart::Now {
-            // Несколько изменений подряд сливаются в один перезапуск.
-            self.restart = Restart::At(Instant::now() + RESTART_DEBOUNCE);
+        let node_details = details::from_config(&plan.json, &plan.tags);
+        let changed = self.applied.as_deref() != Some(plan.json.as_slice());
+        if changed {
+            if let Err(error) = self.store.write_file(XRAY_CONFIG, &plan.json) {
+                error!("{error:#}");
+                return Err(Refusal::Unavailable(format!(
+                    "не удалось записать конфиг xray: {error:#}"
+                )));
+            }
+            if self.applied.is_none() {
+                info!("конфиг xray собран, узлов: {}", plan.nodes);
+            } else {
+                info!(
+                    "узлы изменились: было {}, стало {}",
+                    self.applied_nodes, plan.nodes
+                );
+            }
+            if plan.skipped > 0 {
+                warn!(
+                    "узлов, которые xray не поддерживает, пропущено: {}",
+                    plan.skipped
+                );
+            }
+            let first = self.applied.is_none();
+            // Теги узлов в запущенном xray теперь не те: выбор ждёт его перезапуска.
+            self.xray_current = false;
+            self.applied = Some(plan.json);
+            self.applied_nodes = plan.nodes;
+            if first {
+                self.restart = Restart::Now;
+            } else if self.restart != Restart::Now {
+                // Несколько изменений подряд сливаются в один перезапуск.
+                self.restart = Restart::At(Instant::now() + RESTART_DEBOUNCE);
+            }
         }
+        self.checks.keep(&live);
+        self.node_details = node_details;
+        self.selector.set_candidates(candidates);
+        Ok(changed)
     }
 
     /// Запускает то, что подошло по времени: перезапуск xray и обновления подписок.
@@ -653,8 +723,9 @@ impl Daemon {
         if self.gather_until.is_some_and(|deadline| deadline <= now) {
             self.finish_gathering();
         }
+        self.drain_guard().await;
         if self.gateway.is_some() && self.next_guard <= now {
-            if self.guard_busy.load(Ordering::SeqCst) {
+            if self.guard_task.is_some() {
                 // Предыдущая проверка ещё не закончилась: подпроцессы не накладываем.
                 self.next_guard = now + GUARD_RETRY;
             } else if let Some(rules) = self.gateway.clone() {
@@ -686,44 +757,96 @@ impl Daemon {
 
     /// Проверяет правила в blocking-задаче. Latch возвращается из задачи, поэтому
     /// повторное предупреждение не появится из-за самого факта проверки; при таймауте
-    /// прежний latch остаётся как есть. Раз в [`gateway::LAN_REFRESH_INTERVAL`]
-    /// пересчитывает автоопределённую локальную сеть: при смене подсети правила
-    /// заменяются, а не только проверяются.
+    /// задача остаётся на учёте и её результат будет применён при следующем tick,
+    /// а `guard_busy` больше не может залипнуть. Раз в
+    /// [`gateway::LAN_REFRESH_INTERVAL`] пересчитывает автоопределённую локальную сеть:
+    /// при смене подсети правила заменяются, а не только проверяются.
     async fn guard_gateway(&mut self, rules: Rules, refresh_lan: bool) {
+        if self.guard_task.is_some() {
+            return;
+        }
+        let timeout = NETFILTER_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let Ok(permit) =
+            tokio::time::timeout_at(deadline, self.netfilter.gate.clone().lock_owned()).await
+        else {
+            error!(
+                "проверка правил перехвата: не дождалась предыдущей операции netfilter за {} с",
+                timeout.as_secs()
+            );
+            self.next_guard = tokio::time::Instant::now() + GUARD_RETRY;
+            return;
+        };
+        let job_deadline = Netfilter::job_deadline(deadline);
         let latch = self.guard_problem.clone();
-        let busy = Arc::clone(&self.guard_busy);
         let config = self.config.clone();
-        self.guard_busy.store(true, Ordering::SeqCst);
-        let task = tokio::task::spawn_blocking(move || {
-            let _busy = GuardBusy(busy);
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut latch = latch;
             let mut rules = rules;
             let mut detection = None;
             if refresh_lan {
-                match gateway::refresh_lan(&config, &rules) {
+                match gateway::refresh_lan(&config, &rules, job_deadline) {
                     Ok(Some(next)) => rules = next,
                     Ok(None) => {}
                     Err(error) => detection = Some(format!("{error:#}")),
                 }
             }
-            gateway::guard(&rules, &mut latch);
+            gateway::guard(&rules, &mut latch, job_deadline);
             (latch, rules, detection)
         });
-        match tokio::time::timeout(NETFILTER_TIMEOUT, task).await {
-            Ok(Ok((latch, rules, detection))) => {
-                self.guard_problem = latch;
-                self.gateway = Some(rules);
-                if let Some(error) = detection {
-                    error!("не удалось пересчитать локальную сеть: {error}");
-                }
-            }
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(result)) => self.apply_guard_result(result),
             Ok(Err(error)) => {
                 error!("проверка правил перехвата: задача не выполнена: {error}");
             }
-            Err(_) => error!(
-                "проверка правил перехвата не уложилась в {} с",
-                NETFILTER_TIMEOUT.as_secs()
-            ),
+            Err(_) => {
+                error!(
+                    "проверка правил перехвата не уложилась в {} с",
+                    timeout.as_secs()
+                );
+                // Не теряем результат: задача держит permit очереди, а её итог
+                // заберём в drain_guard/finish_guard, когда она завершится.
+                self.guard_task = Some(handle);
+                self.next_guard = tokio::time::Instant::now() + GUARD_RETRY;
+            }
+        }
+    }
+
+    fn apply_guard_result(&mut self, (latch, rules, detection): (Latch, Rules, Option<String>)) {
+        self.guard_problem = latch;
+        self.gateway = Some(rules);
+        if let Some(error) = detection {
+            error!("не удалось пересчитать локальную сеть: {error}");
+        }
+    }
+
+    /// Забирает готовую tracking-задачу guard, не дожидаясь её, если она ещё идёт.
+    async fn drain_guard(&mut self) {
+        let Some(handle) = self.guard_task.as_ref() else {
+            return;
+        };
+        if !handle.is_finished() {
+            return;
+        }
+        let Some(handle) = self.guard_task.take() else {
+            return;
+        };
+        match handle.await {
+            Ok(result) => self.apply_guard_result(result),
+            Err(error) => error!("проверка правил перехвата: задача не выполнена: {error}"),
+        }
+    }
+
+    /// Дожидается tracking-задачи guard перед следующей мутацией netfilter
+    /// (reload/shutdown), чтобы результат не потерялся и операции не пересеклись.
+    async fn finish_guard(&mut self) {
+        let Some(handle) = self.guard_task.take() else {
+            return;
+        };
+        match handle.await {
+            Ok(result) => self.apply_guard_result(result),
+            Err(error) => error!("проверка правил перехвата: задача не выполнена: {error}"),
         }
     }
 
@@ -821,8 +944,7 @@ impl Daemon {
         let previous_port = self.speedtest.port;
         self.speedtest.port = port;
         let before = self.applied.clone();
-        self.reconcile();
-        if self.applied == before {
+        if self.reconcile().is_err() || self.applied == before {
             self.speedtest.port = previous_port;
             return false;
         }
@@ -865,6 +987,7 @@ impl Daemon {
             return;
         };
         sub.in_flight = true;
+        sub.refresh_epoch = sub.interval_epoch;
         sub.due = None;
         let source = Arc::clone(&sub.source);
         let failures = sub.failures;
@@ -877,34 +1000,46 @@ impl Daemon {
         }));
     }
 
+    /// Закрывает in-flight флаг и ставит следующий срок по текущему интервалу.
+    /// Если `update_interval` сменился в полёте, старый `next_in` не используется.
+    fn schedule_after_refresh(
+        &mut self,
+        index: usize,
+        name: &str,
+        refresh: &Refresh,
+    ) -> Option<Duration> {
+        let sub = self.subs.get_mut(index)?;
+        sub.in_flight = false;
+        sub.first_done = true;
+        let interval_changed = sub.refresh_epoch != sub.interval_epoch;
+        let next_in = if interval_changed {
+            refresh.next_in_for(sub.source.config().update_interval)
+        } else {
+            refresh.next_in
+        };
+        sub.due = Some(Instant::now() + next_in);
+        let next_update = now_unix().saturating_add(next_in.as_secs());
+        sub.next_update = Some(next_update);
+        if interval_changed && let Err(error) = self.store.update_next_update(name, next_update) {
+            warn!("подписка «{name}»: не удалось сохранить новое расписание: {error:#}");
+        }
+        Some(next_in)
+    }
+
     /// Результат обновления по имени подписки. Если такой подписки уже нет, результат
     /// отбрасывается: подписку удалили из настроек, пока она обновлялась.
     fn finished(&mut self, name: &str, refresh: Refresh) {
         let Some(index) = self.subs.iter().position(|sub| sub.source.name() == name) else {
             return;
         };
-        let Some(sub) = self.subs.get_mut(index) else {
+        let Some(sub) = self.subs.get(index) else {
             return;
         };
-        sub.in_flight = false;
-        sub.first_done = true;
-        sub.due = Some(Instant::now() + refresh.next_in);
         let name = sub.source.config().name.clone();
-        sub.next_update = Some(now_unix().saturating_add(refresh.next_in.as_secs()));
-        let result = match &refresh.outcome {
-            Outcome::Applied(analysis) => UpdateResult {
-                subscription: name.clone(),
-                ok: true,
-                message: format!("узлов: {}", analysis.nodes.len()),
-                nodes: Some(analysis.nodes.len()),
-            },
-            Outcome::Rejected(message) | Outcome::Failed(message) => UpdateResult {
-                subscription: name.clone(),
-                ok: false,
-                message: message.clone(),
-                nodes: None,
-            },
+        let Some(next_in) = self.schedule_after_refresh(index, &name, &refresh) else {
+            return;
         };
+        let result = update_result(&name, &refresh.outcome);
         self.shared.emit(if result.ok {
             Event::SubscriptionUpdated {
                 subscription: name.clone(),
@@ -929,6 +1064,7 @@ impl Daemon {
                 sub.updated_at = Some(now_unix());
                 sub.title.clone_from(&analysis.info.title);
                 sub.usage.clone_from(&analysis.info.usage);
+                sub.provider_interval = analysis.info.update_interval;
                 sub.routing.clone_from(&analysis.info.routing);
                 let url = sub.source.config().url.expose();
                 let summary = redact_in(
@@ -936,9 +1072,9 @@ impl Daemon {
                     &[url],
                 );
                 if sub.problem.clear() {
-                    info!("{}", report::recovered(&name, &summary, refresh.next_in));
+                    info!("{}", report::recovered(&name, &summary, next_in));
                 } else {
-                    info!("{}", report::updated(&name, &summary, refresh.next_in));
+                    info!("{}", report::updated(&name, &summary, next_in));
                 }
                 for (level, text) in report::new_warnings(&name, &sub.warned, &analysis.warnings) {
                     log::write(level, format_args!("{text}"));
@@ -953,7 +1089,7 @@ impl Daemon {
                 }
                 sub.nodes = analysis.nodes;
                 if self.gather_until.is_none() {
-                    self.reconcile();
+                    let _ = self.reconcile();
                 }
             }
             Outcome::Rejected(reason) => {
@@ -963,7 +1099,7 @@ impl Daemon {
                     None => sub.stub = None,
                 }
                 let level = sub.problem.level(&reason);
-                let line = report::rejected(&name, &reason, refresh.next_in);
+                let line = report::rejected(&name, &reason, next_in);
                 sub.last_error = Some(reason);
                 log::write(level, format_args!("{line}"));
             }
@@ -971,7 +1107,7 @@ impl Daemon {
                 sub.failures = sub.failures.saturating_add(1);
                 sub.stub = None;
                 let level = sub.problem.level(&message);
-                let line = report::failed(&name, &message, refresh.next_in);
+                let line = report::failed(&name, &message, next_in);
                 sub.last_error = Some(message);
                 log::write(level, format_args!("{line}"));
             }
@@ -983,6 +1119,23 @@ impl Daemon {
     }
 }
 
+fn update_result(name: &str, outcome: &Outcome) -> UpdateResult {
+    match outcome {
+        Outcome::Applied(analysis) => UpdateResult {
+            subscription: name.to_owned(),
+            ok: true,
+            message: format!("узлов: {}", analysis.nodes.len()),
+            nodes: Some(analysis.nodes.len()),
+        },
+        Outcome::Rejected(message) | Outcome::Failed(message) => UpdateResult {
+            subscription: name.to_owned(),
+            ok: false,
+            message: message.clone(),
+            nodes: None,
+        },
+    }
+}
+
 /// Заглушка приносит сведения провайдера (срок, трафик, объявление), но не узлы:
 /// узлы последнего рабочего ответа остаются.
 fn apply_stub(sub: &mut Sub, answer: &updater::Stub) {
@@ -991,6 +1144,9 @@ fn apply_stub(sub: &mut Sub, answer: &updater::Stub) {
     sub.usage.clone_from(&answer.info.usage);
     if let Some(announce) = answer.info.announce.as_deref() {
         sub.announce = Some(redact_in(announce, &[url]));
+    }
+    if answer.info.update_interval.is_some() {
+        sub.provider_interval = answer.info.update_interval;
     }
     sub.stub = Some(answer.device_limit);
 }
@@ -1020,6 +1176,8 @@ fn provider_news(
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
 
     use raycat_subscription::RoutingProfile;
 
@@ -1588,7 +1746,7 @@ mod tests {
             })],
         };
         daemon.subs[0].nodes = vec![skipped, kept];
-        daemon.reconcile();
+        let _ = daemon.reconcile();
         assert_eq!(daemon.applied_nodes, 1);
 
         let tag = tag_of(&daemon, "a/Same");
@@ -2215,5 +2373,363 @@ mod tests {
         let deny_empty = daemon.config.subscriptions[0].deny.is_empty();
         assert!(deny_empty);
         assert_eq!(daemon.applied_nodes, 2);
+    }
+    #[test]
+    fn reload_refuses_when_xray_config_cannot_be_compiled_or_written() {
+        let temp = TempDir::new("reconcile-refusal");
+        let (mut daemon, _path) = file_daemon(&temp, &config_text("", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        assert!(daemon.applied.is_some());
+        let error =
+            run(daemon.apply_config(&parsed(&config_text("deny = [\"One\", \"Two\"]\n", ""))))
+                .unwrap_err();
+        assert!(matches!(error, Refusal::Invalid(_)), "{error:?}");
+
+        let temp = TempDir::new("reconcile-write-refusal");
+        let (mut daemon, _path) = file_daemon(&temp, &config_text("", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.restart = Restart::Idle;
+        let before = daemon.applied.clone();
+        let xray_file = temp.path().join("xray.json");
+        std::fs::remove_file(&xray_file).unwrap();
+        std::fs::create_dir(&xray_file).unwrap();
+        let error =
+            run(daemon.apply_config(&parsed(&config_text("deny = [\"Two\"]\n", "")))).unwrap_err();
+        assert!(matches!(error, Refusal::Unavailable(_)), "{error:?}");
+        assert_eq!(daemon.applied, before);
+        assert_eq!(daemon.restart, Restart::Idle);
+    }
+
+    #[test]
+    fn patching_priority_updates_selection_even_when_xray_json_is_unchanged() {
+        let temp = TempDir::new("patch-priority");
+        let (mut daemon, _path) = file_daemon(&temp, &config_text("", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.restart = Restart::Idle;
+        let before = daemon.applied.clone();
+        let priority = SettingChange {
+            table: None,
+            subscription: Some("a".to_owned()),
+            key: "priority".to_owned(),
+            value: SettingValue::Texts(vec!["One".to_owned()]),
+        };
+        let reloaded = run(daemon.patch(patch(vec![priority], false))).unwrap();
+        assert!(reloaded.changed);
+        assert!(!reloaded.xray_restart);
+        assert_eq!(daemon.applied, before);
+        assert_eq!(daemon.restart, Restart::Idle);
+        assert_eq!(choice(&mut daemon).as_deref(), Some("a/One"));
+    }
+
+    #[test]
+    fn a_reload_during_a_speedtest_keeps_the_temporary_pin() {
+        let temp = TempDir::new("speedtest-pin-reload");
+        let (mut daemon, _path) =
+            file_daemon(&temp, &config_text("", "[selection]\npin = \"a/Two\"\n"));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.speedtest_active = true;
+        let temporary = PinTarget {
+            subscription: "a".to_owned(),
+            node: "One".to_owned(),
+        };
+        daemon.selector.set_pin(Some(temporary.clone()));
+        let failures = SettingChange {
+            table: Some("selection".to_owned()),
+            subscription: None,
+            key: "failures".to_owned(),
+            value: SettingValue::Number(9),
+        };
+        run(daemon.patch(patch(vec![failures.clone()], false))).unwrap();
+        assert_eq!(daemon.selector.settings().pin.as_ref(), Some(&temporary));
+
+        daemon.speedtest_active = false;
+        let next_failures = SettingChange {
+            value: SettingValue::Number(10),
+            ..failures
+        };
+        run(daemon.patch(patch(vec![next_failures], false))).unwrap();
+        assert_eq!(
+            daemon.selector.settings().pin,
+            Some(PinTarget {
+                subscription: "a".to_owned(),
+                node: "Two".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn changing_update_interval_reschedules_idle_and_in_flight_subscriptions() {
+        let temp = TempDir::new("interval-reload");
+        let (mut daemon, _path) =
+            file_daemon(&temp, &config_text("update_interval = \"12h\"\n", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        let before = now_unix();
+        let reloaded =
+            run(daemon.apply_config(&parsed(&config_text("update_interval = \"10m\"\n", ""))))
+                .unwrap();
+        assert!(!reloaded.xray_restart);
+        let sub = sub_named(&daemon, "a");
+        let next = sub.next_update.unwrap();
+        assert!(
+            (before + 590..=after_seconds() + 610).contains(&next),
+            "next_update={next} before={before}"
+        );
+        let wait = sub.due.unwrap().saturating_duration_since(Instant::now());
+        assert!(wait <= Duration::from_secs(610), "{wait:?}");
+        assert!(wait >= Duration::from_secs(580), "{wait:?}");
+
+        let temp = TempDir::new("interval-in-flight");
+        let (mut daemon, _path) =
+            file_daemon(&temp, &config_text("update_interval = \"12h\"\n", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon
+            .store
+            .save_state(
+                "a",
+                &crate::store::SubState {
+                    next_update: now_unix() + 12 * 3_600,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        mark_in_flight(&mut daemon, "a");
+        if let Some(sub) = daemon.subs.iter_mut().find(|sub| sub.source.name() == "a") {
+            sub.due = None;
+        }
+        run(daemon.apply_config(&parsed(&config_text("update_interval = \"10m\"\n", "")))).unwrap();
+        let before_finish = now_unix();
+        daemon.finished("a", applied(BOTH));
+        let sub = sub_named(&daemon, "a");
+        let next = sub.next_update.unwrap();
+        assert!(
+            next >= before_finish + 590 && next <= after_seconds() + 610,
+            "старый next_in перетёр новый интервал: {next}"
+        );
+        let wait = sub.due.unwrap().saturating_duration_since(Instant::now());
+        assert!(wait <= Duration::from_secs(610), "{wait:?}");
+        let stored = daemon.store.load("a").0.next_update;
+        assert!(
+            stored >= before_finish + 590,
+            "на диске старый срок: {stored}"
+        );
+    }
+
+    fn after_seconds() -> u64 {
+        now_unix()
+    }
+
+    #[test]
+    fn a_duplicate_id_pin_selects_the_second_same_named_node() {
+        let dupes = "ss://aes-128-gcm:secret@203.0.113.5:8388#Two\nss://aes-128-gcm:secret@203.0.113.6:8388#Two\n";
+        let temp = TempDir::new("duplicate-pin");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(dupes));
+        let second_tag = tag_of(&daemon, "a/Two (2)");
+        assert_ne!(second_tag, tag_of(&daemon, "a/Two"));
+        let pinned = daemon.set_pin(Some("a/Two (2)")).unwrap();
+        assert_eq!(pinned.node.as_deref(), Some("a/Two (2)"));
+        assert_eq!(
+            daemon.store.load_pin(),
+            StoredPin::Node("a/Two (2)".to_owned())
+        );
+        assert_eq!(choice(&mut daemon).as_deref(), Some("a/Two (2)"));
+        let snapshot = daemon.selector.snapshot(selection::now());
+        let pinned_ids: Vec<&str> = snapshot
+            .nodes
+            .iter()
+            .filter(|node| node.pinned)
+            .map(|node| node.id.as_str())
+            .collect();
+        assert_eq!(pinned_ids, ["a/Two (2)"]);
+        assert_eq!(daemon.selector.current(), Some(second_tag.as_str()));
+        assert_eq!(daemon.status().node.unwrap().id, "a/Two (2)");
+    }
+
+    #[test]
+    fn a_speedtest_by_duplicate_id_pins_the_matching_node() {
+        let dupes = "ss://aes-128-gcm:secret@203.0.113.5:8388#Two\nss://aes-128-gcm:secret@203.0.113.6:8388#Two\n";
+        let temp = TempDir::new("duplicate-speedtest");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(dupes));
+        let second_tag = tag_of(&daemon, "a/Two (2)");
+        assert_eq!(
+            daemon.speedtest_node(Some("a/Two (2)")).unwrap().tag,
+            second_tag
+        );
+        let request = raycat_proto::SpeedtestRequest {
+            node: Some("a/Two (2)".to_owned()),
+            size: 1_000_000,
+            streams: Some(1),
+            url: None,
+        };
+        let (reply, _answer) = oneshot::channel();
+        run(async {
+            daemon.start_speedtest(request, reply);
+        });
+        assert_eq!(
+            daemon.selector.settings().pin,
+            Some(PinTarget {
+                subscription: "a".to_owned(),
+                node: "Two (2)".to_owned()
+            })
+        );
+        let decision = daemon.selector.step(selection::now(), &[]);
+        assert_eq!(decision.selected_id.as_deref(), Some("a/Two (2)"));
+        assert_eq!(decision.selected.as_deref(), Some(second_tag.as_str()));
+    }
+
+    #[test]
+    fn netfilter_operations_are_serialized_and_timeout_keeps_the_queue() {
+        run(async {
+            let netfilter = Netfilter::new();
+            let started = Arc::new(AtomicBool::new(false));
+            let release_started = Arc::clone(&started);
+            let (release, waiting) = mpsc::channel::<()>();
+            let first = {
+                let netfilter = netfilter.clone();
+                tokio::spawn(async move {
+                    netfilter
+                        .run("первая", Duration::from_secs(5), move |_| {
+                            release_started.store(true, Ordering::SeqCst);
+                            let _ = waiting.recv_timeout(Duration::from_secs(5));
+                            Ok(())
+                        })
+                        .await
+                })
+            };
+            for _ in 0..200 {
+                if started.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(started.load(Ordering::SeqCst));
+
+            let second_ran = Arc::new(AtomicBool::new(false));
+            let ran = Arc::clone(&second_ran);
+            let second = netfilter
+                .run("вторая", Duration::from_millis(100), move |_| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await;
+            assert!(second.is_err());
+            assert!(
+                !second_ran.load(Ordering::SeqCst),
+                "вторая операция не должна была начаться при занятой очереди"
+            );
+            let _ = release.send(());
+            first.await.unwrap().unwrap();
+            assert_eq!(
+                netfilter
+                    .run("третья", Duration::from_secs(1), |_| Ok(7))
+                    .await
+                    .unwrap(),
+                7
+            );
+        });
+    }
+
+    #[test]
+    fn a_timed_out_netfilter_task_keeps_the_gate_until_it_finishes() {
+        run(async {
+            let netfilter = Netfilter::new();
+            let (release, waiting) = mpsc::channel::<()>();
+            let started = Arc::new(AtomicBool::new(false));
+            let started_job = Arc::clone(&started);
+            let result = netfilter
+                .run("долгая", Duration::from_millis(100), move |_| {
+                    started_job.store(true, Ordering::SeqCst);
+                    let _ = waiting.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+                .await;
+            assert!(result.is_err(), "операция должна была истечь по сроку");
+            assert!(started.load(Ordering::SeqCst));
+            let during = netfilter
+                .run("после-таймаута", Duration::from_millis(80), |_| Ok(()))
+                .await;
+            assert!(
+                during.is_err(),
+                "новая операция не должна начинаться, пока жива прежняя"
+            );
+            let _ = release.send(());
+            let mut done = false;
+            for _ in 0..100 {
+                if netfilter
+                    .run("проверка", Duration::from_millis(100), |_| Ok(9))
+                    .await
+                    .is_ok()
+                {
+                    done = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(done, "очередь не освободилась после завершения задачи");
+        });
+    }
+
+    #[test]
+    fn a_guard_result_that_finishes_late_is_applied() {
+        let temp = TempDir::new("guard-late");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.gateway = Some(Rules::default());
+        let late_rules = Rules {
+            kill_switch: false,
+            ..Rules::default()
+        };
+        let rules = late_rules.clone();
+        run(async {
+            daemon.guard_task = Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                (Latch::default(), rules, None)
+            }));
+            daemon.drain_guard().await;
+            assert!(daemon.guard_task.is_some());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            daemon.drain_guard().await;
+            assert!(daemon.guard_task.is_none());
+        });
+        assert_eq!(daemon.gateway, Some(late_rules));
+    }
+    #[test]
+    fn apply_config_reuses_lan_rules_when_the_lan_section_did_not_change() {
+        let temp = TempDir::new("lan-reuse");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.config.mode = Mode::Gateway {
+            kill_switch: true,
+            lan: true,
+        };
+        daemon.config.lan.interface = Some("no-such-interface".to_owned());
+        let previous_lan = raycat_netfilter::Lan {
+            interface: "eth0".to_owned(),
+            subnets: vec!["10.0.0.0/24".parse().unwrap()],
+        };
+        daemon.gateway = Some(Rules {
+            kill_switch: true,
+            lan: Some(previous_lan.clone()),
+            ..Rules::default()
+        });
+        daemon.rules_refusal = Some("замена запрещена тестом");
+        let mut next = daemon.config.clone();
+        next.mode = Mode::Gateway {
+            kill_switch: false,
+            lan: true,
+        };
+        let error = run(daemon.apply_config(&next)).unwrap_err();
+        assert!(
+            matches!(&error, Refusal::Unavailable(text) if text.contains("запрещена тестом")),
+            "правила LAN должны были переиспользоваться без ip: {error:?}"
+        );
+        let _ = previous_lan;
     }
 }

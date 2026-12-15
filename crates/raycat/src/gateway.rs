@@ -1,7 +1,7 @@
 //! Режим шлюза: проверки при старте, правила перехвата и слежение за ними.
 
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use raycat_config::Config;
@@ -46,8 +46,9 @@ fn has_capability(status: &str, bit: u32) -> Option<bool> {
     Some(caps & (1 << bit) != 0)
 }
 
-pub(crate) fn install(rules: &Rules) -> Result<()> {
-    raycat_netfilter::install(rules).context("не удалось поставить правила перехвата")?;
+pub(crate) fn install(rules: &Rules, deadline: Instant) -> Result<()> {
+    raycat_netfilter::install_until(rules, deadline)
+        .context("не удалось поставить правила перехвата")?;
     info!(
         "правила перехвата установлены, kill switch {}",
         if rules.kill_switch {
@@ -78,8 +79,8 @@ pub(crate) fn install(rules: &Rules) -> Result<()> {
 
 /// Заменяет действующие правила новыми без окна, в котором трафик идёт мимо kill switch.
 /// Если новые не встали, старые остаются, и это ошибка.
-pub(crate) fn replace(old: &Rules, new: &Rules) -> Result<()> {
-    let warnings = raycat_netfilter::replace(old, new)
+pub(crate) fn replace(old: &Rules, new: &Rules, deadline: Instant) -> Result<()> {
+    let warnings = raycat_netfilter::replace_until(old, new, deadline)
         .context("правила перехвата не заменены, прежние остаются")?;
     for text in warnings {
         warn!("старые маршруты перехвата не сняты: {text}");
@@ -95,8 +96,16 @@ fn forwarding_enabled(text: &str) -> bool {
 /// Пересчитывает автоматическую локальную сеть и заменяет правила, если интерфейс
 /// или подсети изменились. Явно заданные `lan_interface`/`lan_subnets` не меняются:
 /// результат совпадает с текущими правилами. Ошибка не отменяет проверку правил.
-pub(crate) fn refresh_lan(config: &Config, current: &Rules) -> Result<Option<Rules>> {
-    let next = refresh_rules(current, || plan::gateway_rules(config), replace)?;
+pub(crate) fn refresh_lan(
+    config: &Config,
+    current: &Rules,
+    deadline: Instant,
+) -> Result<Option<Rules>> {
+    let next = refresh_rules(
+        current,
+        || plan::gateway_rules_until(config, deadline),
+        |before, after| replace(before, after, deadline),
+    )?;
     if let Some(lan) = next.as_ref().and_then(|rules| rules.lan.as_ref()) {
         info!("локальная сеть изменилась: {}", plan::describe_lan(lan));
     }
@@ -120,11 +129,17 @@ where
     Ok(Some(next))
 }
 
-/// Снимает правила при штатной остановке; ошибка только пишется в лог.
-pub(crate) fn remove(rules: &Rules) {
-    match raycat_netfilter::remove(rules) {
-        Ok(()) => info!("правила перехвата сняты"),
-        Err(error) => error!("{error:#}"),
+/// Снимает правила при штатной остановке.
+pub(crate) fn remove(rules: &Rules, deadline: Instant) -> Result<()> {
+    match raycat_netfilter::remove_until(rules, deadline) {
+        Ok(()) => {
+            info!("правила перехвата сняты");
+            Ok(())
+        }
+        Err(error) => {
+            error!("{error:#}");
+            Err(error)
+        }
     }
 }
 
@@ -132,8 +147,8 @@ pub(crate) fn remove(rules: &Rules) {
 /// маршрутизации и содержимом таблицы nftables, а `docker restart` и сторонние
 /// инструменты сбрасывают их. Пока восстановить не получается, о потере пишется
 /// один раз, а не при каждой проверке.
-pub(crate) fn guard(rules: &Rules, lost: &mut Latch) {
-    if raycat_netfilter::is_installed(rules) {
+pub(crate) fn guard(rules: &Rules, lost: &mut Latch, deadline: Instant) {
+    if raycat_netfilter::is_installed_until(rules, deadline) {
         lost.clear();
         return;
     }
@@ -143,7 +158,7 @@ pub(crate) fn guard(rules: &Rules, lost: &mut Latch) {
             "правила перехвата пропали (таблица nftables, её правила или маршрутизация), ставлю заново"
         );
     }
-    match raycat_netfilter::install(rules) {
+    match raycat_netfilter::install_until(rules, deadline) {
         Ok(()) => {
             lost.clear();
             info!("правила перехвата восстановлены");

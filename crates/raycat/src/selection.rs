@@ -100,7 +100,8 @@ pub(crate) fn config_pin(config: &Config) -> Option<PinTarget> {
     })
 }
 
-/// «подписка/имя узла» → закрепление; `None`, если формат неверен.
+/// «подписка/имя узла» → закрепление; `None`, если формат неверен. Для одноимённого
+/// узла в `node` сохраняется стабильный суффикс id: «Two (2)».
 pub(crate) fn parse_pin(text: &str) -> Option<PinTarget> {
     let (subscription, node) = text.split_once('/')?;
     (!subscription.is_empty() && !node.trim().is_empty()).then(|| PinTarget {
@@ -111,6 +112,11 @@ pub(crate) fn parse_pin(text: &str) -> Option<PinTarget> {
 
 pub(crate) fn pin_id(pin: &PinTarget) -> String {
     node_id(&pin.subscription, &pin.node)
+}
+
+/// Закрепление узла по его стабильному id: «подписка/Two (2)» → `node = "Two (2)"`.
+pub(crate) fn pin_from_id(id: &str) -> Option<PinTarget> {
+    parse_pin(id)
 }
 
 /// Данные observatory → здоровье для движка. Узлы, которых ещё не проверяли, не
@@ -216,6 +222,16 @@ mod tests {
         {
             assert_eq!(parse_pin(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_duplicate_node_id_round_trips_as_a_pin() {
+        let pin = parse_pin("main/Two (2)").unwrap();
+        assert_eq!(pin.subscription, "main");
+        assert_eq!(pin.node, "Two (2)");
+        assert_eq!(pin_id(&pin), "main/Two (2)");
+        let from_id = pin_from_id("main/Two (2)").unwrap();
+        assert_eq!(from_id, pin);
     }
 
     #[test]
