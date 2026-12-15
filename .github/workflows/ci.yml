@@ -1057,7 +1057,10 @@ jobs:
   release:
     name: Выпуск dev
     needs: [changes, result]
-    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.code == 'true' }}
+    # always() обязателен: в result входит dependency-review, который на push пропускается;
+    # без явной проверки needs GitHub неявно применяет success() ко всей цепочке needs и
+    # молча пропускает release. Результаты changes/result проверяются явно.
+    if: ${{ always() && needs.changes.result == 'success' && needs.result.result == 'success' && needs.changes.outputs.code == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: write
       packages: write
