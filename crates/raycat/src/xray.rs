@@ -85,6 +85,8 @@ impl Process {
         // stop() уже дождался прошлого процесса, поэтому живой сокет здесь не удаляется.
         remove_stale_socket(&self.api_socket)?;
         let mut command = Command::new(&bin.exec);
+        // argv[0] остаётся исходным путём: по нему видны процесс в ps/pgrep и журнале.
+        command.arg0(&bin.display);
         command
             .arg("run")
             .arg("-c")

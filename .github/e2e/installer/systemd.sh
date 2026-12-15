@@ -132,7 +132,7 @@ main_pid() { systemctl show raycat --property MainPID --value; }
 via_http() { curl -fsS --max-time 5 -x "http://$proxy" "http://$site_ip:$site_port/index.html"; }
 site_ok() { [ "$(via_http)" = raycat-e2e-ok ]; }
 status_is() { sudo raycat status --json | jq -e "$1"; }
-xray_pid() { pgrep -f 'xray run -c /var/lib/raycat/xray.json' | head -n 1; }
+xray_pid() { pgrep -f 'xray run -c /var/lib/raycat/xray.json' | head -n 1 || true; }
 restarted() {
   local now
   now=$(main_pid)
