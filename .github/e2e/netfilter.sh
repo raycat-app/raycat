@@ -70,10 +70,13 @@ trap cleanup EXIT
 
 default() { "$ctl" defaults | awk -v key="$1" '$1 == key { print $2 }'; }
 own_mark=$(default own_mark)
+intercept_mark=$(default intercept_mark)
 table=$(default table)
+priority=$(default priority)
 port=$(default port)
 blackhole_priority=$(default blackhole_priority)
-test -n "$own_mark" && test -n "$table" && test -n "$port" && test -n "$blackhole_priority"
+test -n "$own_mark" && test -n "$intercept_mark" && test -n "$table" && test -n "$priority" &&
+  test -n "$port" && test -n "$blackhole_priority"
 
 sudo ip netns add "$client"
 sudo ip netns add "$server"
@@ -97,7 +100,10 @@ in_server ip addr add fd00:99::1/64 dev rcnft-s nodad
 : >"$work/peers.log"
 
 rule_count() { in_client ip "$1" rule show | grep -c fwmark || true; }
-blackhole_count() { in_client ip "$1" rule show | grep -c "^$blackhole_priority:.*blackhole" || true; }
+blackhole_count() {
+  local expected=${2:-$blackhole_priority}
+  in_client ip "$1" rule show | grep -c "^$expected:.*blackhole" || true
+}
 
 assert_clean() {
   local vtable=${1:-$table} family
@@ -126,7 +132,19 @@ declare -A variants=(
 for name in "${!variants[@]}"; do
   read -r -a flags <<<"${variants[$name]}"
   vtable=$table
-  if [ "$name" = custom ]; then vtable=4711; fi
+  vpriority=$priority
+  vblackhole=$blackhole_priority
+  vmark=$intercept_mark
+  for ((i = 0; i < ${#flags[@]}; i++)); do
+    case "${flags[$i]}" in
+      --table) vtable=${flags[$((i + 1))]} ;;
+      --priority)
+        vpriority=${flags[$((i + 1))]}
+        vblackhole=$((vpriority + 1))
+        ;;
+      --intercept-mark) vmark=${flags[$((i + 1))]} ;;
+    esac
+  done
   echo "== $name: установка, повторная установка, снятие"
   diff -u "$golden/$name.nft" <("$ctl" print "${flags[@]}") ||
     fail "ctl print для $name не совпадает с эталоном"
@@ -135,8 +153,13 @@ for name in "${!variants[@]}"; do
   in_client nft list table inet raycat | grep -q 'comment "raycat-owner"' ||
     fail "в таблице нет маркера владельца ($name)"
   [ "$(rule_count -4)" = 2 ] || fail "после install не два правила ip rule ($name)"
-  [ "$(blackhole_count -4)" = 1 ] || fail "после install нет запасного blackhole-правила ($name)"
-  in_client ip -4 route get 203.0.113.1 mark "$(default intercept_mark)" >/dev/null ||
+  [ "$(blackhole_count -4 "$vblackhole")" = 1 ] ||
+    fail "после install нет запасного blackhole-правила ($name)"
+  in_client ip -4 rule show | grep -q "^$vpriority:.*fwmark $vmark .*lookup $vtable" ||
+    fail "нет правила перехвата с приоритетом $vpriority ($name)"
+  in_client ip -4 rule show | grep -q "^$vblackhole:.*fwmark $vmark .*blackhole" ||
+    fail "нет blackhole-правила с приоритетом $vblackhole ($name)"
+  in_client ip -4 route get 203.0.113.1 mark "$vmark" | grep -q "table $vtable" ||
     fail "маршрут перехвата не работает ($name)"
   in_client "$ctl" install "${flags[@]}"
   [ "$(rule_count -4)" = 2 ] || fail "повторная установка размножила ip rule ($name)"
@@ -145,6 +168,18 @@ for name in "${!variants[@]}"; do
   in_client "$ctl" remove "${flags[@]}"
   assert_clean "$vtable"
 done
+
+echo "== снятие удаляет только свой маршрут и не трогает чужие в таблице $table"
+in_client "$ctl" install
+in_client ip -4 route add 198.18.0.0/24 dev lo table "$table"
+in_client "$ctl" remove
+in_client ip -4 route show table "$table" | grep -q '198\.18\.0\.0/24' ||
+  fail "снятие удалило чужой маршрут в таблице $table"
+if in_client ip -4 route show table "$table" | grep -q 'local default'; then
+  fail "после remove остался свой маршрут в таблице $table"
+fi
+in_client ip -4 route del 198.18.0.0/24 dev lo table "$table"
+assert_clean "$table"
 
 hits() { wc -l <"$work/server.log" | tr -d ' '; }
 
@@ -267,15 +302,20 @@ serve in_server tcp --bind 10.99.0.1 --port 8080 --label srv "${log[@]}"
 serve in_server udp --bind 203.0.113.1 --port 9090 --label srv "${log[@]}"
 serve in_server tcp --bind 2001:db8:1::1 --port 8080 --label srv "${log[@]}"
 serve in_server tcp --bind fd00:99::1 --port 8080 --label srv "${log[@]}"
+serve in_server udp --bind fd00:99::1 --port 53 --label srv "${log[@]}"
+serve in_server tcp --bind fd00:99::1 --port 53 --label srv "${log[@]}"
 serve in_client tcp --bind 203.0.113.2 --port 9000 --label cli
 wait_listening in_server t 8080
 wait_listening in_server u 9090
+wait_listening in_server u 53
+wait_listening in_server t 53
 wait_listening in_client t 9000
 
 echo "== без правил всё идёт напрямую"
 expect_reply in_client "srv 203.0.113.1:8080" tcp 203.0.113.1 8080
 expect_reply in_client "srv 203.0.113.1:9090" udp 203.0.113.1 9090
 expect_reply in_client "srv 2001:db8:1::1:8080" tcp 2001:db8:1::1 8080
+expect_reply in_client "srv fd00:99::1:53" udp fd00:99::1 53
 expect_reply in_server "cli 203.0.113.2:9000" tcp 203.0.113.2 9000
 
 echo "== порт xray закрыт снаружи и без локальной сети"
@@ -314,6 +354,9 @@ intercepted() {
   no_leak in_client tcp 2001:db8:1::1 8080
 }
 intercepted
+
+echo "== IPv6 DNS к ULA/link-local не утекает, пока IPv6 не перехватывается"
+no_leaks in_client "udp fd00:99::1 53" "tcp fd00:99::1 53"
 
 echo "== kill switch: то же самое, а ICMP заперт"
 in_client "$ctl" install --kill-switch
@@ -474,6 +517,16 @@ if out=$(in_lserver python3 "$peer" probe tcp 203.0.113.2 "$port" 2>/dev/null); 
 fi
 lan_no_leak tcp 10.88.0.1 "$port"
 lan_streams "пересылка включена"
+
+echo "== проброс порта в устройство сети: ответ устройства не перехватывается"
+serve in_lclient tcp --bind 10.88.0.10 --port 9300 --label lanfwd
+wait_listening in_lclient t 9300
+in_lrouter nft add table ip dnattest
+in_lrouter nft add chain ip dnattest prerouting '{ type nat hook prerouting priority dstnat; policy accept; }'
+in_lrouter nft add rule ip dnattest prerouting tcp dport 9300 dnat to 10.88.0.10:9300
+expect_reply in_lserver "lanfwd 10.88.0.10:9300" tcp 203.0.113.2 9300
+in_lrouter nft delete table ip dnattest
+stop_peers lanfwd in_lclient 9300
 
 echo "== xray остановлен: устройства закрыты, хост доступен"
 stop_peers lantproxy in_lrouter "$port"

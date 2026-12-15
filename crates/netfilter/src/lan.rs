@@ -81,9 +81,10 @@ fn resolve_with(
     Ok(Lan { interface, subnets })
 }
 
-/// Автоматический интерфейс локальной сети: частный адрес и, при выборе, отсутствие
-/// маршрута по умолчанию. WAN с default route кандидатом не считается, поэтому
-/// многопортовый хост не отдаст устройства в интернет мимо туннеля.
+/// Автоматический интерфейс локальной сети: ровно один интерфейс с частным IPv4.
+/// Если частных интерфейсов несколько (например, LAN и Docker, даже когда один
+/// из них несёт маршрут по умолчанию), выбор не молчит, а требует `lan_interface`:
+/// иначе устройства легко отправить не через тот интерфейс.
 fn auto_interface(exec: &dyn Executor, routes: &str, devices: &str) -> Result<(String, Vec<Cidr>)> {
     let output = exec.run("ip", &["-4", "-o", "addr", "show"], None)?;
     if !output.success {
@@ -99,18 +100,10 @@ fn auto_interface(exec: &dyn Executor, routes: &str, devices: &str) -> Result<(S
         .filter(|(_, nets)| nets.iter().any(is_private))
         .collect();
     let defaults = default_interfaces(routes);
-    let preferred: Vec<&(String, Vec<Cidr>)> = candidates
-        .iter()
-        .filter(|(name, _)| !defaults.contains(name))
-        .collect();
-    let chosen = match preferred.as_slice() {
-        [only] => Some(*only),
-        [] => match candidates.as_slice() {
-            [only] => Some(only),
-            [] => None,
-            _ => return Err(several_interfaces(&candidates)),
-        },
-        _ => return Err(several_interfaces(&candidates)),
+    let chosen = match candidates.as_slice() {
+        [] => None,
+        [only] => Some(only),
+        _ => return Err(several_interfaces(&candidates, &defaults)),
     };
     let Some((interface, nets)) = chosen else {
         bail!(
@@ -121,11 +114,24 @@ fn auto_interface(exec: &dyn Executor, routes: &str, devices: &str) -> Result<(S
     Ok((interface.clone(), nets.clone()))
 }
 
-fn several_interfaces(candidates: &[(String, Vec<Cidr>)]) -> anyhow::Error {
+fn several_interfaces(candidates: &[(String, Vec<Cidr>)], defaults: &[String]) -> anyhow::Error {
     let names: Vec<&str> = candidates.iter().map(|(name, _)| name.as_str()).collect();
+    let with_default: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| defaults.iter().any(|default| default == name))
+        .collect();
+    let note = if with_default.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; маршрут по умолчанию несут: {} — автоматически выбирать из них нельзя",
+            with_default.join(", ")
+        )
+    };
     anyhow!(
         "несколько интерфейсов с частным адресом IPv4 ({}): задайте lan_interface явно, \
-         иначе устройства могут уйти не через тот интерфейс",
+         иначе устройства могут уйти не через тот интерфейс{note}",
         names.join(", ")
     )
 }
@@ -368,6 +374,26 @@ mod tests {
             error.contains("lan0") && error.contains("docker0"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_default_route_private_interface_is_not_silently_replaced_by_docker() {
+        let addresses = "2: eth0    inet 192.168.1.10/24 brd 192.168.1.255 scope global eth0\n\
+             3: docker0 inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n";
+        let devices = "Inter-|   Receive |  Transmit\n \
+             face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n \
+             lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n \
+             eth0: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n \
+             docker0: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n";
+        let error = resolve_with(&listing(addresses), None, &[], ROUTES, devices)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lan_interface"), "{error}");
+        assert!(
+            error.contains("eth0") && error.contains("docker0"),
+            "{error}"
+        );
+        assert!(error.contains("маршрут по умолчанию"), "{error}");
     }
 
     #[test]
