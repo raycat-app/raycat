@@ -155,11 +155,11 @@ for name in "${!variants[@]}"; do
   [ "$(rule_count -4)" = 2 ] || fail "после install не два правила ip rule ($name)"
   [ "$(blackhole_count -4 "$vblackhole")" = 1 ] ||
     fail "после install нет запасного blackhole-правила ($name)"
-  in_client ip -4 rule show | grep -q "^$vpriority:.*fwmark $vmark .*lookup $vtable" ||
+  grep -q "^$vpriority:.*fwmark $vmark .*lookup $vtable" < <(in_client ip -4 rule show) ||
     fail "нет правила перехвата с приоритетом $vpriority ($name)"
-  in_client ip -4 rule show | grep -q "^$vblackhole:.*fwmark $vmark .*blackhole" ||
+  grep -q "^$vblackhole:.*fwmark $vmark .*blackhole" < <(in_client ip -4 rule show) ||
     fail "нет blackhole-правила с приоритетом $vblackhole ($name)"
-  in_client ip -4 route get 203.0.113.1 mark "$vmark" | grep -q "table $vtable" ||
+  grep -q "table $vtable" < <(in_client ip -4 route get 203.0.113.1 mark "$vmark") ||
     fail "маршрут перехвата не работает ($name)"
   in_client "$ctl" install "${flags[@]}"
   [ "$(rule_count -4)" = 2 ] || fail "повторная установка размножила ip rule ($name)"
@@ -173,9 +173,9 @@ echo "== снятие удаляет только свой маршрут и н�
 in_client "$ctl" install
 in_client ip -4 route add 198.18.0.0/24 dev lo table "$table"
 in_client "$ctl" remove
-in_client ip -4 route show table "$table" | grep -q '198\.18\.0\.0/24' ||
+grep -q '198\.18\.0\.0/24' < <(in_client ip -4 route show table "$table") ||
   fail "снятие удалило чужой маршрут в таблице $table"
-if in_client ip -4 route show table "$table" | grep -q 'local default'; then
+if grep -q 'local default' < <(in_client ip -4 route show table "$table"); then
   fail "после remove остался свой маршрут в таблице $table"
 fi
 in_client ip -4 route del 198.18.0.0/24 dev lo table "$table"
