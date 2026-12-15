@@ -134,7 +134,7 @@ workflow: `--signer-workflow владелец/репозиторий/.github/wor
 
 `raycat tui` выводит состояние, узлы, подписки, журнал и настройки на одном экране и поддерживает мышь. Основные настройки изменяются прямо в интерфейсе.
 
-Вид интерфейса (значки стран, скрытые маски и палитра `colors = "auto|16|256|none"`) хранится отдельно от настроек демона: `$XDG_CONFIG_HOME/raycat/tui.toml`, по умолчанию `~/.config/raycat/tui.toml`, при запуске через `sudo` — `/root/.config/raycat/tui.toml`. `auto` учитывает `TERM` и `COLORFGBG`, а `NO_COLOR` и `TERM=dumb` отключают цвет при любом значении. В Docker без отдельного тома этот файл теряется; том для него добавлен в пример `compose.yml`.
+Вид интерфейса (значки стран, скрытые маски и палитра `colors = "auto|16|256|none"`) хранится отдельно от настроек демона: `$XDG_CONFIG_HOME/raycat/tui.toml`, по умолчанию `~/.config/raycat/tui.toml`, при запуске через `sudo` — `/root/.config/raycat/tui.toml`. `auto` учитывает `TERM` и `COLORFGBG`, а непустой `NO_COLOR` и `TERM=dumb` отключают цвет при любом значении. В Docker без отдельного тома этот файл теряется; том для него добавлен в пример `compose.yml`.
 
 <p align="center">
   <img src="assets/tui-nodes.png" alt="raycat tui: узлы" width="49%">
@@ -149,7 +149,7 @@ workflow: `--signer-workflow владелец/репозиторий/.github/wor
 <tr><td>Список узлов</td><td>вкладка <kbd>2</kbd> «Узлы»</td><td><code>raycat nodes</code></td></tr>
 <tr><td>Закрепить узел</td><td>вкладка <kbd>2</kbd> «Узлы», <kbd>p</kbd></td><td><code>raycat use &lt;узел&gt;</code></td></tr>
 <tr><td>Вернуть автоматический выбор</td><td><kbd>a</kbd> с любой вкладки</td><td><code>raycat use auto</code></td></tr>
-<tr><td>Обновить подписки</td><td><kbd>u</kbd> с любой вкладки</td><td><code>raycat update</code></td></tr>
+<tr><td>Обновить подписки</td><td><kbd>u</kbd> с любой вкладки; на вкладке «Подписки» — выбранную</td><td><code>raycat update</code></td></tr>
 <tr><td>Проверить скорость</td><td>вкладка <kbd>1</kbd> «Обзор», <kbd>s</kbd>; для выбранного узла — вкладка <kbd>2</kbd> «Узлы», <kbd>t</kbd></td><td><code>raycat speedtest</code></td></tr>
 <tr><td>Фильтр узлов по подписке</td><td>вкладка <kbd>2</kbd> «Узлы», <kbd>s</kbd></td><td><code>raycat nodes --subscription &lt;имя&gt;</code></td></tr>
 <tr><td>Исключить узел из автовыбора</td><td>вкладка <kbd>2</kbd> «Узлы», <kbd>x</kbd></td><td>маска <code>deny</code> в настройках подписки</td></tr>

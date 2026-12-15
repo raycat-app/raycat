@@ -107,7 +107,7 @@ fn setup_lines(app: &App, width: usize) -> Vec<String> {
         app.settings_path.as_str()
     };
     let text = format!(
-        "Подписок нет. Добавьте её: sudo raycat init --subscription <url> или блок [[subscription]] в {path}, затем raycat reload"
+        "Подписок нет. Добавьте её: printf '%s\\n' \"$URL\" | sudo raycat init --subscription-file - или блок [[subscription]] в {path}, затем raycat reload"
     );
     wrap(&text, width.max(1), 8)
 }
@@ -225,9 +225,6 @@ fn tunnel_panel(
             0,
             vec![Seg::new("данных от демона ещё нет", Tone::Dim, 0)],
         );
-        if inner.height > 1 {
-            draw_setup(&mut inner, 1, app, Tone::Dim);
-        }
         return;
     };
     if status.subscriptions.is_empty() && status.node.is_none() {
@@ -416,16 +413,24 @@ fn overview_subs(
     height: usize,
     zone: &TimeZone,
 ) {
-    let subs: &[SubscriptionStatus] = match &app.status {
-        Some(status) => &status.subscriptions,
-        None => &[],
-    };
+    let subs: &[SubscriptionStatus] = app
+        .status
+        .as_ref()
+        .map_or(&[], |status| &status.subscriptions);
     let border = canvas.chrome();
     let title = vec![
         Seg::new("Подписки", Tone::Bold, 0),
         Seg::new(subs.len().to_string(), Tone::Dim, 0),
     ];
     let mut inner = canvas.boxed(x, y, width, height, title, border);
+    if app.status.is_none() {
+        inner.line(
+            0,
+            0,
+            vec![Seg::new("данных от демона ещё нет", Tone::Dim, 0)],
+        );
+        return;
+    }
     if subs.is_empty() {
         draw_setup(&mut inner, 0, app, Tone::Plain);
         return;
@@ -711,7 +716,13 @@ fn nodes_table(
         };
         let mut inner = canvas.boxed(0, y0, panel, room, title, border);
         if shown.is_empty() {
-            if app.nodes.is_empty() && app.no_subscriptions() {
+            if app.status.is_none() {
+                inner.line(
+                    1,
+                    0,
+                    vec![Seg::new("данных от демона ещё нет", Tone::Dim, 0)],
+                );
+            } else if app.nodes.is_empty() && app.no_subscriptions() {
                 inner.line(
                     1,
                     0,
@@ -1311,10 +1322,10 @@ fn sub_list(
     zone: &TimeZone,
 ) -> Vec<Hit> {
     let (x, y, width, height) = area;
-    let subs: &[SubscriptionStatus] = match &app.status {
-        Some(status) => &status.subscriptions,
-        None => &[],
-    };
+    let subs: &[SubscriptionStatus] = app
+        .status
+        .as_ref()
+        .map_or(&[], |status| &status.subscriptions);
     let border = if focused {
         canvas.active_frame()
     } else {
@@ -1335,6 +1346,14 @@ fn sub_list(
         );
     }
     let mut inner = canvas.boxed(x, y, width, height, title, border);
+    if app.status.is_none() {
+        inner.line(
+            0,
+            0,
+            vec![Seg::new("данных от демона ещё нет", Tone::Dim, 0)],
+        );
+        return Vec::new();
+    }
     if subs.is_empty() {
         draw_setup(&mut inner, 0, app, Tone::Plain);
         return Vec::new();
@@ -1863,18 +1882,26 @@ fn settings_details(
         inner.line(row, 0, vec![Seg::new(line, Tone::Plain, 0)]);
         row += 1;
     }
-    if let SettingsState::Failed(error) = &app.settings_state {
-        row += 1;
-        for line in wrap(&format!("Ошибка загрузки: {error}"), inner_width, 3) {
-            inner.line(row, 0, vec![Seg::new(line, Tone::Red, 0)]);
+    match &app.settings_state {
+        SettingsState::Loading => {
+            row += 1;
+            inner.line(row, 0, vec![Seg::new("Загрузка настроек…", Tone::Dim, 0)]);
             row += 1;
         }
-        inner.line(
-            row,
-            0,
-            vec![Seg::new("r — повторить запрос", Tone::Yellow, 0)],
-        );
-        row += 1;
+        SettingsState::Failed(error) => {
+            row += 1;
+            for line in wrap(&format!("Ошибка загрузки: {error}"), inner_width, 3) {
+                inner.line(row, 0, vec![Seg::new(line, Tone::Red, 0)]);
+                row += 1;
+            }
+            inner.line(
+                row,
+                0,
+                vec![Seg::new("r — повторить запрос", Tone::Yellow, 0)],
+            );
+            row += 1;
+        }
+        SettingsState::Ready => {}
     }
     row += 1;
     let (value, tone) = list_value(setting, &shown);
@@ -1886,8 +1913,10 @@ fn settings_details(
         setting.default_text(),
         Tone::Plain,
     );
-    let in_file = file_state(&shown.source);
-    row += detail(&mut inner, row, "В файле", in_file, Tone::Plain);
+    if !setting.is_view() {
+        let in_file = file_state(&shown.source);
+        row += detail(&mut inner, row, "В файле", in_file, Tone::Plain);
+    }
     row += 1;
     if app.input == InputMode::Field {
         let edit = app.field.display(inner_width.saturating_sub(2));
@@ -2012,11 +2041,12 @@ fn settings_text(canvas: &mut Canvas<'_>, app: &App, top: usize) {
         .filter(|(index, _)| *index == app.setting_cursor)
         .map(|(_, text)| text.clone());
     let (first, first_tone) = match &app.settings_state {
+        SettingsState::Loading => ("Загрузка настроек…".to_owned(), Tone::Dim),
         SettingsState::Failed(error) => (
             format!("Ошибка загрузки: {error} · r — повторить"),
             Tone::Red,
         ),
-        _ => match error {
+        SettingsState::Ready => match error {
             Some(text) => (text, Tone::Red),
             None => (setting.hint().to_owned(), Tone::Dim),
         },
