@@ -132,7 +132,7 @@ for name in "${!variants[@]}"; do
     fail "ctl print для $name не совпадает с эталоном"
   in_client "$ctl" install "${flags[@]}"
   in_client nft list table inet raycat >/dev/null || fail "после install нет таблицы ($name)"
-  in_client nft list table inet raycat | grep -q 'comment "raycat-owner"' ||
+  grep -q 'comment "raycat-owner"' < <(in_client nft list table inet raycat) ||
     fail "в таблице нет маркера владельца ($name)"
   [ "$(rule_count -4)" = 2 ] || fail "после install не два правила ip rule ($name)"
   [ "$(blackhole_count -4)" = 1 ] || fail "после install нет запасного blackhole-правила ($name)"
@@ -207,7 +207,7 @@ serve() {
 wait_listening() {
   local who=$1 kind=$2 want=$3 _
   for _ in $(seq 40); do
-    if "$who" ss -H -ln"$kind" | grep -q ":$want "; then
+    if grep -q ":$want " < <("$who" ss -H -ln"$kind"); then
       return 0
     fi
     sleep 0.25
@@ -221,12 +221,12 @@ stop_peers() {
   sudo pkill -f "[l]abel $label" || true
   for kind in t u; do
     for _ in $(seq 100); do
-      if ! "$who" ss -H -ln"$kind" | grep -q ":$want "; then
+      if ! grep -q ":$want " < <("$who" ss -H -ln"$kind"); then
         break
       fi
       sleep 0.1
     done
-    if "$who" ss -H -ln"$kind" | grep -q ":$want "; then
+    if grep -q ":$want " < <("$who" ss -H -ln"$kind"); then
       fail "сервер $label не остановился"
     fi
   done
@@ -502,7 +502,7 @@ echo "== kill switch без локальной сети: пересылка на
 serve in_lclient tcp --bind 10.88.0.10 --port 9200 --label fwd
 wait_listening in_lclient t 9200
 in_lrouter "$ctl" install --kill-switch
-if ! in_lrouter nft list chain inet raycat forward | grep -qE '^[[:space:]]+drop$'; then
+if ! grep -qE '^[[:space:]]+drop$' < <(in_lrouter nft list chain inet raycat forward); then
   fail "в цепочке forward нет завершающего drop"
 fi
 lan_no_leaks "tcp 203.0.113.1 8080" "udp 203.0.113.1 9090"

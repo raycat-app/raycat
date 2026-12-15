@@ -593,12 +593,13 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
         run: bash .github/release/release.sh publish "v$VERSION"
       - name: "Образы: rolling-теги"
+        env:
+          REPO: ${{ steps.push.outputs.name }}
+          INDEX: ${{ steps.push.outputs.index }}
+          NOAES: ${{ steps.push.outputs.noaes }}
         run: |
           if [ "$DRY_RUN" = true ]; then insecure=true; else insecure=false; fi
-          REPO="${{ steps.push.outputs.name }}" \
-            INDEX="${{ steps.push.outputs.index }}" \
-            NOAES="${{ steps.push.outputs.noaes }}" \
-            ROLLING=latest \
+          ROLLING=latest \
             MINOR_TAG="${VERSION%.*}" \
             INSECURE_REGISTRY="$insecure" \
             bash .github/release/rolling-tags.sh
