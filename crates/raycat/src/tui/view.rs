@@ -94,6 +94,7 @@ pub(super) fn draw_at(frame: &mut Frame<'_>, app: &mut App, palette: Palette, zo
 
 fn compose(canvas: &mut Canvas<'_>, app: &mut App, zone: &TimeZone) {
     if canvas.width < MIN_WIDTH || canvas.height < MIN_HEIGHT {
+        app.too_small = true;
         let need = format!("{MIN_WIDTH}×{MIN_HEIGHT}");
         let full = format!(
             "Мало места: {}×{}, нужно {need}",
@@ -107,6 +108,7 @@ fn compose(canvas: &mut Canvas<'_>, app: &mut App, zone: &TimeZone) {
         canvas.line(0, 0, vec![Seg::new(text, Tone::Yellow, 0)]);
         return;
     }
+    app.too_small = false;
     tabs(canvas, app);
     let status = status_rows(app, canvas.width);
     // Строки состояния и строка клавиш внизу; тело вкладки занимает всё между шапкой и ними.
@@ -1392,7 +1394,7 @@ mod tests {
         assert_eq!(active.fg, Some(Color::Indexed(111)));
         assert!(active.add_modifier.contains(Modifier::UNDERLINED));
         let other = buffer[(x("1 Обзор"), 1)].style();
-        assert_eq!(other.fg, Some(Color::Indexed(245)));
+        assert_eq!(other.fg, Some(Color::Indexed(248)));
         assert!(!other.add_modifier.contains(Modifier::UNDERLINED));
         let painted = |cell: &Cell| cell.bg != Color::Reset && cell.bg != Color::Indexed(236);
         assert!(!any_cell(buffer, painted));
@@ -1511,6 +1513,7 @@ mod tests {
         let mut app = sample_app();
         on_nodes(&mut app);
         press(&mut app, KeyCode::Char('x'));
+        app.apply(Msg::Settings(Ok(SettingsView { items: Vec::new() })));
         screen(&mut app, 100, 30);
         assert!(app.exclude.is_some());
         let cancel = app.hit_at(Target::Key(KeyCode::Esc)).unwrap();
@@ -2057,7 +2060,7 @@ mod tests {
             assert_eq!(style.fg, Some(Color::Indexed(255)), "{key}");
             assert!(style.add_modifier.contains(Modifier::BOLD), "{key}");
             // Пробел, потом подпись серым; фона нет ни у клавиши, ни у подписи.
-            assert_eq!(buffer[(x + 2, y)].fg, Color::Indexed(245), "{key}");
+            assert_eq!(buffer[(x + 2, y)].fg, Color::Indexed(248), "{key}");
             assert_eq!(buffer[(x, y)].bg, Color::Reset, "{key}");
         }
         let at = app.hit_at(Target::Key(KeyCode::Char('u'))).unwrap();
@@ -2429,6 +2432,7 @@ mod tests {
         let mut app = sample_app();
         press(&mut app, KeyCode::Char('3'));
         press(&mut app, KeyCode::Char('m'));
+        app.apply(Msg::Settings(Ok(SettingsView { items: Vec::new() })));
         for c in "DE*".chars() {
             press(&mut app, KeyCode::Char(c));
         }
@@ -2491,27 +2495,46 @@ mod tests {
     }
 
     #[test]
-    fn the_first_run_points_to_init_or_the_config_file_on_every_empty_tab() {
-        let mut app = App::new(NOW);
+    fn the_first_run_points_to_a_safe_init_or_the_config_file_on_every_empty_tab() {
+        let mut status = sample_status();
+        status.subscriptions.clear();
+        let mut app = app_with(status, Vec::new());
         for (key, name) in [
             (KeyCode::Char('1'), "обзор"),
             (KeyCode::Char('3'), "подписки"),
+            (KeyCode::Char('2'), "узлы"),
         ] {
             press(&mut app, key);
-            let lines = screen(&mut app, 160, 30);
+            let width = if name == "узлы" { 100 } else { 160 };
+            let lines = screen(&mut app, width, 30);
+            let text = lines.join(" ");
+            assert!(text.contains("Подписок нет"), "{name}: {lines:?}");
+            assert!(text.contains("printf"), "{name}: {lines:?}");
+            assert!(text.contains("raycat init"), "{name}: {lines:?}");
+            assert!(text.contains("--subscription-file -"), "{name}: {lines:?}");
+            assert!(!text.contains("--subscription <url>"), "{name}: {lines:?}");
             assert!(
-                has_line(&lines, "raycat init --subscription"),
+                text.contains("/etc/raycat/config.toml"),
                 "{name}: {lines:?}"
             );
+            assert!(text.contains("raycat reload"), "{name}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn without_status_the_onboarding_waits_for_data() {
+        let mut app = App::new(NOW);
+        for key in [KeyCode::Char('1'), KeyCode::Char('2'), KeyCode::Char('3')] {
+            press(&mut app, key);
+            let lines = screen(&mut app, 100, 30);
+            let text = lines.join(" ");
+            assert!(!text.contains("Подписок нет"), "{key:?}: {lines:?}");
+            assert!(!text.contains("raycat init"), "{key:?}: {lines:?}");
             assert!(
-                has_line(&lines, "/etc/raycat/config.toml"),
-                "{name}: {lines:?}"
+                text.contains("данных от демона ещё нет"),
+                "{key:?}: {lines:?}"
             );
         }
-        press(&mut app, KeyCode::Char('2'));
-        let lines = screen(&mut app, 100, 30);
-        assert!(has_line(&lines, "raycat init --subscription"), "{lines:?}");
-        assert!(has_line(&lines, "raycat reload"), "{lines:?}");
     }
 
     #[test]
@@ -2608,5 +2631,75 @@ mod tests {
             .find(|line| line.contains("Новое значение"))
             .unwrap();
         assert!(line.contains("[█9"), "{line:?}");
+    }
+
+    #[test]
+    fn too_small_ignores_keys_and_mouse_except_quit() {
+        let mut app = sample_app();
+        let narrow = screen(&mut app, 44, 12);
+        assert_eq!(narrow[0], "Мало места: 44×12, нужно 56×12");
+        assert!(app.too_small);
+        let tab = app.tab;
+        for key in [
+            KeyCode::Char('2'),
+            KeyCode::Char('5'),
+            KeyCode::Char('?'),
+            KeyCode::Esc,
+            KeyCode::Enter,
+        ] {
+            press(&mut app, key);
+        }
+        assert_eq!(app.tab, tab);
+        assert_eq!(app.input, InputMode::Normal);
+        assert!(!app.quit);
+        let _ = click(&mut app, (2, 2));
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            Instant::now(),
+        );
+        assert_eq!(app.tab, tab);
+        assert!(screen(&mut app, 56, 12).len() > 1);
+        assert!(!app.too_small);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.tab, Tab::Nodes);
+
+        let _ = screen(&mut app, 44, 12);
+        assert!(app.too_small);
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.quit);
+
+        let mut by_signal = sample_app();
+        let _ = screen(&mut by_signal, 44, 12);
+        by_signal.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(by_signal.quit);
+    }
+
+    #[test]
+    fn settings_show_loading_and_actual_view_mode_without_a_file_source() {
+        let mut app = sample_app();
+        press(&mut app, KeyCode::Char('5'));
+        let wide = screen(&mut app, 120, 30);
+        assert!(has_line(&wide, "Загрузка настроек"), "{wide:?}");
+        let narrow = screen(&mut app, 56, 30);
+        assert!(has_line(&narrow, "Загрузка настроек"), "{narrow:?}");
+
+        on_settings(&mut app);
+        app.setting_cursor = Setting::Names.row();
+        let wide = screen(&mut app, 120, 40);
+        assert!(has_line(&wide, "Значки в именах"), "{wide:?}");
+        assert!(!has_line(&wide, "В файле"), "{wide:?}");
+        assert!(!has_line(&wide, "вид TUI"), "{wide:?}");
+
+        app.setting_cursor = Setting::Colors.row();
+        app.color_allowed = false;
+        let wide = screen(&mut app, 120, 40);
+        assert!(has_line(&wide, "без цвета"), "{wide:?}");
+        assert!(!has_line(&wide, "В файле"), "{wide:?}");
+        assert!(!has_line(&wide, "вид TUI"), "{wide:?}");
     }
 }
