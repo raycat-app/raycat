@@ -3,7 +3,6 @@
 //! xray собирается из кэша, и xray перезапускается, только если его конфиг изменился.
 //! Остальные ключи демон держит прежними до перезапуска (см. `restart_keys`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -78,17 +77,18 @@ impl ConfigFile {
     }
 
     fn parse(&self, text: &str) -> Result<Config, Refusal> {
-        Config::from_toml_str(text, &self.env).map_err(|error| Refusal::Invalid(error.to_string()))
+        Config::from_toml_str_with_root(text, &self.env, self.root)
+            .map_err(|error| Refusal::Invalid(error.to_string()))
     }
 
-    /// Путь файла и его текст.
+    /// Путь файла и его текст: те же root-проверки и лимит 1 `МиБ`, что при загрузке.
     fn text(&self) -> Result<(PathBuf, String), Refusal> {
         let file = self.resolved().ok_or_else(|| {
             Refusal::NotFound(
                 "файл настроек не найден: создайте его командой raycat init".to_owned(),
             )
         })?;
-        let text = fs::read_to_string(&file).map_err(|error| {
+        let (text, _) = raycat_config::read_file_text(&file, self.root).map_err(|error| {
             Refusal::Unavailable(format!("не удалось прочитать {}: {error}", file.display()))
         })?;
         Ok((file, text))
@@ -603,6 +603,37 @@ mod tests {
         assert!(change(&item).unwrap().value.is_none());
         item.value = SettingValue::Number(4);
         assert!(change(&item).unwrap().value.is_some());
+    }
+
+    #[test]
+    fn config_file_text_applies_root_checks_and_the_size_limit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[[subscription]]\nname = \"main\"\nurl = \"https://example.com/sub/abcd\"\napp = \"happ\"\nplatform = \"windows\"\n",
+        )
+        .unwrap();
+        let file = ConfigFile {
+            path: Some(path.clone()),
+            env: Env::new(),
+            root: true,
+        };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(file.text().is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if let Err(error) = file.text() {
+            panic!("{error:?}");
+        }
+        std::fs::write(&path, vec![b' '; (1 << 20) + 1]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = file.text().unwrap_err();
+        assert!(
+            format!("{error:?}").contains("1 МиБ") || format!("{error:?}").contains("больше"),
+            "{error:?}"
+        );
     }
 
     #[test]

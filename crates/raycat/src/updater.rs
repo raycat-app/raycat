@@ -174,15 +174,6 @@ impl Source {
         self.emulation.headers(url, now_unix())
     }
 
-    pub(crate) fn send_with(
-        &self,
-        url: &Url,
-        headers: &[(String, String)],
-        deadline: Instant,
-    ) -> Result<Response> {
-        self.send_via(url, headers, None, deadline)
-    }
-
     /// Запрос по адресу, который выбрал пользователь (`provider == false`), или
     /// провайдер. Провайдерский переход перед запросом разрешается, проверяется и
     /// закрепляется: адрес не должен вести во внутреннюю сеть.
@@ -202,10 +193,7 @@ impl Source {
         provider: bool,
         deadline: Instant,
     ) -> Result<Response> {
-        if !provider {
-            return self.send_with(url, headers, deadline);
-        }
-        let addrs = provider_addresses(&self.client, url, deadline)?;
+        let addrs = checked_addresses(&self.client, url, provider, deadline)?;
         self.send_via(url, headers, Some(&addrs), deadline)
     }
 
@@ -289,8 +277,12 @@ impl Source {
         let secure = configured
             .as_ref()
             .is_some_and(|url| url.scheme == Scheme::Https);
-        let configured_host = configured.as_ref().map(|url| url.host.clone());
-        let provider = |url: &Url| configured_host.as_deref() != Some(url.host.as_str());
+        let origin = configured.clone();
+        let provider = |url: &Url| {
+            origin
+                .as_ref()
+                .is_none_or(|origin| !same_origin(origin, url))
+        };
         let replaced = state.replaced_url.as_deref().and_then(parse_url);
         let replaced_is_fresh =
             state.replaced_at == 0 || now.saturating_sub(state.replaced_at) <= REPLACED_TTL;
@@ -329,10 +321,17 @@ pub(crate) struct Resume {
     pub(crate) next_update: u64,
 }
 
-/// Адрес подписки и признак того, что провайдер увёл её на другой хост. Адрес на хосте
-/// из настроек уже выбран пользователем (self-hosted панель или её другой порт), поэтому
-/// не проверяется. Адрес на чужом хосте перед запросом разрешается и проверяется:
-/// токен подписки не должен уйти в локальную сеть или к служебному адресу.
+/// Полное происхождение адреса: схема, хост и порт. Смена любого из них — уже
+/// провайдерский переход, даже если хост остался прежним.
+pub(crate) fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme == right.scheme && left.host == right.host && left.port == right.port
+}
+
+/// Адрес подписки и признак того, что провайдер увёл её на другое происхождение.
+/// Адрес из настроек выбран пользователем, поэтому для него допустимы и приватные
+/// адреса (self-hosted панель); но резолв и закрепление адресов выполняются всегда,
+/// чтобы DNS rebinding не увёл соединение на другой IP. Адрес на чужом origin
+/// обязан вести в публичную сеть: токен подписки не должен уйти во внутреннюю сеть.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub(crate) url: Url,
@@ -370,42 +369,84 @@ fn public_ip(ip: IpAddr) -> bool {
 }
 
 fn public_v4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
+    let o = ip.octets();
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_multicast()
         || ip.is_broadcast()
-        || octets[0] == 0
-        || octets[0] >= 240
-        || (octets[0] == 100 && (octets[1] & 0xc0) == 64))
+        || o[0] == 0
+        || o[0] >= 240
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        // 192.0.0.0/24, 192.88.99.0/24, 192.0.2.0/24 (TEST-NET-1)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        // 198.18.0.0/15 (benchmark)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        // 198.51.100.0/24 (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        // 192.31.196.0/24, 192.52.193.0/24, 192.175.48.0/24 (AS112/special)
+        || (o[0] == 192 && o[1] == 31 && o[2] == 196)
+        || (o[0] == 192 && o[1] == 52 && o[2] == 193)
+        || (o[0] == 192 && o[1] == 175 && o[2] == 48))
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
+    let s = ip.segments();
+    let discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+    let ipv4_mapped = s[0..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff;
+    let ipv4_compatible = s[0..6] == [0, 0, 0, 0, 0, 0];
+    let ipv4_translated = s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0;
+    let nat64 = s[0] == 0x0064 && s[1] == 0xff9b;
+    let six_to_four = s[0] == 0x2002;
+    let teredo = s[0] == 0x2001 && s[1] == 0;
+    let documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+    let orchid = s[0] == 0x2001 && matches!(s[1] & 0xfff0, 0x0010 | 0x0020);
+    let benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
+    let documentation_v2 = (s[0] & 0xfff0) == 0x3ff0 && (s[1] & 0xf000) == 0;
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] & 0xffc0) == 0xfec0
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || discard
+        || ipv4_mapped
+        || ipv4_compatible
+        || ipv4_translated
+        || nat64
+        || six_to_four
+        || teredo
+        || documentation
+        || orchid
+        || benchmarking
+        || documentation_v2
+        || s[0] == 0x5f00
         || ip.to_ipv4().is_some_and(|ip| !public_v4(ip)))
 }
 
-/// Разрешает провайдерский адрес и закрепляет его: все адреса DNS должны быть
-/// публичными, а соединение пойдёт ровно по проверенным адресам.
-fn provider_addresses(client: &Client, url: &Url, deadline: Instant) -> Result<Vec<SocketAddr>> {
+/// Разрешает адрес и закрепляет его: соединение пойдёт ровно по проверенным адресам,
+/// а для провайдерского перехода все адреса DNS должны быть публичными.
+fn checked_addresses(
+    client: &Client,
+    url: &Url,
+    provider: bool,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>> {
     let addrs = client
         .resolve_until(url, deadline)
         .with_context(|| format!("проверка адреса {}", redact(url)))?;
-    for addr in &addrs {
-        if !public_ip(addr.ip()) {
-            bail!(
-                "адрес {} для {} ведёт во внутреннюю сеть; провайдерский переход отклонён",
-                addr.ip(),
-                redact(url)
-            );
+    if provider {
+        for addr in &addrs {
+            if !public_ip(addr.ip()) {
+                bail!(
+                    "адрес {} для {} ведёт во внутреннюю сеть; провайдерский переход отклонён",
+                    addr.ip(),
+                    redact(url)
+                );
+            }
         }
     }
     Ok(addrs)
@@ -462,7 +503,7 @@ pub(crate) fn follow(
         if url.scheme == Scheme::Https && next.scheme == Scheme::Http {
             bail!("перенаправление с https на http отклонено");
         }
-        provider = provider || next.host != url.host;
+        provider = provider || !same_origin(&url, &next);
         url = next;
     }
     bail!("больше {MAX_REDIRECTS} перенаправлений подряд")
@@ -530,11 +571,18 @@ pub(crate) fn moved_to(info: &ProviderInfo, requested: &Url, served: &Url) -> Op
 
 fn with_host(url: &Url, domain: &str) -> Option<Url> {
     let domain = domain.trim();
-    let unfit = |c: char| matches!(c, '/' | '?' | '#' | '@') || c.is_whitespace() || c.is_control();
+    // `new-domain` — только имя хоста: порт, путь, логин и скобки IPv6 не пропускаем.
+    let unfit = |c: char| {
+        matches!(c, '/' | '?' | '#' | '@' | ':' | '[' | ']') || c.is_whitespace() || c.is_control()
+    };
     if domain.is_empty() || domain.contains(unfit) {
         return None;
     }
-    Url::parse(&format!("https://{domain}{}", url.target)).ok()
+    let mut target = Url::parse(&format!("https://{domain}{}", url.target)).ok()?;
+    if url.scheme == Scheme::Https {
+        target.port = url.port;
+    }
+    Some(target)
 }
 
 pub(crate) enum Outcome {
@@ -977,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn only_cross_host_redirects_are_provider_chosen() {
+    fn only_cross_origin_redirects_are_provider_chosen() {
         let mut seen = Vec::new();
         let mut send = |url: &Url, provider: bool| -> Result<Response> {
             seen.push((url.host.clone(), provider));
@@ -1004,6 +1052,29 @@ mod tests {
     }
 
     #[test]
+    fn a_same_host_redirect_to_another_port_is_provider_chosen() {
+        let mut seen = Vec::new();
+        let mut send = |url: &Url, provider: bool| -> Result<Response> {
+            seen.push((url.port, provider));
+            Ok(match url.target.as_str() {
+                "/start" => response(
+                    302,
+                    &[("Location", "https://panel.example.com:8443/final")],
+                    "",
+                ),
+                _ => response(200, &[], "ok"),
+            })
+        };
+        follow(
+            &configured("https://panel.example.com/start"),
+            &mut send,
+            deadline(),
+        )
+        .unwrap();
+        assert_eq!(seen, [(443, false), (8443, true)]);
+    }
+
+    #[test]
     fn provider_addresses_must_be_public() {
         for text in [
             "127.0.0.1",
@@ -1011,6 +1082,13 @@ mod tests {
             "169.254.169.254",
             "0.0.0.0",
             "100.64.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "192.88.99.1",
             "224.0.0.1",
             "255.255.255.255",
             "::1",
@@ -1018,6 +1096,15 @@ mod tests {
             "fe80::1",
             "ff02::1",
             "::ffff:127.0.0.1",
+            "::ffff:1.1.1.1",
+            "::1.1.1.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::101:101",
+            "2002:7f00:1::1",
+            "2001::1",
+            "2001:db8::1",
+            "100::1",
+            "3fff::1",
         ] {
             let ip: IpAddr = text.parse().unwrap();
             assert!(!public_ip(ip), "{text}");
@@ -1197,12 +1284,32 @@ mod tests {
         assert!(!list[0].provider);
 
         let state = SubState {
-            fallback_url: Some("https://main.example.com:8443/reserve/bbbb".to_owned()),
+            fallback_url: Some("https://main.example.com/reserve/bbbb".to_owned()),
             ..SubState::default()
         };
         let list = source.candidates(&state, 1_000);
         assert_eq!(list.len(), 2);
         assert!(!list[1].provider);
+
+        // Тот же хост, но другой порт — уже провайдерский переход.
+        let state = SubState {
+            fallback_url: Some("https://main.example.com:8443/reserve/bbbb".to_owned()),
+            ..SubState::default()
+        };
+        let list = source.candidates(&state, 1_000);
+        assert_eq!(list.len(), 2);
+        assert!(list[1].provider);
+
+        // Смена схемы на том же хосте и порту — тоже смена origin.
+        let (_, http_source) = source_for("http://main.example.com/sub/aaaa");
+        let state = SubState {
+            fallback_url: Some("https://main.example.com/sub/aaaa".to_owned()),
+            ..SubState::default()
+        };
+        let list = http_source.candidates(&state, 1_000);
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].provider);
+        assert!(list[1].provider);
     }
 
     #[test]
@@ -1359,6 +1466,14 @@ mod tests {
             &requested,
         );
         assert_eq!(target, Some(url("https://new.example.com/sub/abcd?x=1")));
+
+        let requested = url("https://old.example.com:8443/sub/abcd");
+        let target = moved_to(
+            &moved(None, Some("new.example.com")),
+            &requested,
+            &requested,
+        );
+        assert_eq!(target, Some(url("https://new.example.com:8443/sub/abcd")));
     }
 
     #[test]
@@ -1405,6 +1520,8 @@ mod tests {
         for domain in [
             "evil.example.com/x",
             "user@evil.example.com",
+            "evil.example.com:8443",
+            "[::1]",
             "a b",
             "a?b",
             "",
@@ -1716,7 +1833,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_from_an_earlier_answer_is_used_when_the_main_address_dies() {
+    fn a_private_fallback_on_another_port_is_refused_as_provider_chosen() {
         let reserve = FakePanel::start(|_| http_response("200 OK", &[], LINKS));
         let reserve_url = reserve.url("/reserve/tokenABCD");
         let main = FakePanel::start(move |_| {
@@ -1737,8 +1854,11 @@ mod tests {
         drop(main);
 
         let second = refresh(&source, &store, 0, 2_000);
-        assert!(matches!(second.outcome, Outcome::Applied(_)));
-        assert_eq!(reserve.requests().len(), 1);
+        let Outcome::Failed(reason) = second.outcome else {
+            panic!("приватный fallback на другом порту должен быть отклонён");
+        };
+        assert!(reason.contains("внутреннюю сеть"), "{reason}");
+        assert_eq!(reserve.requests(), Vec::<String>::new());
     }
 
     #[test]

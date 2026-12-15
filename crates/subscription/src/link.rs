@@ -717,6 +717,31 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_sockopt_in_extra_is_cleaned() {
+        let stream = json!({
+            "network": "xhttp",
+            "xhttpSettings": {"path": "/x", "extra": {
+                "downloadSettings": {"SockOpt": {
+                    "tproxy": "tproxy",
+                    "TCPFASTOPEN": true
+                }}
+            }}
+        });
+        let outbound = outbound(
+            "vless",
+            json!({"address": "x.example.com", "port": 443}),
+            Some(stream),
+        );
+        let download = &outbound["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"];
+        let sockopt = &download["sockopt"];
+        assert!(download.get("SockOpt").is_none());
+        assert!(sockopt.get("tproxy").is_none());
+        assert_eq!(sockopt["tcpFastOpen"], true);
+        let text = serde_json::to_string(&outbound).unwrap();
+        assert!(!text.contains("SockOpt"), "{text}");
+    }
+
+    #[test]
     fn broken_xhttp_extra_is_a_warning() {
         let parsed = parsed(&format!(
             "vless://{UUID}@x.example.com:443?type=xhttp&extra=nope"

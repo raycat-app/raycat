@@ -18,6 +18,7 @@ path = "src/bin/config-schema.rs"
 required-features = ["schema"]
 
 [dependencies]
+libc.workspace = true
 raycat-netfilter.workspace = true
 schemars = { workspace = true, optional = true }
 serde.workspace = true

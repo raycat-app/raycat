@@ -18,6 +18,7 @@ use crate::client::remaining;
 use crate::socket;
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
+const HOSTS: &str = "/etc/hosts";
 /// Явный список DNS-серверов: заменяет `/etc/resolv.conf` для служебных запросов.
 const DNS_ENV: &str = "RAYCAT_DNS";
 /// Используется, если в настройках резолвера нет ни одного доступного отсюда сервера.
@@ -30,9 +31,28 @@ const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 const MAX_TCP_ANSWER: usize = 64 * 1024;
 
-/// Нужно ли искать `host` в обход системного резолвера.
+/// Нужно ли искать `host` в обход системного резолвера. Имена из `/etc/hosts`
+/// (например, локальная панель `panel.lan`) остаются системному резолверу: glibc
+/// отвечает на них из файла, не отправляя DNS-запрос наружу.
 pub(crate) fn needs_marked_lookup(host: &str) -> bool {
-    host.contains('.') && host.parse::<IpAddr>().is_err()
+    if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let hosts = std::fs::read_to_string(HOSTS).unwrap_or_default();
+    !hosts_has_name(&hosts, host)
+}
+
+fn hosts_has_name(hosts: &str, host: &str) -> bool {
+    let target = host.trim_end_matches('.');
+    hosts.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        let mut fields = line.split_whitespace();
+        let Some(address) = fields.next() else {
+            return false;
+        };
+        address.parse::<IpAddr>().is_ok()
+            && fields.any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(target))
+    })
 }
 
 /// Адреса `host`, полученные от upstream-серверов через сокеты с меткой `mark`:
@@ -431,6 +451,19 @@ mod tests {
         assert!(!needs_marked_lookup("squid"), "имена сервисов compose");
         assert!(!needs_marked_lookup("203.0.113.7"));
         assert!(!needs_marked_lookup("2001:db8::1"));
+    }
+
+    #[test]
+    fn etc_hosts_names_are_left_to_the_system_resolver() {
+        let text = "127.0.0.1 localhost\n\
+                    192.168.0.10 panel.lan panel  # локальная панель\n\
+                    2001:db8::10 v6.example.net.\n\
+                    not-an-address fake.example.com";
+        assert!(hosts_has_name(text, "panel.lan"));
+        assert!(hosts_has_name(text, "PANEL"));
+        assert!(hosts_has_name(text, "v6.example.net"));
+        assert!(!hosts_has_name(text, "fake.example.com"));
+        assert!(!hosts_has_name(text, "other.example.com"));
     }
 
     #[test]

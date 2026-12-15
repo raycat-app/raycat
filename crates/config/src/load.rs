@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -8,6 +7,7 @@ use crate::envvars;
 use crate::error::{Error, Problems};
 use crate::model::Config;
 use crate::raw::Raw;
+use crate::secure::{self, OpenError};
 use crate::suggest;
 use crate::validate;
 
@@ -24,22 +24,28 @@ impl Config {
         match settings_path(path, env) {
             Some(file) => {
                 let (text, warnings) = read(&file, root)?;
-                let mut config = Self::from_toml_str(&text, env)?;
+                let mut config = Self::from_toml_str_with_root(&text, env, root)?;
                 config.warnings.extend(warnings);
                 Ok(config)
             }
-            None => Self::from_toml_str("", env),
+            None => Self::from_toml_str_with_root("", env, root),
         }
     }
 
     pub fn from_toml_str(text: &str, env: &Env) -> Result<Self, Error> {
+        Self::from_toml_str_with_root(text, env, false)
+    }
+
+    /// То же, что [`Config::from_toml_str`], с явным признаком root: от него зависят
+    /// проверки владельца, режима и символических ссылок у `url_file` и `auth_file`.
+    pub fn from_toml_str_with_root(text: &str, env: &Env, root: bool) -> Result<Self, Error> {
         if !u64::try_from(text.len()).is_ok_and(|len| len <= MAX_FILE_BYTES) {
             return Err(Error::Parse("файл настроек больше 1 МиБ".to_owned()));
         }
         let mut raw = parse(text)?;
         let mut problems = Problems::default();
         envvars::apply(&mut raw, env, &mut problems);
-        validate::build(&raw, problems)
+        validate::build(&raw, problems, root)
     }
 }
 
@@ -60,10 +66,18 @@ pub(crate) fn read(path: &Path, root: bool) -> Result<(String, Vec<String>), Err
         source,
         root,
     };
-    let file = File::open(path).map_err(fail)?;
+    let (file, metadata) = match secure::open_checked(path, root) {
+        Ok((file, metadata)) => (file, metadata),
+        Err(OpenError::Io(source)) => return Err(fail(source)),
+        Err(OpenError::Insecure(message)) => {
+            return Err(Error::Insecure {
+                path: path.to_path_buf(),
+                message,
+            });
+        }
+    };
     let mut warnings = Vec::new();
     if root {
-        let metadata = file.metadata().map_err(fail)?;
         if let Some(message) = unsafe_mode(path, metadata.permissions().mode()) {
             return Err(Error::Insecure {
                 path: path.to_path_buf(),
@@ -78,18 +92,20 @@ pub(crate) fn read(path: &Path, root: bool) -> Result<(String, Vec<String>), Err
     file.take(MAX_FILE_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(fail)?;
+    if u64::try_from(text.len()).is_ok_and(|len| len > MAX_FILE_BYTES) {
+        return Err(Error::Parse("файл настроек больше 1 МиБ".to_owned()));
+    }
     Ok((text, warnings))
+}
+
+/// Текст файла настроек с теми же root-проверками и лимитом 1 `МиБ`, что у [`Config::load`].
+pub fn read_file_text(path: &Path, root: bool) -> Result<(String, Vec<String>), Error> {
+    read(path, root)
 }
 
 /// root-демон не должен читать файл, который может изменить кто-то ещё.
 fn unsafe_mode(path: &Path, mode: u32) -> Option<String> {
-    (mode & 0o022 != 0).then(|| {
-        format!(
-            "файл доступен на запись группе или всем (права {:03o}); нужны права 0600: chmod 600 {}",
-            mode & 0o777,
-            path.display()
-        )
-    })
+    secure::private_file_problem(path, mode)
 }
 
 /// Файл из Docker-тома принадлежит пользователю хоста. Это предупреждение, а не отказ:
@@ -179,6 +195,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("raycat-load-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
 
@@ -192,10 +209,12 @@ mod tests {
         assert!(matches!(error, Error::Insecure { .. }), "{error}");
         assert!(error.to_string().contains("chmod 600"), "{error}");
 
-        // Права на чтение группе и остальным сами по себе не дают подменить файл:
-        // root-демон читает 0644, а запись (edit::write) сузит права до 0600.
+        // Для root недостаточно запретить только запись: чтение секретов группой
+        // и остальными тоже отклоняется.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(read(&path, true).unwrap().0, "old = 1\n");
+        let error = read(&path, true).unwrap_err();
+        assert!(matches!(error, Error::Insecure { .. }), "{error}");
+        assert!(error.to_string().contains("chmod 600"), "{error}");
 
         // Пользователю собственный файл с такими правами читать можно.
         assert_eq!(read(&path, false).unwrap().0, "old = 1\n");
@@ -206,12 +225,35 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_check_names_only_group_and_world_writes() {
+    fn root_refuses_a_writable_parent_directory_and_a_symlink_path() {
+        let dir = scratch("parent");
+        let path = dir.join("config.toml");
+        fs::write(&path, "old = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let error = read(&path, true).unwrap_err();
+        assert!(matches!(error, Error::Insecure { .. }), "{error}");
+        assert!(error.to_string().contains("каталог"), "{error}");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let error = read(&link, true).unwrap_err();
+        assert!(matches!(error, Error::Insecure { .. }), "{error}");
+        assert!(error.to_string().contains("ссылк"), "{error}");
+
+        // Пользовательский режим симлинк по-прежнему читает.
+        assert_eq!(read(&link, false).unwrap().0, "old = 1\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_mode_check_rejects_any_group_or_other_access() {
         let path = Path::new("/etc/raycat/config.toml");
-        for mode in [0o644, 0o640, 0o600, 0o400, 0o700] {
+        for mode in [0o600, 0o400, 0o700] {
             assert_eq!(unsafe_mode(path, mode), None, "{mode:o}");
         }
-        for mode in [0o664, 0o646, 0o606, 0o777] {
+        for mode in [0o644, 0o640, 0o604, 0o664, 0o646, 0o606, 0o777] {
             assert!(unsafe_mode(path, mode).is_some(), "{mode:o}");
         }
     }

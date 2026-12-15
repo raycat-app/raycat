@@ -19,13 +19,16 @@ pub fn redact(url: &str) -> String {
 /// Маскирует в тексте секретные части ссылок подписки: панели повторяют ссылку в
 /// `profile-web-page-url`, `fallback-url` и объявлениях.
 pub fn redact_in(text: &str, urls: &[&str]) -> String {
-    let mut found: Vec<&str> = urls.iter().copied().flat_map(secrets).collect();
+    let mut found: Vec<String> = urls.iter().copied().flat_map(secrets).collect();
     // Сначала длинные: короткий секрет может входить в длинный.
-    found.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    found.sort_by_key(|secret| std::cmp::Reverse(secret.chars().count()));
     found.dedup();
     let mut out = text.to_owned();
     for secret in found {
-        out = out.replace(secret, &format!("…{}", tail(secret)));
+        if secret.is_empty() {
+            continue;
+        }
+        out = out.replace(&secret, &format!("…{}", tail(&secret)));
     }
     out
 }
@@ -37,21 +40,92 @@ fn tail(text: &str) -> String {
 
 /// Части пути и запроса, похожие на токен: не короче 8 символов, с цифрой или
 /// заглавными и строчными буквами сразу (не слова вроде `subscription`), а также
-/// последний сегмент пути.
-fn secrets(url: &str) -> Vec<&str> {
+/// последний сегмент пути. Значения параметров `token`, `key`, `access`, `sub`
+/// секретны независимо от вида; для них собираются и исходное, и percent-decoded
+/// значение, чтобы панель не могла обойти маскировку другой формой записи.
+fn secrets(url: &str) -> Vec<String> {
+    let mut found = Vec::new();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let target = rest.find('/').map_or("", |index| &rest[index..]);
-    let mut found: Vec<&str> = target
-        .split(['/', '?', '&', '=', '#'])
-        .filter(|part| looks_like_token(part))
-        .collect();
-    let path = target.split(['?', '#']).next().unwrap_or("");
-    if let Some(last) = path.trim_end_matches('/').rsplit('/').next()
-        && last.chars().count() >= 8
-    {
-        found.push(last);
+    let target = rest.find(['/', '?']).map_or("", |index| &rest[index..]);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = path.split('#').next().unwrap_or(path);
+
+    for part in target.split(['/', '?', '&', '=', '#']) {
+        push_raw_and_decoded(&mut found, part);
+    }
+    for segment in path.split('/') {
+        let decoded = percent_decode(segment);
+        let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let is_last_secret = segment == last && decoded.chars().count() >= 8;
+        if is_last_secret || looks_like_token(&decoded) {
+            if !segment.is_empty() {
+                found.push(segment.to_owned());
+            }
+            if !decoded.is_empty() {
+                found.push(decoded);
+            }
+        }
+    }
+    for pair in query.split('#').next().unwrap_or("").split('&') {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(raw_key).to_ascii_lowercase();
+        let decoded_value = percent_decode(raw_value);
+        let sensitive = matches!(key.as_str(), "token" | "key" | "access" | "sub")
+            || key.ends_with("_token")
+            || key.ends_with("_key")
+            || key.starts_with("access_");
+        if (sensitive || looks_like_token(raw_value) || looks_like_token(&decoded_value))
+            && !raw_value.is_empty()
+        {
+            found.push(raw_value.to_owned());
+            if !decoded_value.is_empty() {
+                found.push(decoded_value);
+            }
+        }
     }
     found
+}
+
+fn push_raw_and_decoded(found: &mut Vec<String>, part: &str) {
+    if !looks_like_token(part) {
+        return;
+    }
+    found.push(part.to_owned());
+    let decoded = percent_decode(part);
+    if !decoded.is_empty() {
+        found.push(decoded);
+    }
+}
+
+/// Декодирует `%XX` в байты и собирает строку; нужно для сравнения с тем, как токен
+/// может быть записан в ответе панели.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn looks_like_token(part: &str) -> bool {
@@ -125,6 +199,24 @@ mod tests {
         assert_eq!(
             redact_in("см. https://sub.example.com/abcdefghijkl", &urls),
             "см. https://sub.example.com/…ijkl"
+        );
+    }
+
+    #[test]
+    fn lowercase_query_parameters_and_percent_encoded_secrets_are_redacted() {
+        let urls = [
+            "https://sub.example.com/api/sub/abcd?token=abcdefghijklmnop",
+            "https://sub.example.com/api/sub/abcd?Token=SuperSecretValue&access=short",
+        ];
+        assert_eq!(redact_in("token: abcdefghijklmnop", &urls), "token: …mnop");
+        assert_eq!(
+            redact_in("Token=SuperSecretValue access=short", &urls),
+            "Token=…alue access=…hort"
+        );
+        let encoded = "https://sub.example.com/api/sub/abcd?token=ab%63d%65fghijk";
+        assert_eq!(
+            redact_in("raw ab%63d%65fghijk dec abcdefghijk", &[encoded]),
+            "raw …hijk dec …hijk"
         );
     }
 }
