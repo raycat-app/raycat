@@ -4,48 +4,55 @@
 //! снятия правил. Второй экземпляр получает понятную ошибку вместо того, чтобы
 //! молча перезаписывать чужие правила.
 
-use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::net::{Ipv4Addr, TcpListener};
 
 use anyhow::{Context, Result, bail};
 
-/// Блокировка `flock` на inode сетевого пространства имён.
+/// Привилегированный TCP-порт, которым владеет процесс с правами на правила перехвата.
 ///
-/// `/proc/self/ns/net` — один и тот же nsfs-inode у всех процессов и контейнеров в
-/// общем netns, поэтому flock видит второй экземпляр даже при разных state dir и
-/// разных каталогах `/run`. Для разных netns блокировки независимы.
+/// Блокировка — это занятый сокет в текущем сетевом пространстве имён. Ядро атомарно
+/// выдаёт порт только одному владельцу и освобождает его при завершении процесса
+/// (включая `SIGKILL`), поэтому «зависшей» блокировки после аварии не бывает. Порт
+/// меньше 1024 нельзя занять непривилегированному пользователю в том же netns, если
+/// `net.ipv4.ip_unprivileged_port_start` не опущен ниже него (по умолчанию 1024).
+/// Для привязки нужен `CAP_NET_BIND_SERVICE`; он уже есть у службы systemd и у
+/// обычного root-контейнера Docker.
+pub(crate) const LOCK_PORT: u16 = 1023;
+
+const _: () = assert!(LOCK_PORT < 1024);
+
+/// Блокировка владения правилами перехвата в одном сетевом пространстве имён.
 #[derive(Debug)]
 pub struct NetfilterLock {
-    _file: File,
+    /// Держит порт занятым, пока жив объект; при закрытии ядро освобождает порт.
+    _listener: TcpListener,
 }
 
 impl NetfilterLock {
     /// Занимает блокировку netns, не дожидаясь: чужая блокировка — ошибка.
     pub fn acquire() -> Result<Self> {
-        let file = File::open("/proc/self/ns/net")
-            .context("не удалось открыть /proc/self/ns/net для блокировки правил")?;
-        match flock(&file) {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => bail!(
-                "правилами перехвата уже управляет другой экземпляр raycat в этом netns. \
-                 Остановите его (systemctl stop raycat / docker stop) и повторите"
-            ),
-            Err(error) => Err(error).context("не удалось заблокировать netns для правил"),
-        }
+        Self::acquire_port(LOCK_PORT)
     }
-}
 
-#[allow(unsafe_code)]
-fn flock(file: &File) -> io::Result<()> {
-    loop {
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+    fn acquire_port(port: u16) -> Result<Self> {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(listener) => Ok(Self {
+                _listener: listener,
+            }),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => bail!(
+                "правилами перехвата уже управляет другой экземпляр raycat в этом netns: \
+                 порт блокировки {port} занят (возможно, другим процессом). \
+                 Остановите лишний экземпляр (systemctl stop raycat / docker stop) и повторите"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => bail!(
+                "не удалось занять порт блокировки {port} в этом netns: нужен \
+                 CAP_NET_BIND_SERVICE (порт ниже 1024) или пониженный \
+                 net.ipv4.ip_unprivileged_port_start: {error}"
+            ),
+            Err(error) => Err(error).with_context(|| {
+                format!("не удалось заблокировать netns портом {port} для правил")
+            }),
         }
     }
 }
@@ -54,15 +61,35 @@ fn flock(file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn free_port() -> u16 {
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("свободный порт для теста");
+        listener.local_addr().expect("адрес").port()
+    }
+
     #[test]
     fn the_second_instance_gets_a_clear_error() {
-        let first = NetfilterLock::acquire().expect("первая блокировка");
-        let error = NetfilterLock::acquire()
+        let port = free_port();
+        let first = NetfilterLock::acquire_port(port).expect("первая блокировка");
+        let error = NetfilterLock::acquire_port(port)
             .expect_err("вторая блокировка не должна получиться")
             .to_string();
         assert!(error.contains("другой экземпляр"), "{error}");
         assert!(error.contains("netns"), "{error}");
         drop(first);
-        NetfilterLock::acquire().expect("после освобождения блокировка берётся");
+        NetfilterLock::acquire_port(port).expect("после освобождения блокировка берётся");
+    }
+
+    #[test]
+    fn a_foreign_listener_on_the_lock_port_is_reported() {
+        let port = free_port();
+        let foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("чужой слушатель");
+        let error = NetfilterLock::acquire_port(port)
+            .expect_err("занятый порт не должен становиться блокировкой")
+            .to_string();
+        assert!(error.contains("порт блокировки"), "{error}");
+        assert!(error.contains("netns"), "{error}");
+        drop(foreign);
+        NetfilterLock::acquire_port(port).expect("после освобождения порт свободен");
     }
 }
