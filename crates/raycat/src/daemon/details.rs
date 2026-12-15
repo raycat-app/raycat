@@ -333,9 +333,7 @@ mod tests {
         assert!(
             info.secrets
                 .iter()
-                .any(|secret| secret == "auth:secret-pass"),
-            "auth не попал в секреты: {:?}",
-            info.secrets
+                .any(|secret| secret == "auth:secret-pass")
         );
         let text = "dial hysteria: authentication failed for auth:secret-pass";
         let masked = mask(text, &info.secrets);
