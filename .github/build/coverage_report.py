@@ -24,19 +24,19 @@ import os
 import sys
 from pathlib import Path
 
-# Минимальное покрытие строк по всему workspace (текущее значение ~92,2%).
+# Минимальное покрытие строк по всему workspace (текущее значение ~92,8%).
 GLOBAL_MIN = 90.0
 
 # Ключевые production-файлы: относительный путь -> минимальный процент строк.
 # Значения ниже текущего покрытия примерно на 2 п.п., чтобы не ловить шум, но
 # не давать незаметно просесть важным модулям.
 KEY_FILES: dict[str, float] = {
-    "crates/raycat/src/gateway.rs": 47.0,
-    "crates/raycat/src/commands.rs": 40.0,
-    "crates/raycat/src/daemon/control.rs": 70.0,
-    "crates/raycat/src/daemon.rs": 80.0,
+    "crates/raycat/src/gateway.rs": 84.0,
+    "crates/raycat/src/commands.rs": 54.0,
+    "crates/raycat/src/daemon/control.rs": 86.0,
+    "crates/raycat/src/daemon.rs": 81.0,
     "crates/raycat/src/tui.rs": 67.0,
-    "crates/xray-api/src/client.rs": 58.0,
+    "crates/xray-api/src/client.rs": 90.0,
 }
 
 
