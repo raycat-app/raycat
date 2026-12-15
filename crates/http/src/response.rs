@@ -13,6 +13,11 @@ pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_TRAILERS: usize = 64;
 const MAX_INTERIM_RESPONSES: usize = 8;
+/// Больше четырёх слоёв сжатия подряд — уже не практика, а попытка занять CPU.
+const MAX_ENCODINGS: usize = 4;
+/// Суммарный объём вывода всех слоёв распаковки (с запасом на заголовки вложенных
+/// архивов), чтобы цепочка кодировок не давала кратный `max_body` расход памяти.
+const MAX_INFLATE_FACTOR: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -349,9 +354,21 @@ fn pump_to_close(reader: &mut impl Read, sink: &mut dyn FnMut(&[u8]) -> bool) ->
 }
 
 /// Снимает `Content-Encoding`: кодировки перечислены в порядке применения, поэтому
-/// снимаются в обратном.
+/// снимаются в обратном. Число слоёв и суммарный распакованный объём ограничены.
 fn decode(mut body: Vec<u8>, encodings: &str, max_body: usize) -> Result<Vec<u8>> {
-    for encoding in encodings.rsplit(',').map(|e| e.trim().to_ascii_lowercase()) {
+    let encodings: Vec<String> = encodings
+        .split(',')
+        .map(|encoding| encoding.trim().to_ascii_lowercase())
+        .filter(|encoding| !encoding.is_empty())
+        .collect();
+    if encodings.len() > MAX_ENCODINGS {
+        bail!(
+            "слишком много Content-Encoding: {} слоёв, допустимо не больше {MAX_ENCODINGS}",
+            encodings.len()
+        );
+    }
+    let mut inflated_total = 0usize;
+    for encoding in encodings.iter().rev() {
         body = match encoding.as_str() {
             "" | "identity" => body,
             "gzip" | "x-gzip" => inflate(flate2::read::MultiGzDecoder::new(&body[..]), max_body)?,
@@ -371,6 +388,13 @@ fn decode(mut body: Vec<u8>, encodings: &str, max_body: usize) -> Result<Vec<u8>
             )?,
             _ => bail!("неподдерживаемый Content-Encoding"),
         };
+        if encoding.as_str() != "identity" {
+            inflated_total = inflated_total.saturating_add(body.len());
+            let limit = max_body.saturating_mul(MAX_INFLATE_FACTOR);
+            if inflated_total > limit {
+                bail!("суммарный распакованный объём больше лимита в {limit} байт");
+            }
+        }
     }
     Ok(body)
 }
@@ -575,6 +599,47 @@ mod tests {
         assert!(gz.len() < 4096);
         let e = format!("{:#}", decode(gz, "gzip", 1000).unwrap_err());
         assert!(e.contains("лимита"), "{e}");
+    }
+
+    #[test]
+    fn stacked_gzip_is_decoded_within_limits() {
+        let mut body = b"data".to_vec();
+        for _ in 0..3 {
+            let mut gz = Vec::new();
+            compress(GzEncoder::new(&mut gz, Compression::default()), &body);
+            body = gz;
+        }
+        assert_eq!(decode(body, "gzip, gzip, gzip", 1024).unwrap(), b"data");
+
+        let mut too_many = b"data".to_vec();
+        for _ in 0..5 {
+            let mut gz = Vec::new();
+            compress(GzEncoder::new(&mut gz, Compression::default()), &too_many);
+            too_many = gz;
+        }
+        let e = format!(
+            "{:#}",
+            decode(too_many, "gzip, gzip, gzip, gzip, gzip", 1024).unwrap_err()
+        );
+        assert!(e.contains("Content-Encoding"), "{e}");
+    }
+
+    #[test]
+    fn total_inflated_size_is_bounded_across_layers() {
+        let raw: Vec<u8> = (0..800u32)
+            .map(|index| u8::try_from((index * 37 + index / 7) % 256).unwrap_or(0))
+            .collect();
+        let mut body = raw;
+        for _ in 0..4 {
+            let mut gz = Vec::new();
+            compress(GzEncoder::new(&mut gz, Compression::none()), &body);
+            body = gz;
+        }
+        let e = format!(
+            "{:#}",
+            decode(body, "gzip, gzip, gzip, gzip", 1024).unwrap_err()
+        );
+        assert!(e.contains("суммарный") || e.contains("лимита"), "{e}");
     }
 
     #[test]

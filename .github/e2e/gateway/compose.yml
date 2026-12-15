@@ -141,9 +141,10 @@ services:
     # перехватываются. Без него имена разрешаются через хост, мимо перехвата.
     dns: [1.1.1.1]
     environment:
-      RAYCAT_CONFIG: ${RAYCAT_E2E_CONFIG:-/e2e/gateway/config.toml}
+      RAYCAT_CONFIG: ${RAYCAT_E2E_CONFIG:-/conf/config.toml}
     volumes:
       - ..:/e2e:ro
+      - ${RAYCAT_E2E_CONF:?}:/conf:ro
       - state:/var/lib/raycat
     networks:
       wan:
@@ -203,9 +204,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs: [/tmp]
     environment:
-      RAYCAT_CONFIG: /e2e/gateway/config.toml
+      RAYCAT_CONFIG: /conf/config.toml
     volumes:
       - ..:/e2e:ro
+      - ${RAYCAT_E2E_CONF:?}:/conf:ro
       - state2:/var/lib/raycat
     network_mode: service:holder
     depends_on:
@@ -225,9 +227,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs: [/tmp]
     environment:
-      RAYCAT_CONFIG: /e2e/gateway/config.toml
+      RAYCAT_CONFIG: /conf/config.toml
     volumes:
       - ..:/e2e:ro
+      - ${RAYCAT_E2E_CONF:?}:/conf:ro
       - state4:/var/lib/raycat
     network_mode: service:holder
     depends_on:
@@ -259,9 +262,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs: [/tmp]
     environment:
-      RAYCAT_CONFIG: /e2e/gateway/rules.toml
+      RAYCAT_CONFIG: /conf/rules.toml
     volumes:
       - ..:/e2e:ro
+      - ${RAYCAT_E2E_CONF:?}:/conf:ro
       - state3:/var/lib/raycat
     network_mode: service:holder2
     depends_on:

@@ -25,7 +25,7 @@ pub fn effective(path: Option<&Path>, env: &Env, root: bool) -> Result<String, E
         Some(file) => load::read(file, root)?,
         None => (String::new(), Vec::new()),
     };
-    let mut config = Config::from_toml_str(&text, env)?;
+    let mut config = Config::from_toml_str_with_root(&text, env, root)?;
     config.warnings.extend(file_warnings);
     let mut shown = Shown {
         text: String::new(),

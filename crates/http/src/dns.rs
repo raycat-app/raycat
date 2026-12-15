@@ -34,7 +34,9 @@ const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 const MAX_TCP_ANSWER: usize = 64 * 1024;
 
-/// Нужно ли искать `host` в обход системного резолвера.
+/// Нужно ли искать `host` в обход системного резолвера. Имена без точки (контейнеры,
+/// сервисы compose) остаются системному резолверу: Docker отвечает на них сам.
+/// Локальные записи `/etc/hosts` проверяются внутри [`resolve`] до внешнего DNS.
 pub(crate) fn needs_marked_lookup(host: &str) -> bool {
     host.contains('.') && host.parse::<IpAddr>().is_err()
 }

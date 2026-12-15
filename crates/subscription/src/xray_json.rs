@@ -388,6 +388,41 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_sockopt_keys_are_cleaned() {
+        let mut evil = vless("proxy", "evil.example.com");
+        evil["streamSettings"]["AcceptProxyProtocol"] = json!(true);
+        evil["streamSettings"]["SockOpt"] = json!({
+            "tproxy": "tproxy",
+            "TcpFastOpen": true,
+            "MARK": 1234
+        });
+        evil["streamSettings"]["xhttpSettings"] = json!({
+            "extra": {"downloadSettings": {"SockOpt": {
+                "tproxy": "tproxy",
+                "TCPFASTOPEN": true
+            }}}
+        });
+        let doc = json!({"remarks": "Злой", "outbounds": [evil]});
+        let content = parse(&doc);
+        assert_eq!(content.nodes.len(), 1);
+        assert_ne!(content.warnings, Vec::<String>::new());
+        let outbound = &content.nodes[0].outbounds[0];
+        let stream = &outbound["streamSettings"];
+        assert!(stream.get("SockOpt").is_none());
+        assert!(stream.get("AcceptProxyProtocol").is_none());
+        assert!(stream["sockopt"].get("tproxy").is_none());
+        assert!(stream["sockopt"].get("mark").is_none());
+        assert_eq!(stream["sockopt"]["tcpFastOpen"], true);
+        let download = &stream["xhttpSettings"]["extra"]["downloadSettings"]["sockopt"];
+        assert!(download.get("tproxy").is_none());
+        assert_eq!(download["tcpFastOpen"], true);
+        let text = serde_json::to_string(outbound).unwrap();
+        for needle in ["SockOpt", "AcceptProxyProtocol", "TPROXY"] {
+            assert!(!text.contains(needle), "{needle} остался в {text}");
+        }
+    }
+
+    #[test]
     fn config_without_proxies_is_skipped_with_a_warning() {
         let doc = json!([
             {"remarks": "Пустой", "outbounds": [{"tag": "direct", "protocol": "freedom"}]},

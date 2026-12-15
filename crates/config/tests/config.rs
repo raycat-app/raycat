@@ -1542,6 +1542,38 @@ fn url_file_size_is_limited_to_4_kib() {
 }
 
 #[test]
+fn url_file_root_checks_mode_and_symlinks() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = temp_file(
+        "url-file-root-mode",
+        b"https://sub.example.com/api/sub/FileTok0008\n",
+    );
+    let text = url_file_config(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = Config::from_toml_str_with_root(&text, &Env::new(), true).unwrap_err();
+    assert!(error.to_string().contains("chmod 600"), "{error}");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let config = Config::from_toml_str_with_root(&text, &Env::new(), true).unwrap();
+    assert_eq!(
+        config.subscriptions[0].url.expose(),
+        "https://sub.example.com/api/sub/FileTok0008"
+    );
+
+    let link = std::env::temp_dir().join(format!(
+        "raycat-config-test-{}-url-file-root-link",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let error =
+        Config::from_toml_str_with_root(&url_file_config(&link), &Env::new(), true).unwrap_err();
+    assert!(error.to_string().contains("ссылк"), "{error}");
+    let _ = std::fs::remove_file(&link);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn url_and_url_file_are_mutually_exclusive() {
     let file = format!("{OK_SUB}url_file = \"/run/secrets/raycat_sub\"\n");
     assert_eq!(

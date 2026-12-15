@@ -1,8 +1,8 @@
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use crate::pattern::Pattern;
 use crate::raw::{
     Raw, RawDevice, RawDns, RawLog, RawRouting, RawRule, RawSelection, RawSubscription, RawXray,
 };
+use crate::secure::{self, OpenError};
 use crate::suggest;
 use crate::units::{format_duration, format_size, parse_duration, parse_size};
 
@@ -148,16 +149,18 @@ fn parse_ip(value: &str) -> Option<IpAddr> {
     value.trim().parse().ok()
 }
 
-pub(crate) fn build(raw: &Raw, mut problems: Problems) -> Result<Config, Error> {
+pub(crate) fn build(raw: &Raw, mut problems: Problems, root: bool) -> Result<Config, Error> {
     let p = &mut problems;
     let device = device(&raw.device, raw.from_env.contains(envvars::SEED), p);
     let mut names = HashSet::new();
-    let subscriptions = subscriptions(&raw.subscription, &mut names, p);
+    let mut file_warnings = Vec::new();
+    let subscriptions = subscriptions(&raw.subscription, &mut names, root, &mut file_warnings, p);
     let selection = selection(&raw.selection, &names, p);
     let mode = mode(raw, p);
     let lan = lan(raw, &mode, p);
-    let proxy_auth = proxy_auth(raw, &mode, p);
+    let proxy_auth = proxy_auth(raw, &mode, root, &mut file_warnings, p);
     let mut warnings = warnings(raw, &mode);
+    warnings.extend(file_warnings);
     let dns = dns(&raw.dns, p);
     let routing = routing(&raw.routing, &mut warnings, p);
     let xray = xray(&raw.xray, p);
@@ -264,6 +267,8 @@ fn header_text(field: &str, value: Option<&str>, p: &mut Problems) -> Option<Str
 fn subscriptions(
     list: &[RawSubscription],
     names: &mut HashSet<String>,
+    root: bool,
+    warnings: &mut Vec<String>,
     p: &mut Problems,
 ) -> Vec<Subscription> {
     if list.is_empty() {
@@ -274,7 +279,7 @@ fn subscriptions(
     }
     list.iter()
         .enumerate()
-        .filter_map(|(index, raw)| subscription(index, raw, names, p))
+        .filter_map(|(index, raw)| subscription(index, raw, names, root, warnings, p))
         .collect()
 }
 
@@ -282,6 +287,8 @@ fn subscription(
     index: usize,
     raw: &RawSubscription,
     names: &mut HashSet<String>,
+    root: bool,
+    warnings: &mut Vec<String>,
     p: &mut Problems,
 ) -> Option<Subscription> {
     let at = |key: &str| format!("subscription[{index}].{key}");
@@ -292,7 +299,7 @@ fn subscription(
     let allow_http = raw.allow_http == Some(true);
     let url = match (raw.url.as_deref(), raw.url_file.as_deref()) {
         (Some(url), None) => link_field(&at("url"), url, allow_http, "", p),
-        (None, Some(path)) => url_file(&at("url_file"), path, allow_http, p),
+        (None, Some(path)) => url_file(&at("url_file"), path, allow_http, root, warnings, p),
         _ => {
             p.add(
                 format!("subscription[{index}]"),
@@ -412,8 +419,15 @@ fn link_field(
     Some(Secret::new(value.to_owned()))
 }
 
-fn url_file(field: &str, path: &str, allow_http: bool, p: &mut Problems) -> Option<Secret> {
-    match read_text_file(path, MAX_URL_FILE_BYTES, "4 КиБ") {
+fn url_file(
+    field: &str,
+    path: &str,
+    allow_http: bool,
+    root: bool,
+    warnings: &mut Vec<String>,
+    p: &mut Problems,
+) -> Option<Secret> {
+    match read_text_file(path, MAX_URL_FILE_BYTES, "4 КиБ", root, warnings) {
         Ok(value) => link_field(field, &value, allow_http, &format!("файл {path}: "), p),
         Err(message) => {
             p.add(field, message);
@@ -423,10 +437,37 @@ fn url_file(field: &str, path: &str, allow_http: bool, p: &mut Problems) -> Opti
 }
 
 /// Файл с секретом (ссылка, логин и пароль, например Docker secret): пробелы и перевод
-/// строки по краям не значимы.
-fn read_text_file(path: &str, limit: u64, limit_text: &str) -> Result<String, String> {
+/// строки по краям не значимы. Для root действуют те же проверки, что у файла настроек:
+/// владелец (предупреждение), права без доступа группы/остальных, без символических
+/// ссылок в пути и без записи в каталоги.
+fn read_text_file(
+    path: &str,
+    limit: u64,
+    limit_text: &str,
+    root: bool,
+    warnings: &mut Vec<String>,
+) -> Result<String, String> {
     let fail = |error: io::Error| format!("не удалось прочитать {path}: {error}");
-    let file = File::open(path).map_err(fail)?;
+    let (file, metadata) = match secure::open_checked(Path::new(path), root) {
+        Ok(opened) => opened,
+        Err(OpenError::Io(error)) => return Err(fail(error)),
+        Err(OpenError::Insecure(message)) => {
+            return Err(format!("не удалось прочитать {path}: {message}"));
+        }
+    };
+    if root {
+        if let Some(message) =
+            secure::private_file_problem(Path::new(path), metadata.permissions().mode())
+        {
+            return Err(format!("не удалось прочитать {path}: {message}"));
+        }
+        if metadata.uid() != 0 {
+            warnings.push(format!(
+                "файл {path} принадлежит uid {}, а не root; владелец может подменить секрет, который демон читает от root",
+                metadata.uid()
+            ));
+        }
+    }
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).map_err(fail)?;
     if !u64::try_from(bytes.len()).is_ok_and(|len| len <= limit) {
@@ -680,7 +721,13 @@ fn lan(raw: &Raw, mode: &Mode, p: &mut Problems) -> Lan {
 }
 
 /// Пароль нужен, если прокси слушает не петлевой адрес. `auth = "off"` снимает это требование.
-fn proxy_auth(raw: &Raw, mode: &Mode, p: &mut Problems) -> ProxyAuth {
+fn proxy_auth(
+    raw: &Raw,
+    mode: &Mode,
+    root: bool,
+    warnings: &mut Vec<String>,
+    p: &mut Problems,
+) -> ProxyAuth {
     let Mode::Proxy { listen } = *mode else {
         return ProxyAuth::NotSet;
     };
@@ -706,14 +753,20 @@ fn proxy_auth(raw: &Raw, mode: &Mode, p: &mut Problems) -> ProxyAuth {
         }
         (None, Some(path)) => {
             let field = origin(raw, "mode.auth_file", envvars::PROXY_AUTH_FILE);
-            auth_file(&field, path, p)
+            auth_file(&field, path, root, warnings, p)
         }
     };
     given.unwrap_or(ProxyAuth::NotSet)
 }
 
-fn auth_file(field: &str, path: &str, p: &mut Problems) -> Option<ProxyAuth> {
-    match read_text_file(path, MAX_AUTH_FILE_BYTES, "1 КиБ") {
+fn auth_file(
+    field: &str,
+    path: &str,
+    root: bool,
+    warnings: &mut Vec<String>,
+    p: &mut Problems,
+) -> Option<ProxyAuth> {
+    match read_text_file(path, MAX_AUTH_FILE_BYTES, "1 КиБ", root, warnings) {
         Ok(value) => auth_text(field, &format!("файл {path}: "), &value, p),
         Err(message) => {
             p.add(field, message);

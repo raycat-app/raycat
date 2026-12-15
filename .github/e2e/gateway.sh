@@ -22,7 +22,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 compose=(docker compose -f "$here/gateway/compose.yml")
 image=${RAYCAT_IMAGE:-raycat:ci}
 if [ "$mode" = hung ]; then
-  export RAYCAT_E2E_CONFIG=/e2e/gateway/hung.toml
+  export RAYCAT_E2E_CONFIG=/conf/hung.toml
 fi
 
 gateway=raycat-e2e-gateway
@@ -38,13 +38,8 @@ canary=http://11.30.0.50/
 nodes_inet=(11.40.0.11 11.40.0.12)
 nodes_wan=(11.30.0.11 11.30.0.12)
 
-# config.toml лежит в репозитории и смонтирован в контейнер: проверка reload правит
-# его на лету, поэтому копия для восстановления делается до правок, а trap возвращает
-# файл даже при падении посреди проверки.
 scratch=
-config_file="$here/gateway/config.toml"
-config_backup=
-config_dirty=false
+conf=
 
 fail() {
   echo "ПРОВАЛ: $*" >&2
@@ -68,19 +63,34 @@ cleanup() {
   fi
   "${compose[@]}" --profile lifecycle down --volumes --remove-orphans --timeout 3 >/dev/null 2>&1
   docker rm -f raycat-e2e-leak raycat-e2e-unready >/dev/null 2>&1
-  if [ "$config_dirty" = true ] && [ -n "$config_backup" ]; then
-    cp "$config_backup" "$config_file"
-  fi
   rm -rf "$scratch"
   exit "$status"
 }
 trap cleanup EXIT
 
 scratch=$(mktemp -d)
-config_backup="$scratch/config.toml"
-cp "$config_file" "$config_backup"
+conf="$scratch/conf"
+mkdir -m 755 "$conf"
+export RAYCAT_E2E_CONF="$conf"
+# Настройки копируются в отдельный каталог и получают владельца root и права 0600:
+# контейнеры с cap_drop ALL читают файл по owner-битам, а чужие 0600 им недоступны.
+docker run --rm --entrypoint sh \
+  --volume "$here/gateway:/src:ro" --volume "$conf:/conf" \
+  "$image" -c 'cp /src/*.toml /conf/ && chown 0:0 /conf/*.toml && chmod 600 /conf/*.toml'
 
 app_run() { docker exec "$app" "$@"; }
+
+config_edit() {
+  docker run --rm --entrypoint sh --volume "$conf:/conf" "$image" -c '
+    umask 077
+    tmp=/conf/.config.$$
+    sed "$1" /conf/config.toml >"$tmp"
+    chmod 600 "$tmp"
+    chown 0:0 "$tmp"
+    mv "$tmp" /conf/config.toml
+  ' sh "$1"
+}
+
 gateway_run() { docker exec "$gateway" "$@"; }
 fetch() { app_run wget -q -T 5 -O - "$1"; }
 
@@ -273,16 +283,14 @@ if [ "$mode" = guard ]; then
 fi
 
 echo "== raycat reload: правка ключа журнала применяется на лету, xray не перезапускается"
-config_dirty=true
-sed -i 's/^level = "debug"$/level = "info"/' "$config_file"
+config_edit 's/^level = "debug"$/level = "info"/'
 reload_out=$(gateway_run raycat reload --json) || fail "raycat reload не отработал: $reload_out"
 grep -q '"changed": true' <<<"$reload_out" || fail "raycat reload не заметил правку файла: $reload_out"
 grep -q '"xray_restart": false' <<<"$reload_out" || fail "правка журнала перезапустила xray: $reload_out"
 grep -q '"restart_required": \[\]' <<<"$reload_out" || fail "правка журнала требует перезапуска: $reload_out"
 again_out=$(gateway_run raycat reload --json) || fail "повторный raycat reload не отработал: $again_out"
 grep -q '"changed": false' <<<"$again_out" || fail "повторный reload без правок показал изменения: $again_out"
-cp "$config_backup" "$config_file"
-config_dirty=false
+config_edit 's/^level = "info"$/level = "debug"/'
 gateway_run raycat reload >/dev/null || fail "не удалось вернуть журнал на debug"
 expect_via_node "$site" "${nodes_inet[@]}"
 echo "  правка log.level применена без перезапуска"
@@ -326,8 +334,8 @@ options ndots:0
 EOF
 set +e
 leak_output=$(timeout 30 docker run --rm --name raycat-e2e-leak --network raycat-e2e-wan --ip 11.30.0.4 \
-  --cap-add NET_ADMIN --volume "$here:/e2e:ro" --volume "$scratch/leak-resolv.conf:/etc/resolv.conf:ro" \
-  --env RAYCAT_CONFIG=/e2e/gateway/config.toml \
+  --cap-add NET_ADMIN --volume "$conf:/conf:ro" --volume "$scratch/leak-resolv.conf:/etc/resolv.conf:ro" \
+  --env RAYCAT_CONFIG=/conf/config.toml \
   "$image" daemon 2>&1)
 leak_code=$?
 set -e
@@ -340,7 +348,7 @@ grep -q "правила перехвата установлены" <<<"$leak_out
 echo "== без привилегии NET_ADMIN шлюз отказывается стартовать"
 set +e
 cap_output=$(timeout 30 docker run --rm --name raycat-e2e-leak --network raycat-e2e-wan --ip 11.30.0.4 \
-  --dns 1.1.1.1 --volume "$here:/e2e:ro" --env RAYCAT_CONFIG=/e2e/gateway/config.toml \
+  --dns 1.1.1.1 --volume "$conf:/conf:ro" --env RAYCAT_CONFIG=/conf/config.toml \
   "$image" daemon 2>&1)
 cap_code=$?
 set -e
@@ -352,7 +360,7 @@ grep -q "CAP_NET_ADMIN" <<<"$cap_output" || fail "нет сообщения о C
 echo "== демон отвечает, но подписка недоступна: raycat health отказывает с причиной"
 docker run --detach --name raycat-e2e-unready --network raycat-e2e-wan --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true --tmpfs /tmp --tmpfs /var/lib/raycat \
-  --volume "$here:/e2e:ro" --env RAYCAT_CONFIG=/e2e/gateway/unready.toml "$image" >/dev/null
+  --volume "$conf:/conf:ro" --env RAYCAT_CONFIG=/conf/unready.toml "$image" >/dev/null
 unready_out=
 for _ in $(seq 60); do
   if unready_out=$(docker exec raycat-e2e-unready raycat health 2>&1); then
@@ -379,9 +387,10 @@ perm_check() {
 }
 perm_output=$(perm_check)
 echo "$perm_output"
-grep -q 'chmod 644' <<<"$perm_output" || fail "нет подсказки про права файла настроек"
+grep -q 'chown 0:0' <<<"$perm_output" || fail "нет подсказки про владельца и права файла настроек"
 chmod 644 "$perm_dir/config.toml"
 perm_output=$(perm_check)
+grep -q 'chmod 600' <<<"$perm_output" || fail "нет отказа для файла с правами 644: $perm_output"
 if grep -q 'Permission denied' <<<"$perm_output"; then
   fail "файл с правами 644 не читается: $perm_output"
 fi

@@ -27,8 +27,7 @@ impl fmt::Display for Problem {
 /// В контейнере с `cap_drop: [ALL]` у root нет `CAP_DAC_OVERRIDE` и он не читает чужие
 /// файлы с правами 0600.
 const ROOT_HINT: &str = "\nПодсказка: в контейнере с cap_drop: [ALL] root читает файл только по обычным правам доступа. \
-Сделайте файл читаемым для всех (chmod 644, а каталог закройте от посторонних) \
-или передайте его root (chown 0:0, права 600).";
+Передайте файл root и закройте его до 600 (chown 0:0, chmod 600), а каталог закройте от посторонних.";
 const USER_HINT: &str =
     "\nНет прав на чтение. Запустите через sudo или задайте свой файл: --config путь";
 
@@ -128,8 +127,9 @@ mod tests {
     fn a_denied_read_as_root_describes_the_container_rules() {
         let text = read_error(io::ErrorKind::PermissionDenied, true);
         assert!(text.starts_with("не удалось прочитать файл настроек /etc/raycat/config.toml"));
-        assert!(text.contains("chmod 644"), "{text}");
+        assert!(text.contains("chmod 600"), "{text}");
         assert!(text.contains("chown 0:0"), "{text}");
+        assert!(!text.contains("chmod 644"), "{text}");
         assert!(!text.contains("sudo"), "{text}");
     }
 

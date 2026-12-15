@@ -1,9 +1,12 @@
 //! Процесс xray: запуск, вывод в лог, остановка.
 
-use std::fs;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File};
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,10 +81,12 @@ impl Process {
     /// проверяет бинарник, удаляет сокет прошлого процесса, после запуска ждёт новый
     /// сокет и ограничивает его права.
     pub(crate) async fn start(&mut self) -> Result<()> {
-        check_bin(&self.bin, crate::paths::is_root())?;
+        let bin = checked_bin(&self.bin, crate::paths::is_root())?;
         // stop() уже дождался прошлого процесса, поэтому живой сокет здесь не удаляется.
         remove_stale_socket(&self.api_socket)?;
-        let mut command = Command::new(&self.bin);
+        let mut command = Command::new(&bin.exec);
+        // argv[0] остаётся исходным путём: по нему видны процесс в ps/pgrep и журнале.
+        command.arg0(&bin.display);
         command
             .arg("run")
             .arg("-c")
@@ -98,7 +103,9 @@ impl Process {
         die_with_parent(&mut command);
         let mut child = command
             .spawn()
-            .with_context(|| format!("не удалось запустить xray ({})", self.bin.display()))?;
+            .with_context(|| format!("не удалось запустить xray ({})", bin.display.display()))?;
+        // Проверенный inode уже передан exec; дескриптор нужен был только до spawn.
+        drop(bin);
         info!("xray запущен (pid {})", child.id().unwrap_or_default());
         let port_problem = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
@@ -351,46 +358,230 @@ fn strip_timestamp(line: &str) -> &str {
     }
 }
 
+/// Проверенный для запуска файл xray. Для root это открытый дескриптор проверенного
+/// inode: запускается `/proc/self/fd/N`, а не исходный путь, поэтому подменить путь
+/// между проверкой и exec нельзя.
+struct CheckedBin {
+    display: PathBuf,
+    exec: PathBuf,
+    _guard: Option<File>,
+}
+
 /// root-демон запускает файл из настроек, поэтому `xray.path` должен быть root-овым,
 /// исполняемым и лежать там, где другой пользователь не может его подменить. Для
 /// обычного пользователя проверок нет: он запускает свой файл от своего имени.
 pub(crate) fn check_bin(path: &Path, root: bool) -> Result<()> {
+    checked_bin(path, root).map(|_| ())
+}
+
+fn checked_bin(path: &Path, root: bool) -> Result<CheckedBin> {
     if !root {
-        return Ok(());
+        return Ok(CheckedBin {
+            display: path.to_path_buf(),
+            exec: path.to_path_buf(),
+            _guard: None,
+        });
     }
     if !path.is_absolute() {
         bail!("xray.path должен быть абсолютным путём: {}", path.display());
     }
-    let target = fs::canonicalize(path)
+    let canonical = fs::canonicalize(path)
         .with_context(|| format!("не удалось прочитать xray.path {}", path.display()))?;
-    let meta = fs::metadata(&target)
-        .with_context(|| format!("не удалось прочитать xray.path {}", target.display()))?;
-    if !meta.is_file() {
-        bail!("xray.path {} не является обычным файлом", path.display());
+    let (file, meta) = open_verified(path)?;
+    let (_canonical_file, canonical_meta) = open_verified(&canonical).with_context(|| {
+        format!(
+            "не удалось проверить канонический путь {}",
+            canonical.display()
+        )
+    })?;
+    if (meta.dev(), meta.ino()) != (canonical_meta.dev(), canonical_meta.ino()) {
+        bail!(
+            "xray.path {} во время проверки указывает на другой файл ({})",
+            path.display(),
+            canonical.display()
+        );
     }
-    if meta.permissions().mode() & 0o111 == 0 {
-        bail!("xray.path {} не исполняемый", path.display());
-    }
-    if let Some(message) = bin_mode_problem(path, meta.permissions().mode()) {
-        bail!("{message}");
-    }
-    if let Some(message) = bin_owner_problem(path, meta.uid()) {
-        bail!("{message}");
-    }
-    check_bin_dirs(&target)
+    let fd = file.as_raw_fd();
+    Ok(CheckedBin {
+        display: path.to_path_buf(),
+        exec: PathBuf::from(format!("/proc/self/fd/{fd}")),
+        _guard: Some(file),
+    })
 }
 
-/// Ни один каталог в пути к файлу не должен быть доступен на запись всем: иначе файл
-/// может подменить любой пользователь.
-fn check_bin_dirs(target: &Path) -> Result<()> {
-    for dir in target.ancestors().skip(1) {
-        let dir_meta = fs::metadata(dir)
-            .with_context(|| format!("не удалось прочитать каталог {}", dir.display()))?;
-        if let Some(message) = world_writable_problem(dir, dir_meta.permissions().mode()) {
-            bail!("{message}");
+/// Проходит путь по компонентам через `openat`/`O_NOFOLLOW`, проверяя владельца root,
+/// отсутствие записи группе/всем и отсутствие символических ссылок у файла и каталогов.
+fn open_verified(path: &Path) -> Result<(File, fs::Metadata)> {
+    let mut dir = open_root_dir()?;
+    let mut dirs: Vec<(PathBuf, fs::Metadata)> = Vec::new();
+    dirs.push((
+        PathBuf::from("/"),
+        dir.metadata().context("не удалось прочитать /")?,
+    ));
+    let mut display = PathBuf::from("/");
+    let components: Vec<Component<'_>> = path
+        .components()
+        .filter(|component| !matches!(component, Component::RootDir | Component::CurDir))
+        .collect();
+    if components.is_empty() {
+        bail!("xray.path {} не является обычным файлом", path.display());
+    }
+    for (index, component) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
+        match component {
+            Component::Normal(name) => {
+                display.push(name);
+                if is_symlink(&dir, name)? {
+                    return Err(symlink_in_bin_path(&display));
+                }
+                if last {
+                    let file = openat_nofollow(&dir, name, libc::O_RDONLY)
+                        .map_err(|error| bin_open_error(&error, &display))?;
+                    let meta = file.metadata().with_context(|| {
+                        format!("не удалось прочитать xray.path {}", display.display())
+                    })?;
+                    if !meta.is_file() {
+                        bail!("xray.path {} не является обычным файлом", display.display());
+                    }
+                    if meta.permissions().mode() & 0o111 == 0 {
+                        bail!("xray.path {} не исполняемый", display.display());
+                    }
+                    if let Some(message) = bin_mode_problem(&display, meta.permissions().mode()) {
+                        bail!("{message}");
+                    }
+                    if let Some(message) = bin_owner_problem(&display, meta.uid()) {
+                        bail!("{message}");
+                    }
+                    for (dir_path, dir_meta) in &dirs {
+                        check_dir_metadata(dir_path, dir_meta)?;
+                    }
+                    return Ok((file, meta));
+                }
+                let next = openat_nofollow(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)
+                    .map_err(|error| bin_open_error(&error, &display))?;
+                let meta = next.metadata().with_context(|| {
+                    format!("не удалось прочитать каталог {}", display.display())
+                })?;
+                dirs.push((display.clone(), meta));
+                dir = next;
+            }
+            Component::ParentDir => {
+                display.push("..");
+                if last {
+                    bail!("xray.path {} не является обычным файлом", display.display());
+                }
+                let next =
+                    openat_nofollow(&dir, OsStr::new(".."), libc::O_RDONLY | libc::O_DIRECTORY)
+                        .map_err(|error| bin_open_error(&error, &display))?;
+                let meta = next.metadata().with_context(|| {
+                    format!("не удалось прочитать каталог {}", display.display())
+                })?;
+                dirs.push((display.clone(), meta));
+                dir = next;
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::Prefix(_) => bail!(
+                "xray.path {} содержит неподдерживаемый префикс",
+                path.display()
+            ),
         }
     }
+    bail!("xray.path {} не является обычным файлом", path.display())
+}
+
+fn check_dir_metadata(path: &Path, meta: &fs::Metadata) -> Result<()> {
+    if !meta.is_dir() {
+        bail!("{} не является каталогом", path.display());
+    }
+    if meta.uid() != 0 {
+        bail!(
+            "каталог {} принадлежит uid {}, а демон работает от root; передайте его root: chown 0:0 {}",
+            path.display(),
+            meta.uid(),
+            path.display()
+        );
+    }
+    if let Some(message) = world_writable_problem(path, meta.permissions().mode()) {
+        bail!("{message}");
+    }
     Ok(())
+}
+
+fn symlink_in_bin_path(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "путь xray.path {} содержит символическую ссылку; root-демон по ссылкам не ходит",
+        path.display()
+    )
+}
+
+fn bin_open_error(error: &io::Error, display: &Path) -> anyhow::Error {
+    match error.raw_os_error() {
+        Some(libc::ELOOP) => symlink_in_bin_path(display),
+        Some(libc::ENOTDIR) => anyhow::anyhow!(
+            "путь xray.path {} содержит символическую ссылку или не является каталогом",
+            display.display()
+        ),
+        _ => anyhow::anyhow!("не удалось открыть {}: {error}", display.display()),
+    }
+}
+
+#[allow(unsafe_code)]
+fn open_root_dir() -> Result<File> {
+    let root = CString::new("/").map_err(|_| anyhow::anyhow!("некорректный путь /"))?;
+    // SAFETY: root — валидная C-строка; open не трогает память процесса.
+    let fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("не удалось открыть /");
+    }
+    // SAFETY: fd только что успешно открыт и принадлежит нам.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[allow(unsafe_code)]
+fn is_symlink(dir: &File, name: &OsStr) -> Result<bool> {
+    let name =
+        CString::new(name.as_bytes()).map_err(|_| anyhow::anyhow!("имя в пути содержит NUL"))?;
+    // SAFETY: fstatat заполняет stat; указатель на имя валиден, AT_SYMLINK_NOFOLLOW
+    // не разыменовывает ссылку.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: аргументы валидны.
+    let result = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &raw mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error())
+            .context("не удалось проверить компонент пути xray.path");
+    }
+    Ok((stat.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+}
+
+#[allow(unsafe_code)]
+fn openat_nofollow(dir: &File, name: &OsStr, flags: i32) -> io::Result<File> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "имя содержит NUL"))?;
+    // SAFETY: dir — живой дескриптор каталога, name — валидная C-строка.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd только что успешно открыт.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Файл xray, запускаемый от root, должен принадлежать root.
@@ -416,13 +607,13 @@ fn bin_mode_problem(path: &Path, mode: u32) -> Option<String> {
     })
 }
 
-/// Каталог, доступный на запись всем, позволяет подменить файл, даже если сам файл
-/// принадлежит root. Sticky bit (`/tmp`) от подмены чужого файла не спасает от создания
-/// рядом своего и подмены каталога целиком, поэтому такой путь тоже отклоняется.
+/// Каталог, доступный на запись группе или всем, позволяет подменить файл, даже если сам
+/// файл принадлежит root. Sticky bit (`/tmp`) не спасает: рядом можно создать свой
+/// каталог/файл и подменить путь целиком, поэтому такой путь тоже отклоняется.
 fn world_writable_problem(path: &Path, mode: u32) -> Option<String> {
-    (mode & 0o002 != 0).then(|| {
+    (mode & 0o022 != 0).then(|| {
         format!(
-            "каталог {} доступен на запись всем; xray.path от root не запускается из такого каталога",
+            "каталог {} доступен на запись группе или всем; xray.path от root не запускается из такого каталога",
             path.display()
         )
     })
@@ -430,8 +621,8 @@ fn world_writable_problem(path: &Path, mode: u32) -> Option<String> {
 
 /// `xray run -test -c <файл>`: разбор конфига без запуска.
 pub(crate) fn test_config(bin: &Path, config: &Path) -> Result<()> {
-    check_bin(bin, crate::paths::is_root())?;
-    let mut command = std::process::Command::new(bin);
+    let checked = checked_bin(bin, crate::paths::is_root())?;
+    let mut command = std::process::Command::new(&checked.exec);
     command
         .args(["run", "-test", "-c"])
         .arg(config)
@@ -442,7 +633,7 @@ pub(crate) fn test_config(bin: &Path, config: &Path) -> Result<()> {
     });
     let output = command
         .output()
-        .with_context(|| format!("не удалось запустить xray ({})", bin.display()))?;
+        .with_context(|| format!("не удалось запустить xray ({})", checked.display.display()))?;
     if output.status.success() {
         return Ok(());
     }
@@ -674,6 +865,7 @@ mod tests {
         assert!(bin_mode_problem(Path::new("/usr/libexec/raycat/xray"), 0o755).is_none());
         assert!(bin_mode_problem(Path::new("/usr/libexec/raycat/xray"), 0o775).is_some());
         assert!(world_writable_problem(Path::new("/tmp"), 0o1777).is_some());
+        assert!(world_writable_problem(Path::new("/usr/lib"), 0o775).is_some());
         assert!(world_writable_problem(Path::new("/usr/bin"), 0o755).is_none());
     }
 
@@ -686,17 +878,39 @@ mod tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(check_bin(&bin, false).is_ok());
 
-        // Проверка каталогов не зависит от root: /tmp доступен на запись всем.
+        // Проверка компонентов не зависит от root: /tmp доступен на запись всем.
         let target = fs::canonicalize(&bin).unwrap();
-        let error = check_bin_dirs(&target).unwrap_err();
-        assert!(error.to_string().contains("запись всем"), "{error}");
+        let error = format!("{:#}", open_verified(&target).unwrap_err());
+        assert!(
+            error.contains("запись группе или всем") || error.contains("принадлежит uid"),
+            "{error}"
+        );
 
         // Полная проверка от root тоже отказывает; причина в CI зависит от владельца.
         let error = format!("{:#}", check_bin(&bin, true).unwrap_err());
         assert!(
-            error.contains("принадлежит uid") || error.contains("запись всем"),
-            "root-проверка не отклонила файл из world-writable каталога"
+            error.contains("принадлежит uid") || error.contains("запись"),
+            "root-проверка не отклонила файл из world-writable каталога: {error}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_symlink_component_is_detected_and_reported() {
+        let dir = scratch("symlink");
+        let target = dir.join("real");
+        fs::write(&target, "x").unwrap();
+        let link = dir.join("link");
+        symlink(&target, &link).unwrap();
+        let dir_file = File::open(&dir).unwrap();
+        assert!(!is_symlink(&dir_file, OsStr::new("real")).unwrap());
+        assert!(is_symlink(&dir_file, OsStr::new("link")).unwrap());
+        let message = symlink_in_bin_path(&link).to_string();
+        assert!(message.contains("ссылк"), "{message}");
+        let error = format!("{:#}", open_verified(&link).unwrap_err());
+        assert!(error.contains("ссылк"), "{error}");
+        let error = format!("{:#}", check_bin(&link, true).unwrap_err());
+        assert!(error.contains("ссылк"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 

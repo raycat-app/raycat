@@ -94,7 +94,7 @@ docker compose exec raycat raycat tui
 ```
 
 > [!NOTE]
-> The daemon runs as root. It rejects a settings file writable by the group or others (`664`, `666`, `777`): another user could replace it. A file owned by a host user is accepted with a warning — that is what the `./raycat:/etc/raycat` bind mount looks like. The `raycat-state` state directory must be owned by root; if the volume is mounted from the host, give it to root (`chown -R 0:0`).
+> The daemon runs as root and reads the settings file only with mode `0600` (or stricter): a file readable or writable by the group or others (`644`, `640`, `664`, `666`, `777`) is rejected because it contains the subscription link and `xray.path`, and another user could replace it. A file owned by a host user is accepted with a warning — that is what the `./raycat:/etc/raycat` bind mount looks like. If the container runs with `cap_drop: [ALL]`, root without `CAP_DAC_OVERRIDE` can read only a file it owns: give the settings to root (`sudo chown -R 0:0 ./raycat`). The `raycat-state` state directory must also be owned by root; if the volume is mounted from the host, give it to root (`chown -R 0:0`).
 
 ### Service on a server
 

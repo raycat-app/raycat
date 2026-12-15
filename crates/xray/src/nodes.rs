@@ -52,11 +52,26 @@ pub fn sanitize_outbound(outbound: &mut Value) -> Vec<String> {
 fn sanitize_map(source: &Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
     let mut clean = Map::new();
     let mut removed = Vec::new();
-    for (key, value) in source {
-        if OUTBOUND_FIELDS.contains(&key.as_str()) {
-            clean.insert(key.clone(), value.clone());
-        } else {
+    let mut chosen: HashMap<&'static str, &String> = HashMap::new();
+    for key in source.keys() {
+        let Some(canonical) = canonical_field(key, &OUTBOUND_FIELDS) else {
             removed.push(key.clone());
+            continue;
+        };
+        match chosen.get(canonical).copied() {
+            None => {
+                chosen.insert(canonical, key);
+            }
+            Some(existing) if existing != canonical && key == canonical => {
+                removed.push(existing.clone());
+                chosen.insert(canonical, key);
+            }
+            Some(_) => removed.push(key.clone()),
+        }
+    }
+    for (canonical, key) in chosen {
+        if let Some(value) = source.get(key) {
+            clean.insert(canonical.to_owned(), value.clone());
         }
     }
     strip_sockopt(&mut clean, &mut removed);
@@ -65,35 +80,104 @@ fn sanitize_map(source: &Map<String, Value>) -> (Map<String, Value>, Vec<String>
     (clean, removed)
 }
 
+/// Go-декодер JSON в xray сравнивает имена полей без учёта ASCII-регистра, поэтому
+/// allowlist должен срабатывать на любой регистр, а итоговый ключ приводится к
+/// каноническому имени из списка.
+fn canonical_field(key: &str, allowed: &[&'static str]) -> Option<&'static str> {
+    allowed
+        .iter()
+        .copied()
+        .find(|field| *field == key)
+        .or_else(|| {
+            allowed
+                .iter()
+                .copied()
+                .find(|field| field.eq_ignore_ascii_case(key))
+        })
+}
+
 /// Рекурсивно чистит `sockopt` в любом месте outbound'а: XHTTP `extra` умеет нести
 /// `downloadSettings` со своими настройками сокета.
 fn strip_sockopt(map: &mut Map<String, Value>, removed: &mut Vec<String>) {
-    if map.remove("acceptProxyProtocol").is_some() {
-        removed.push("acceptProxyProtocol".to_owned());
+    let accept: Vec<String> = map
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case("acceptProxyProtocol"))
+        .cloned()
+        .collect();
+    for key in accept {
+        map.remove(&key);
+        removed.push(key);
     }
-    if let Some(Value::Object(sockopt)) = map.get_mut("sockopt") {
-        let foreign: Vec<String> = sockopt
-            .keys()
-            .filter(|key| !SOCKOPT_FIELDS.contains(&key.as_str()))
-            .cloned()
-            .collect();
-        for key in foreign {
-            sockopt.remove(&key);
-            removed.push(format!("sockopt.{key}"));
-        }
-    }
-    for value in map.values_mut() {
-        match value {
-            Value::Object(inner) => strip_sockopt(inner, removed),
-            Value::Array(items) => {
-                for item in items {
-                    if let Value::Object(inner) = item {
-                        strip_sockopt(inner, removed);
-                    }
-                }
+
+    let variants: Vec<String> = map
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case("sockopt"))
+        .cloned()
+        .collect();
+    if !variants.is_empty() {
+        let exact = variants.iter().find(|key| key.as_str() == "sockopt");
+        let chosen = exact.or_else(|| variants.first()).cloned();
+        for key in &variants {
+            if Some(key) != chosen.as_ref() {
+                map.remove(key);
+                removed.push(key.clone());
             }
-            _ => {}
         }
+        if let Some(chosen) = chosen {
+            match map.remove(&chosen) {
+                Some(Value::Object(sockopt)) => {
+                    let (clean, dropped) = sanitize_sockopt(&sockopt);
+                    removed.extend(dropped.into_iter().map(|key| format!("sockopt.{key}")));
+                    map.insert("sockopt".to_owned(), Value::Object(clean));
+                }
+                Some(_) => removed.push("sockopt".to_owned()),
+                None => {}
+            }
+        }
+    }
+
+    for value in map.values_mut() {
+        strip_value(value, removed);
+    }
+}
+
+fn sanitize_sockopt(source: &Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+    let mut clean = Map::new();
+    let mut removed = Vec::new();
+    let mut chosen: HashMap<&'static str, &String> = HashMap::new();
+    for key in source.keys() {
+        let Some(canonical) = canonical_field(key, &SOCKOPT_FIELDS) else {
+            removed.push(key.clone());
+            continue;
+        };
+        match chosen.get(canonical).copied() {
+            None => {
+                chosen.insert(canonical, key);
+            }
+            Some(existing) if existing != canonical && key == canonical => {
+                removed.push(existing.clone());
+                chosen.insert(canonical, key);
+            }
+            Some(_) => removed.push(key.clone()),
+        }
+    }
+    for (canonical, key) in chosen {
+        if let Some(value) = source.get(key) {
+            clean.insert(canonical.to_owned(), value.clone());
+        }
+    }
+    (clean, removed)
+}
+
+fn strip_value(value: &mut Value, removed: &mut Vec<String>) {
+    match value {
+        Value::Object(inner) => strip_sockopt(inner, removed),
+        Value::Array(items) => {
+            for item in items {
+                strip_value(item, removed);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -510,6 +594,79 @@ mod tests {
             marked.outbounds[0]["streamSettings"]["sockopt"]["mark"],
             255
         );
+    }
+
+    #[test]
+    fn case_variants_of_privileged_fields_are_removed() {
+        let node = node(vec![json!({
+            "tag": "proxy",
+            "protocol": "vless",
+            "StreamSettings": {
+                "network": "xhttp",
+                "AcceptProxyProtocol": true,
+                "SockOpt": {
+                    "TPROXY": "tproxy",
+                    "Interface": "eth0",
+                    "CustomSockopt": [],
+                    "AcceptProxyProtocol": true,
+                    "MARK": 1234,
+                    "DomainStrategy": "AsIs",
+                    "TcpFastOpen": true,
+                    "TCPCONGESTION": "cubic"
+                },
+                "xhttpSettings": {"extra": {"downloadSettings": {
+                    "SockOpt": {"tproxy": "tproxy", "interface": "eth0", "TCPFASTOPEN": true}
+                }}}
+            }
+        })]);
+        let compiled = compile_node(1, &node, None).unwrap();
+        let main = &compiled.outbounds[0];
+        assert!(main.get("StreamSettings").is_none());
+        let stream = &main["streamSettings"];
+        assert!(stream.get("AcceptProxyProtocol").is_none());
+        assert!(stream.get("SockOpt").is_none());
+        let sockopt = &stream["sockopt"];
+        assert!(sockopt.get("TPROXY").is_none());
+        assert!(sockopt.get("Interface").is_none());
+        assert!(sockopt.get("CustomSockopt").is_none());
+        assert!(sockopt.get("AcceptProxyProtocol").is_none());
+        assert!(sockopt.get("MARK").is_none());
+        assert_eq!(sockopt["domainStrategy"], "UseIPv4");
+        assert_eq!(sockopt["tcpFastOpen"], true);
+        assert_eq!(sockopt["tcpCongestion"], "cubic");
+
+        let extra = &stream["xhttpSettings"]["extra"];
+        let download = &extra["downloadSettings"]["sockopt"];
+        assert!(download.get("tproxy").is_none());
+        assert!(download.get("interface").is_none());
+        assert_eq!(download["tcpFastOpen"], true);
+        let text = serde_json::to_string(&compiled.outbounds).unwrap();
+        for needle in [
+            "SockOpt",
+            "SOCKOPT",
+            "AcceptProxyProtocol",
+            "TPROXY",
+            "CustomSockopt",
+        ] {
+            assert!(!text.contains(needle), "{needle} остался в {text}");
+        }
+    }
+
+    #[test]
+    fn duplicate_case_variants_cannot_smuggle_sockopt() {
+        let node = node(vec![json!({
+            "tag": "proxy",
+            "protocol": "vless",
+            "streamSettings": {
+                "sockopt": {"mark": 1},
+                "SOCKOPT": {"tproxy": "tproxy", "tcpFastOpen": true}
+            }
+        })]);
+        let compiled = compile_node(1, &node, None).unwrap();
+        let sockopt = &compiled.outbounds[0]["streamSettings"]["sockopt"];
+        assert!(sockopt.get("tproxy").is_none());
+        assert!(sockopt.get("mark").is_none());
+        assert!(sockopt.get("tcpFastOpen").is_none());
     }
 
     #[test]

@@ -14,7 +14,7 @@ image=${RAYCAT_IMAGE:-raycat:ci}
 state=$(mktemp -d)
 chmod 777 "$state"
 conf=$state/conf
-mkdir "$conf"
+mkdir -m 755 "$conf"
 export LAN_STATE=$state
 compose=(docker compose -f "$here/lan/compose.yml")
 
@@ -194,7 +194,7 @@ $2
 [log]
 level = "debug"
 EOF
-  chmod 644 "$conf/$1.toml"
+  chmod 600 "$conf/$1.toml"
 }
 
 run_check() {
@@ -227,6 +227,9 @@ echo "  интерфейсы маршрутизатора: сеть $lan_if, и�
 write_config main "lan_interface = \"$lan_if\""
 write_config auto ""
 write_config bad "lan_interface = \"nope0\""
+# Контейнер с cap_drop ALL читает файл по owner-битам: владелец root, права 0600.
+docker run --rm --entrypoint sh --volume "$conf:/lan" "$image" \
+  -c 'chmod 600 /lan/*.toml && chown 0:0 /lan/*.toml'
 
 client_run ip route replace default via 10.77.0.2
 client_run sh -c 'echo "nameserver 10.77.0.2" > /etc/resolv.conf'

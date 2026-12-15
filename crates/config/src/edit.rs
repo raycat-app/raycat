@@ -3,9 +3,11 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
@@ -431,17 +433,19 @@ fn join(text: &str, lines: &[String]) -> String {
     out
 }
 
-/// Пишет файл через временный файл рядом с настоящим файлом и `rename` поверх него.
-/// Читатель видит либо старый, либо новый файл. Симлинк остаётся симлинком: пишется
-/// файл, на который он указывает. Временный файл создаётся с правами 0600 сразу, права
-/// файла после записи — не шире 0600: в настройках лежит ссылка подписки. Файл только
-/// для чтения — понятная ошибка.
+/// Пишет файл через временный файл рядом с настоящим файлом и атомарную замену
+/// (`renameat2`) поверх него. Читатель видит либо старый, либо новый файл. Симлинк
+/// остаётся симлинком: пишется файл, на который он указывает. Временный файл получает
+/// случайное имя и создаётся с `O_CREAT|O_EXCL|O_NOFOLLOW` и правами 0600 сразу; владелец
+/// и права выставляются через `fchown`/`fchmod` на открытом fd до переименования, поэтому
+/// подменить путь между проверкой и сменой прав нельзя. Файл только для чтения —
+/// понятная ошибка.
 pub fn write(path: &Path, text: &str) -> Result<(), Error> {
     let (target, meta) = writable_target(path)?;
-    let tmp = target.with_extension("raycat-tmp");
-    // Остаток прошлого сбоя мешал бы создать tmp. remove_file не идёт по ссылке.
-    let _ = fs::remove_file(&tmp);
-    let result = replace(&target, &tmp, text, &meta);
+    // Остаток временного файла старой версии с фиксированным именем не блокирует запись.
+    let _ = fs::remove_file(target.with_extension("raycat-tmp"));
+    let (tmp, file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
+    let result = replace(&target, &tmp, file, text, &meta);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -452,16 +456,14 @@ pub fn write(path: &Path, text: &str) -> Result<(), Error> {
 /// сразу удаляется временный файл, так видны права каталога и файловая система только для чтения.
 pub fn writable(path: &Path) -> Result<(), Error> {
     let (target, _) = writable_target(path)?;
-    let tmp = target.with_extension("raycat-tmp");
-    let _ = fs::remove_file(&tmp);
-    open_tmp(&tmp).map_err(|error| classify(&target, &error))?;
+    let (tmp, file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
+    drop(file);
     fs::remove_file(&tmp).map_err(|error| classify(&target, &error))
 }
 
 /// Настоящий путь файла (симлинк раскрыт) и его метаданные. Файл только для чтения — ошибка.
 /// Файл на другом устройстве, чем его каталог, смонтирован отдельно: заменить его нельзя.
 fn writable_target(path: &Path) -> Result<(PathBuf, fs::Metadata), Error> {
-    use std::os::unix::fs::MetadataExt as _;
     let target = fs::canonicalize(path)
         .map_err(|error| Error::Io(format!("{}: {error}", path.display())))?;
     let meta = fs::metadata(&target)
@@ -502,27 +504,73 @@ fn classify(target: &Path, error: &io::Error) -> Error {
 }
 
 /// Временный файл создаётся сразу с правами 0600: никакой момент, когда он шире.
+/// `create_new` — это `O_CREAT|O_EXCL`, плюс явный `O_NOFOLLOW`; чужой файл или
+/// символическая ссылка по этому пути не открываются.
 fn open_tmp(tmp: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(tmp)
 }
 
-fn replace(target: &Path, tmp: &Path, text: &str, meta: &fs::Metadata) -> Result<(), Error> {
+fn temp_name(target: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 8];
+    if let Ok(mut random) = fs::File::open("/dev/urandom") {
+        let _ = random.read_exact(&mut bytes);
+    }
+    let random = u64::from_ne_bytes(bytes);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target.file_name().map_or_else(
+        || "config".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    dir.join(format!(
+        ".{name}.{}.{random:016x}.{counter}.tmp",
+        std::process::id()
+    ))
+}
+
+/// Уникальное имя с `O_EXCL|O_NOFOLLOW`: не переиспользует предсказуемый
+/// `config.raycat-tmp` и не открывает подложенную ссылку.
+fn create_tmp(target: &Path) -> io::Result<(PathBuf, fs::File)> {
+    for _ in 0..16 {
+        let tmp = temp_name(target);
+        match open_tmp(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "не удалось создать уникальный временный файл",
+    ))
+}
+
+fn replace(
+    target: &Path,
+    tmp: &Path,
+    mut file: fs::File,
+    text: &str,
+    meta: &fs::Metadata,
+) -> Result<(), Error> {
     let fail = |error: io::Error| classify(target, &error);
-    let mut file = open_tmp(tmp).map_err(fail)?;
     file.write_all(text.as_bytes()).map_err(fail)?;
-    file.sync_all().map_err(fail)?;
-    drop(file);
-    keep_owner(tmp, meta)
+    // Владелец и права меняются на открытом fd, а не по пути: между fchown/fchmod и
+    // rename путь tmp подменить нельзя, пока мы держим этот inode.
+    keep_owner(&file, meta)
         .map_err(|error| Error::Owner(format!("{}: {error}", target.display())))?;
     // Настройки содержат ссылку подписки: права шире 0600 не сохраняем, даже если они
     // были у исходного файла.
-    fs::set_permissions(tmp, fs::Permissions::from_mode(0o600)).map_err(fail)?;
-    fs::rename(tmp, target).map_err(fail)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    rename_atomic(tmp, target).map_err(fail)?;
+    drop(file);
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
@@ -531,13 +579,52 @@ fn replace(target: &Path, tmp: &Path, text: &str, meta: &fs::Metadata) -> Result
 
 /// Временный файл принадлежит процессу. Владелец и группа исходного файла переходят на него,
 /// иначе после замены файл настроек достаётся пользователю процесса (root в службе).
-fn keep_owner(tmp: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let made = fs::metadata(tmp)?;
+fn keep_owner(file: &fs::File, meta: &fs::Metadata) -> io::Result<()> {
+    let made = file.metadata()?;
     if made.uid() == meta.uid() && made.gid() == meta.gid() {
         return Ok(());
     }
-    std::os::unix::fs::chown(tmp, Some(meta.uid()), Some(meta.gid()))
+    fchown(file, meta.uid(), meta.gid())
+}
+
+#[allow(unsafe_code)]
+fn fchown(file: &fs::File, uid: u32, gid: u32) -> io::Result<()> {
+    // SAFETY: fchown работает с живым дескриптором и не трогает память процесса.
+    let result = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Атомарная замена через `renameat2` (Linux): обычный rename поверх цели, но без
+/// неявного следования по ссылкам и с единой точкой для будущих флагов.
+#[allow(unsafe_code)]
+fn rename_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let from = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "путь содержит NUL"))?;
+    let to = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "путь содержит NUL"))?;
+    // SAFETY: обе строки — валидные NUL-терминированные пути. Прямой syscall, а не
+    // libc::renameat2: у musl нет обёртки с таким именем, символ не линкуется.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            0,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(test)]
