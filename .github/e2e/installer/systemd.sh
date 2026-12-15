@@ -140,6 +140,76 @@ restarted() {
 }
 caps_of() { sed -n 's/^CapEff:[[:space:]]*//p' "/proc/$1/status"; }
 
+installed_files=(
+  /usr/local/bin/raycat
+  /usr/libexec/raycat/xray
+  /etc/systemd/system/raycat.service
+  /usr/local/share/bash-completion/completions/raycat
+  /usr/local/share/zsh/site-functions/_raycat
+  /usr/local/share/fish/vendor_completions.d/raycat.fish
+  /usr/local/share/man/man1/raycat.1
+  /usr/local/share/doc/raycat/LICENSE
+)
+installed_hashes() {
+  local path
+  for path in "${installed_files[@]}"; do
+    if sudo test -e "$path"; then
+      sudo sha256sum "$path"
+    else
+      printf 'нет %s\n' "$path"
+    fi
+  done
+}
+assert_installed_same() {
+  local before=$1
+  local after
+  after=$(installed_hashes)
+  if [ "$before" != "$after" ]; then
+    fail "после отката установленные файлы отличаются от прежних:
+было:
+$before
+стало:
+$after"
+  fi
+}
+
+# Переупаковывает x86_64-архив выпуска после правки файлов и обновляет SHA256SUMS.
+rebuild_release() {
+  local out=$1 version=$2 hook=$3
+  local name="raycat-$version-x86_64-linux-musl"
+  local stage
+  stage=$(mktemp -d "$work/stage.XXXXXX")
+  tar -xzf "$out/$name.tar.gz" -C "$stage" || fail "не удалось распаковать $name"
+  "$hook" "$stage/$name"
+  tar -czf "$out/$name.tar.gz" -C "$stage" "$name" || fail "не удалось упаковать $name"
+  (cd "$out" && sha256sum "raycat-$version"-*.tar.gz >SHA256SUMS) ||
+    fail "не удалось обновить SHA256SUMS в $out"
+  rm -rf "$stage"
+}
+
+# Делает файлы неудачного релиза отличимыми от установленных, чтобы откат
+# действительно проверялся по контрольным суммам.
+differ_release_files() {
+  local dir=$1 marker=$2 file
+  printf '\0' >>"$dir/xray"
+  for file in completions/raycat.bash completions/_raycat completions/raycat.fish \
+    man/raycat.1 LICENSE; do
+    printf '\n%s\n' "$marker" >>"$dir/$file"
+  done
+}
+
+mutate_reject_release() {
+  differ_release_files "$1" "reject 0.9.2"
+}
+
+mutate_unit_release() {
+  local dir=$1
+  local unit=$dir/systemd/raycat.service
+  sed 's|^ExecStart=.*|ExecStart=/nonexistent/raycat|' "$unit" >"$unit.tmp"
+  mv "$unit.tmp" "$unit"
+  differ_release_files "$dir" "unit 0.9.1"
+}
+
 echo "== --dry-run на хосте ничего не меняет"
 out=$(RAYCAT_INSTALL_FROM=$release1 sh "$installer" --dry-run 2>&1) || fail "--dry-run: $out"
 grep -q 'raycat.service' <<<"$out" || fail "в плане нет юнита: $out"
@@ -300,9 +370,9 @@ EOF
 chmod 755 "$work/reject-raycat"
 bash "$root/.github/e2e/installer/release.sh" "$work/release-reject" 0.9.2 \
   "$work/reject-raycat" /usr/libexec/raycat/xray >/dev/null
+rebuild_release "$work/release-reject" 0.9.2 mutate_reject_release
 
-before_bin=$(sha256sum /usr/local/bin/raycat | awk '{print $1}')
-before_unit=$(sha256sum /etc/systemd/system/raycat.service | awk '{print $1}')
+before_hashes=$(installed_hashes)
 before_pid=$(main_pid)
 if out=$(install_from "$work/release-reject" 2>&1); then
   fail "релиз, отвергающий настройки, установился как успешный: $out"
@@ -311,24 +381,15 @@ grep -q 'не принял настройки' <<<"$out" || fail "нет соо�
 if grep -q 'Готово' <<<"$out"; then
   fail "установщик написал «Готово» при ошибке: $out"
 fi
-[ "$(sha256sum /usr/local/bin/raycat | awk '{print $1}')" = "$before_bin" ] ||
-  fail "после отката raycat не прежний"
-[ "$(sha256sum /etc/systemd/system/raycat.service | awk '{print $1}')" = "$before_unit" ] ||
-  fail "после отката юнит не прежний"
+assert_installed_same "$before_hashes"
 [ "$(main_pid)" = "$before_pid" ] || fail "служба перезапущена, хотя обновление отменено"
 site_ok || fail "прокси не работает после отмены обновления"
 
 echo "== релиз с юнитом, который не запускается: откат и прежняя служба"
 cp -a "$release2" "$work/release-unit"
-mkdir "$work/unit-stage"
-tar -xzf "$work/release-unit/raycat-0.9.1-x86_64-linux-musl.tar.gz" -C "$work/unit-stage"
-unit_file=$work/unit-stage/raycat-0.9.1-x86_64-linux-musl/systemd/raycat.service
-sed 's|^ExecStart=.*|ExecStart=/nonexistent/raycat|' "$unit_file" >"$work/unit.tmp"
-mv "$work/unit.tmp" "$unit_file"
-tar -czf "$work/release-unit/raycat-0.9.1-x86_64-linux-musl.tar.gz" \
-  -C "$work/unit-stage" raycat-0.9.1-x86_64-linux-musl
-(cd "$work/release-unit" && sha256sum raycat-0.9.1-*.tar.gz >SHA256SUMS)
+rebuild_release "$work/release-unit" 0.9.1 mutate_unit_release
 
+before_hashes=$(installed_hashes)
 if out=$(install_from "$work/release-unit" 2>&1); then
   fail "релиз с нерабочим юнитом установился как успешный: $out"
 fi
@@ -337,6 +398,7 @@ grep -q 'не поднялась после обновления' <<<"$out" ||
 if grep -q 'Готово' <<<"$out"; then
   fail "установщик написал «Готово» при ошибке: $out"
 fi
+assert_installed_same "$before_hashes"
 cmp /etc/systemd/system/raycat.service "$root/deploy/raycat.service" ||
   fail "после отката юнит не прежний"
 systemctl is-active --quiet raycat || fail "служба не поднялась после отката"
