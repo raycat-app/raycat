@@ -192,16 +192,46 @@ mod tests {
 
     #[test]
     fn the_mark_is_visible_through_getsockopt() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let fd = open(libc::AF_INET, libc::SOCK_STREAM).unwrap();
         match set_mark(fd.as_raw_fd(), 0x1234) {
-            Ok(()) => assert_eq!(mark_of(fd.as_raw_fd()).unwrap(), 0x1234),
+            Ok(()) => {
+                assert_eq!(mark_of(fd.as_raw_fd()).unwrap(), 0x1234);
+                // Проверяем именно создание сокетов с меткой: TCP и UDP.
+                for (kind, name) in [(libc::SOCK_STREAM, "TCP"), (libc::SOCK_DGRAM, "UDP")] {
+                    let marked = marked_socket(&addr, kind, 0x1234).unwrap();
+                    assert_eq!(
+                        mark_of(marked.as_raw_fd()).unwrap(),
+                        0x1234,
+                        "SO_MARK не виден для {name} сокета"
+                    );
+                }
+            }
             // Без CAP_NET_ADMIN ядро не даёт ставить метку: сокет должен остаться
             // без неё, а не получить чужое значение.
             Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                eprintln!(
+                    "SO_MARK недоступен без CAP_NET_ADMIN ({error}): позитивная проверка метки пропущена"
+                );
                 assert_eq!(mark_of(fd.as_raw_fd()).unwrap(), 0);
+                for (kind, name) in [(libc::SOCK_STREAM, "TCP"), (libc::SOCK_DGRAM, "UDP")] {
+                    let marked = marked_socket(&addr, kind, 0x1234).unwrap();
+                    assert_eq!(mark_of(marked.as_raw_fd()).unwrap(), 0, "{name}");
+                }
             }
-            // qemu-user и старые ядра не знают SO_MARK; проверять нечего.
-            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {}
+            // qemu-user и старые ядра не знают SO_MARK; проверять метку нечего,
+            // но создание сокета с запрошенной меткой должно оставаться рабочим.
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                eprintln!(
+                    "ядро или эмуляция не поддерживает SO_MARK ({error}): проверка метки пропущена"
+                );
+                for (kind, name) in [(libc::SOCK_STREAM, "TCP"), (libc::SOCK_DGRAM, "UDP")] {
+                    assert!(
+                        marked_socket(&addr, kind, 0x1234).is_ok(),
+                        "marked_socket отказал для {name} без SO_MARK"
+                    );
+                }
+            }
             Err(error) => panic!("неожиданная ошибка SO_MARK: {error}"),
         }
     }
@@ -212,7 +242,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         // Без CAP_NET_ADMIN метка пропускается, с ним — ставится; в обоих случаях
         // соединение должно вести себя как обычное.
+        let mark_supported = open(libc::AF_INET, libc::SOCK_STREAM)
+            .and_then(|fd| set_mark(fd.as_raw_fd(), 0x1234))
+            .is_ok();
         let mut stream = connect_marked(&addr, Duration::from_secs(2), 0x1234).unwrap();
+        if mark_supported {
+            assert_eq!(mark_of(stream.as_raw_fd()).unwrap(), 0x1234);
+        } else {
+            eprintln!("SO_MARK недоступен без прав: проверяю только работу соединения");
+        }
         let (mut server, _) = listener.accept().unwrap();
         stream.write_all(b"ping").unwrap();
         let mut buf = [0u8; 4];
@@ -227,6 +265,9 @@ mod tests {
     fn marked_ipv6_connections_work() {
         let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
             // В окружении нет IPv6 на loopback.
+            eprintln!(
+                "IPv6 на loopback недоступен: проверка соединения с меткой по IPv6 пропущена"
+            );
             return;
         };
         let addr = listener.local_addr().unwrap();

@@ -392,18 +392,39 @@ pub(crate) fn netfilter_cleanup(sub: &ArgMatches, env: &Env) -> Result<()> {
         env,
         Path::exists,
     );
-    let _lock =
-        NetfilterLock::acquire().context("не удалось получить блокировку правил перехвата")?;
-    let rules = match file.as_deref() {
+    cleanup_with_lock(
+        file.as_deref(),
+        env,
+        || NetfilterLock::acquire().context("не удалось получить блокировку правил перехвата"),
+        |rules| raycat_netfilter::remove(rules).context("не удалось снять правила перехвата"),
+    )
+}
+
+/// Общая часть очистки с подменяемыми блокировкой и снятием: блокировка держится,
+/// пока снимаются правила, а занятая блокировка не даёт тронуть чужие правила.
+fn cleanup_with_lock<L, A, R>(file: Option<&Path>, env: &Env, acquire: A, remove: R) -> Result<()>
+where
+    A: FnOnce() -> Result<L>,
+    R: FnOnce(&Rules) -> Result<()>,
+{
+    let _lock = acquire()?;
+    let rules = match file {
         Some(path) => cleanup_rules(path, env),
         None => Rules::default(),
     };
-    raycat_netfilter::remove(&rules).context("не удалось снять правила перехвата")?;
+    remove(&rules)?;
     say!("Правила перехвата сняты (или их не было).");
     Ok(())
 }
 
 fn cleanup_rules(path: &Path, env: &Env) -> Rules {
+    cleanup_rules_with(path, env, plan::gateway_rules)
+}
+
+fn cleanup_rules_with<F>(path: &Path, env: &Env, gateway_rules: F) -> Rules
+where
+    F: FnOnce(&Config) -> Result<Option<Rules>>,
+{
     let config = match Config::load(Some(path), env, paths::is_root()) {
         Ok(config) => config,
         Err(error) => {
@@ -414,7 +435,7 @@ fn cleanup_rules(path: &Path, env: &Env) -> Rules {
             return Rules::default();
         }
     };
-    match plan::gateway_rules(&config) {
+    match gateway_rules(&config) {
         Ok(Some(rules)) => rules,
         Ok(None) => Rules::default(),
         Err(error) => {
@@ -436,6 +457,152 @@ mod tests {
     fn cleanup_falls_back_to_default_rules_without_a_readable_config() {
         let rules = cleanup_rules(Path::new("/nonexistent/raycat/config.toml"), &Env::new());
         assert_eq!(rules, Rules::default());
+    }
+
+    struct ReleaseOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn write_config(dir: &std::path::Path, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("config.toml");
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn config_text(mode: &str) -> String {
+        format!(
+            "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\n{mode}\n"
+        )
+    }
+
+    #[test]
+    fn cleanup_uses_rules_of_a_valid_gateway_config_with_lan() {
+        let temp = crate::testing::TempDir::new("cleanup-gateway");
+        let path = write_config(
+            temp.path(),
+            &config_text(
+                "type = \"gateway\"\nkill_switch = false\nlan = true\nlan_interface = \"lo\"\nlan_subnets = [\"10.77.0.0/24\"]",
+            ),
+        );
+        let rules = cleanup_rules(&path, &Env::new());
+        let expected_lan = raycat_netfilter::Lan {
+            interface: "lo".to_owned(),
+            subnets: vec!["10.77.0.0/24".parse().unwrap()],
+        };
+        assert_eq!(
+            rules,
+            Rules {
+                kill_switch: false,
+                lan: Some(expected_lan),
+                ..Rules::default()
+            }
+        );
+    }
+
+    #[test]
+    fn cleanup_returns_the_exact_custom_rules_from_the_resolver() {
+        let temp = crate::testing::TempDir::new("cleanup-custom-rules");
+        let path = write_config(
+            temp.path(),
+            &config_text("type = \"gateway\"\nkill_switch = true"),
+        );
+        let custom = Rules {
+            tproxy_port: 7893,
+            own_mark: 0x1000_0001,
+            intercept_mark: 0x1000_0002,
+            route_table: 4711,
+            rule_priority: 99,
+            kill_switch: true,
+            intercept_ipv6: true,
+            ..Rules::default()
+        };
+        let rules = cleanup_rules_with(&path, &Env::new(), |_| Ok(Some(custom.clone())));
+        assert_eq!(rules, custom);
+    }
+
+    #[test]
+    fn cleanup_falls_back_to_default_rules_for_proxy_and_broken_configs() {
+        let temp = crate::testing::TempDir::new("cleanup-fallback");
+        let proxy = write_config(
+            temp.path(),
+            &config_text("type = \"proxy\"\nlisten = \"127.0.0.1:7890\""),
+        );
+        assert_eq!(cleanup_rules(&proxy, &Env::new()), Rules::default());
+
+        let broken = write_config(temp.path(), "[[subscription]\nurl = \"не ссылка\"\n");
+        assert_eq!(cleanup_rules(&broken, &Env::new()), Rules::default());
+    }
+
+    #[test]
+    fn cleanup_stops_when_the_netfilter_lock_is_busy_and_does_not_remove_rules() {
+        let mut removed = false;
+        let error = cleanup_with_lock::<(), _, _>(
+            None,
+            &Env::new(),
+            || Err(anyhow::anyhow!("правилами уже управляет другой экземпляр")),
+            |_| {
+                removed = true;
+                Ok(())
+            },
+        )
+        .expect_err("занятый lock должен остановить очистку");
+        assert!(error.to_string().contains("другой экземпляр"), "{error}");
+        assert!(!removed, "без блокировки правила снимать нельзя");
+    }
+
+    #[test]
+    fn cleanup_holds_the_lock_while_removing_the_rules_it_resolved() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = crate::testing::TempDir::new("cleanup-lock");
+        let path = write_config(
+            temp.path(),
+            &config_text(
+                "type = \"gateway\"\nkill_switch = true\nlan = true\nlan_interface = \"lo\"\nlan_subnets = [\"10.77.0.0/24\"]",
+            ),
+        );
+        let released = Arc::new(AtomicBool::new(false));
+        let seen = std::cell::RefCell::new(None);
+        cleanup_with_lock(
+            Some(&path),
+            &Env::new(),
+            || Ok(ReleaseOnDrop(Arc::clone(&released))),
+            |rules| {
+                assert!(!released.load(Ordering::SeqCst), "блокировка уже снята");
+                *seen.borrow_mut() = Some(rules.clone());
+                Ok(())
+            },
+        )
+        .expect("очистка");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "блокировка не освободилась"
+        );
+        let seen = seen.borrow().clone().expect("remove вызван");
+        assert!(seen.kill_switch);
+        assert_eq!(
+            seen.lan.as_ref().map(|lan| lan.interface.as_str()),
+            Some("lo")
+        );
+    }
+
+    #[test]
+    fn cleanup_reports_a_failed_removal() {
+        let error = cleanup_with_lock(
+            None,
+            &Env::new(),
+            || Ok(()),
+            |_| Err(anyhow::anyhow!("nft: нет прав")),
+        )
+        .expect_err("ошибка снятия должна вернуться");
+        assert!(error.to_string().contains("nft: нет прав"), "{error}");
     }
 
     #[test]
