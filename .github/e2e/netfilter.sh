@@ -502,8 +502,9 @@ echo "== kill switch без локальной сети: пересылка на
 serve in_lclient tcp --bind 10.88.0.10 --port 9200 --label fwd
 wait_listening in_lclient t 9200
 in_lrouter "$ctl" install --kill-switch
-[ -z "$(in_lrouter nft list chain inet raycat forward | grep -E '^[[:space:]]+drop$')" ] &&
+if ! in_lrouter nft list chain inet raycat forward | grep -qE '^[[:space:]]+drop$'; then
   fail "в цепочке forward нет завершающего drop"
+fi
 lan_no_leaks "tcp 203.0.113.1 8080" "udp 203.0.113.1 9090"
 expect_reply in_lclient "srv 10.99.9.9:8080" tcp 10.99.9.9 8080
 # Ответ на входящее соединение через маршрутизатор: начальный пакет идёт в приватную

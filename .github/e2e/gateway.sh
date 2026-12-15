@@ -233,7 +233,7 @@ grep -Eq '^[[:space:]]+reject$' <<<"$table" || fail "в таблице нет з
 # Kill switch без локальной сети: пересылка закрыта завершающим drop цепочки forward.
 grep -Eq '^[[:space:]]+drop$' <<<"$table" || fail "в таблице нет завершающего drop forward"
 # canary в той же сети отвечает по IPv6; если guard пропустит, ответ будет виден.
-canary6=http://[2001:db8:11:30::50]/
+canary6='http://[2001:db8:11:30::50]/'
 panel_seen=$("${compose[@]}" exec -T panel python -c "import urllib.request; print(urllib.request.urlopen('$canary6', timeout=4).read().decode().strip())") ||
   fail "canary не отвечает по IPv6 в обход шлюза"
 echo "  canary без шлюза отвечает по IPv6: $panel_seen"
@@ -285,6 +285,7 @@ echo "  правка log.level применена без перезапуска"
 
 echo "== kill switch: xray убит, демон заморожен"
 docker kill --signal STOP "$gateway" >/dev/null
+# shellcheck disable=SC2016
 gateway_run sh -c 'kill -9 $(pidof xray)'
 sleep 1
 refuse "трафик приложения ушёл мимо xray" app_run wget -q -T 4 -O - "$canary"
@@ -394,7 +395,9 @@ for _ in $(seq 1 30); do
   [ -n "$code" ] && [ "$code" -ne 0 ] && break
   sleep 1
 done
-[ -n "$code" ] && [ "$code" -ne 0 ] || fail "второй экземпляр в том же netns не отказался"
+if [ -z "$code" ] || [ "$code" -eq 0 ]; then
+  fail "второй экземпляр в том же netns не отказался"
+fi
 log_has "$gw4" "другой экземпляр" || fail "нет сообщения о занятом netns"
 docker rm -f "$gw4" >/dev/null 2>&1 || true
 echo "  gw4 отказался от второго экземпляра"

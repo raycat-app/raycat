@@ -49,4 +49,4 @@ for suffix in "${ARCHIVE_SUFFIXES[@]}"; do
   [ "$(fingerprint "$work/check/$new")" = "$(fingerprint "$work/new/$new")" ] || fail "$new.tar.gz распаковывается не в те же файлы"
 done
 
-(cd "$out" && sha256sum raycat-*.tar.gz >SHA256SUMS)
+write_sha256sums "$out"

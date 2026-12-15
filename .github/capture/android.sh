@@ -14,7 +14,9 @@ shot=0
 snap() {
   shot=$((shot + 1))
   adb exec-out screencap -p >"$out/screen-$shot-$1.png" || true
-  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && adb pull /sdcard/ui.xml "$out/ui-$shot-$1.xml" >/dev/null 2>&1 || true
+  if adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; then
+    adb pull /sdcard/ui.xml "$out/ui-$shot-$1.xml" >/dev/null 2>&1 || true
+  fi
 }
 # Нажимает первый элемент, чей текст (без учёта регистра) совпал с одним из слов.
 tap() {

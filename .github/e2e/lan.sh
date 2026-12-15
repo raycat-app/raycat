@@ -218,7 +218,9 @@ docker ps --format 'table {{.Names}}\t{{.Status}}'
 
 lan_if=$(router_run ip -o -4 addr show | awk '$4 ~ /^10\.77\.0\.2\// { print $2 }')
 wan_if=$(router_run ip -o -4 addr show | awk '$4 ~ /^11\.60\.0\.2\// { print $2 }')
-[ -n "$lan_if" ] && [ -n "$wan_if" ] || fail "не нашли интерфейсы маршрутизатора (lan: $lan_if, wan: $wan_if)"
+if [ -z "$lan_if" ] || [ -z "$wan_if" ]; then
+  fail "не нашли интерфейсы маршрутизатора (lan: $lan_if, wan: $wan_if)"
+fi
 echo "  интерфейсы маршрутизатора: сеть $lan_if, интернет $wan_if"
 write_config main "lan_interface = \"$lan_if\""
 write_config auto ""

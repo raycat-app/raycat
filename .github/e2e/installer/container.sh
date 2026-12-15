@@ -249,6 +249,7 @@ find_tag() (
   # shellcheck disable=SC1091
   . /tmp/install-lib.sh
   tmp=$(mktemp -d)
+  # shellcheck disable=SC2317
   download() { cp "$fixture" "$2"; }
   find_dev_tag
   printf '%s' "$dev_tag"

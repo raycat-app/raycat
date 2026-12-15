@@ -26,6 +26,7 @@ newer() {
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
 }
 
+# shellcheck disable=SC2016
 lib='
 def archives: ["Xray-linux-64.zip", "Xray-linux-arm64-v8a.zip", "Xray-linux-arm32-v7a.zip"];
 def present($names; $name): any($names[]; . == $name);

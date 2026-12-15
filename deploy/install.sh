@@ -10,9 +10,10 @@
 # настроек.
 #
 # По умолчанию проверяется происхождение архива: gh attestation verify с закреплённым
-# workflow выпуска (release-stable.yml, для --channel dev — release-dev.yml). Если gh нет
-# или он не авторизован, установка останавливается до изменений; отключить проверку
-# явно: --no-attestation. В тестах с RAYCAT_INSTALL_FROM проверка не нужна.
+# workflow выпуска (release-stable.yml, для --channel dev — release-dev.yml), веткой main,
+# коммитом тега релиза и только github-hosted раннерами. Если gh нет или он не авторизован,
+# установка останавливается до изменений; отключить проверку явно: --no-attestation.
+# В тестах с RAYCAT_INSTALL_FROM проверка не нужна.
 #
 # Переменные для тестов (в обычной работе не нужны):
 #   RAYCAT_INSTALL_FROM=каталог        SHA256SUMS и архивы берутся из каталога, а не с GitHub
@@ -355,10 +356,21 @@ verify_attestation() {
       *) signer=$REPO/.github/workflows/release-stable.yml ;;
     esac
   fi
-  if ! gh attestation verify "$tmp/$archive" --repo "$REPO" --signer-workflow "$signer" >/dev/null 2>&1; then
-    die "gh не подтвердил происхождение $archive из $signer. Система не изменена (отключить проверку: --no-attestation)."
+  source_digest=$(gh api "repos/$REPO/commits/v$asset_version" --jq .sha 2>/dev/null || true)
+  if ! printf '%s\n' "$source_digest" | grep -Eq '^[0-9a-f]{40}$'; then
+    die "не удалось определить коммит релиза v$asset_version для проверки происхождения $archive. Система не изменена (отключить проверку: --no-attestation)."
   fi
-  say "Происхождение архива подтверждено (gh attestation verify, $signer)."
+  signer_digest=$source_digest
+  if ! gh attestation verify "$tmp/$archive" \
+    --repo "$REPO" \
+    --signer-workflow "$signer" \
+    --source-ref refs/heads/main \
+    --source-digest "$source_digest" \
+    --signer-digest "$signer_digest" \
+    --deny-self-hosted-runners >/dev/null 2>&1; then
+    die "gh не подтвердил происхождение $archive из $signer (коммит $source_digest). Система не изменена (отключить проверку: --no-attestation)."
+  fi
+  say "Происхождение архива подтверждено (gh attestation verify, $signer, $source_digest)."
 }
 
 # shellcheck disable=SC2016
