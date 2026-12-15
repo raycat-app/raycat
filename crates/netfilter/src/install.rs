@@ -3,7 +3,7 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 
 use crate::exec::{Executor, OPERATION_TIMEOUT, Output, System, Until};
-use crate::rules::{DEFAULT_BLACKHOLE_PRIORITY, Rules};
+use crate::rules::Rules;
 use crate::ruleset::{FAMILY, TABLE, removal, ruleset};
 
 const MAX_RULE_COPIES: usize = 16;
