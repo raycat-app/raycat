@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent,
+    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use raycat_config::Env;
@@ -32,7 +32,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use self::app::{App, Effect, Msg};
-use self::canvas::{Colors, Palette};
+use self::canvas::{Colors, Palette, light_background};
 use self::link::Timing;
 use self::prefs::{ColorMode, Prefs};
 use crate::client::Client;
@@ -48,9 +48,12 @@ const QUEUE: usize = 64;
 struct Setup {
     file: Option<PathBuf>,
     prefs: Prefs,
+    prefs_warning: Option<String>,
     settings: String,
     /// Цвета по настройке и возможностям терминала.
     colors: Colors,
+    /// Светлый фон терминала для ANSI-16 палитры.
+    light_background: bool,
     /// Что даёт `auto`: при смене строки «Цвета» окружение заново не спрашиваем.
     auto_colors: Colors,
     color_allowed: bool,
@@ -64,7 +67,14 @@ pub(crate) fn run(env: &Env) -> Result<()> {
     }
     let socket = paths::client_socket(env, paths::is_root())?;
     let file = prefs::path(env);
-    let prefs = file.as_deref().map_or_else(Prefs::default, prefs::load);
+    let loaded = file.as_deref().map_or_else(
+        || prefs::Loaded {
+            prefs: Prefs::default(),
+            warning: None,
+        },
+        prefs::load_with_warning,
+    );
+    let prefs = loaded.prefs;
     let color_allowed = Term::detect(env).color();
     let auto_colors = Colors::resolve(ColorMode::Auto, color_allowed, env);
     let colors = Colors::resolve(prefs.colors, color_allowed, env);
@@ -75,8 +85,10 @@ pub(crate) fn run(env: &Env) -> Result<()> {
     let setup = Setup {
         file,
         prefs,
+        prefs_warning: loaded.warning,
         settings,
         colors,
+        light_background: light_background(env),
         auto_colors,
         color_allowed,
     };
@@ -156,11 +168,26 @@ fn spawn_input() -> Result<mpsc::Receiver<io::Result<TermEvent>>> {
     Ok(receiver)
 }
 
+/// Движение мыши приходит из-за 1003h и не должно будить интерфейс и вызывать
+/// перерисовку: клики и колесо обрабатываются, а Moved и Drag отбрасываются здесь же.
+fn is_pointer_noise(event: &TermEvent) -> bool {
+    matches!(
+        event,
+        TermEvent::Mouse(mouse)
+            if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+    )
+}
+
 fn read_input(sender: &mpsc::Sender<io::Result<TermEvent>>) {
     loop {
         match event::poll(INPUT_POLL) {
             Ok(true) => {
                 let item = event::read();
+                if let Ok(term_event) = &item
+                    && is_pointer_noise(term_event)
+                {
+                    continue;
+                }
                 let failed = item.is_err();
                 if sender.blocking_send(item).is_err() || failed {
                     return;
@@ -276,7 +303,6 @@ async fn session(socket: PathBuf, setup: Setup) -> Result<()> {
         file: setup.file,
         speed: None,
     };
-    runner.dispatch(Effect::LoadSettings);
     let mut ticks = interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut app = App::new(now_unix());
@@ -284,12 +310,16 @@ async fn session(socket: PathBuf, setup: Setup) -> Result<()> {
     app.filters.hidden = setup.prefs.hidden;
     app.color_mode = setup.prefs.colors;
     app.color_depth = setup.colors;
+    app.light_background = setup.light_background;
     app.color_auto = setup.auto_colors;
     app.color_allowed = setup.color_allowed;
     app.settings_path = setup.settings;
     app.prefs_path = prefs_path;
+    if let Some(warning) = setup.prefs_warning {
+        app.startup_warning(&warning);
+    }
     while !app.quit {
-        let palette = Palette::new(app.color_depth);
+        let palette = Palette::with_light(app.color_depth, app.light_background);
         screen
             .terminal
             .draw(|frame| view::draw(frame, &mut app, palette))
@@ -330,4 +360,36 @@ async fn session(socket: PathBuf, setup: Setup) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent};
+
+    use super::*;
+
+    fn mouse(kind: MouseEventKind) -> TermEvent {
+        TermEvent::Mouse(MouseEvent {
+            kind,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn mouse_motion_is_filtered_before_a_redraw() {
+        assert!(is_pointer_noise(&mouse(MouseEventKind::Moved)));
+        assert!(is_pointer_noise(&mouse(MouseEventKind::Drag(
+            MouseButton::Left
+        ))));
+        assert!(!is_pointer_noise(&mouse(MouseEventKind::ScrollDown)));
+        assert!(!is_pointer_noise(&mouse(MouseEventKind::Down(
+            MouseButton::Left
+        ))));
+        assert!(!is_pointer_noise(&TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE
+        ))));
+    }
 }

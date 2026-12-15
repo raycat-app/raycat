@@ -2,8 +2,8 @@ name: Новые версии клиентов
 
 # Раз в сутки узнаёт последние стабильные версии Happ (Windows, Android) и INCY (Android)
 # и сравнивает их с версиями, по которым сняты образцы запросов. Для каждой новой версии
-# client-update.yml снимает настоящий запрос, обновляет профиль и сам сливает PR, если
-# проверки зелёные. Новых версий нет — ничего не запускается.
+# client-update.yml снимает настоящий запрос, обновляет профиль и открывает PR; решение о
+# слиянии за человеком. Новых версий нет — ничего не запускается.
 
 on:
   schedule:
@@ -15,10 +15,6 @@ on:
         type: choice
         options: [none, all, happ-windows, happ-android, incy-android]
         default: none
-      merge:
-        description: Сливать PR бота после зелёных проверок
-        type: boolean
-        default: true
 
 permissions: {}
 
@@ -69,6 +65,5 @@ jobs:
       app: ${{ matrix.app }}
       platform: ${{ matrix.platform }}
       release: ${{ matrix.release }}
-      merge: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.merge) }}
     secrets:
       RELEASE_APP_KEY: ${{ secrets.RELEASE_APP_KEY }}

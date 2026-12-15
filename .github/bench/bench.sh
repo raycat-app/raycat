@@ -47,7 +47,9 @@ read -ra vers <<<"$versions"
 for v in "${vers[@]}"; do
   [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "неверная версия: $v"
 done
-[[ $size =~ ^[0-9]+$ ]] && [ "$size" -ge 1 ] && [ "$size" -le 4096 ] || fail "неверный объём: $size"
+if ! [[ $size =~ ^[0-9]+$ ]] || [ "$size" -lt 1 ] || [ "$size" -gt 4096 ]; then
+  fail "неверный объём: $size"
+fi
 
 case "$(uname -m)" in
   x86_64)
@@ -181,7 +183,9 @@ wait_for "TLS-заглушка" bash -c "exec 3<>/dev/tcp/127.0.0.1/$dest_port"
 keys=$("$work/xray-${vers[0]}/xray" x25519)
 private_key=$(printf '%s\n' "$keys" | awk -F': *' 'NR == 1 {gsub(/[[:space:]]/, "", $2); print $2}')
 public_key=$(printf '%s\n' "$keys" | awk -F': *' 'NR == 2 {gsub(/[[:space:]]/, "", $2); print $2}')
-[ -n "$private_key" ] && [ -n "$public_key" ] || fail "не удалось разобрать вывод xray x25519"
+if [ -z "$private_key" ] || [ -z "$public_key" ]; then
+  fail "не удалось разобрать вывод xray x25519"
+fi
 uuid=$(cat /proc/sys/kernel/random/uuid)
 short_id=$(openssl rand -hex 8)
 ss_key=$(openssl rand -base64 16)

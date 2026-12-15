@@ -137,7 +137,7 @@ Builds are available for x86_64, arm64 and armv7, including Raspberry Pi.
 
 `raycat tui` shows the status, nodes, subscriptions, log and settings on one screen and supports a mouse. The main settings can be changed directly in the interface.
 
-The interface appearance (country icons, hidden masks and the palette `colors = "auto|16|256|none"`) is stored separately from the daemon settings: `$XDG_CONFIG_HOME/raycat/tui.toml`, by default `~/.config/raycat/tui.toml`, or `/root/.config/raycat/tui.toml` when run via `sudo`. `auto` uses `TERM` and `COLORFGBG`; `NO_COLOR` and `TERM=dumb` disable colour for any value. In Docker this file is lost without a separate volume; one is added to the `compose.yml` example.
+The interface appearance (country icons, hidden masks and the palette `colors = "auto|16|256|none"`) is stored separately from the daemon settings: `$XDG_CONFIG_HOME/raycat/tui.toml`, by default `~/.config/raycat/tui.toml`, or `/root/.config/raycat/tui.toml` when run via `sudo`. `auto` uses `TERM` and `COLORFGBG`; a non-empty `NO_COLOR` and `TERM=dumb` disable colour for any value. In Docker this file is lost without a separate volume; one is added to the `compose.yml` example.
 
 <p align="center">
   <img src="assets/tui-nodes.png" alt="raycat tui: nodes" width="49%">
@@ -152,7 +152,7 @@ The main actions are available both in the interface and from the command line. 
 <tr><td>List of nodes</td><td>tab <kbd>2</kbd> "Nodes"</td><td><code>raycat nodes</code></td></tr>
 <tr><td>Pin a node</td><td>tab <kbd>2</kbd> "Nodes", <kbd>p</kbd></td><td><code>raycat use &lt;node&gt;</code></td></tr>
 <tr><td>Return to automatic selection</td><td><kbd>a</kbd> from any tab</td><td><code>raycat use auto</code></td></tr>
-<tr><td>Update subscriptions</td><td><kbd>u</kbd> from any tab</td><td><code>raycat update</code></td></tr>
+<tr><td>Update subscriptions</td><td><kbd>u</kbd> from any tab; on the Subscriptions tab — the selected one</td><td><code>raycat update</code></td></tr>
 <tr><td>Speed test</td><td>tab <kbd>1</kbd> "Overview", <kbd>s</kbd>; for the selected node — tab <kbd>2</kbd> "Nodes", <kbd>t</kbd></td><td><code>raycat speedtest</code></td></tr>
 <tr><td>Filter nodes by subscription</td><td>tab <kbd>2</kbd> "Nodes", <kbd>s</kbd></td><td><code>raycat nodes --subscription &lt;name&gt;</code></td></tr>
 <tr><td>Exclude a node from automatic selection</td><td>tab <kbd>2</kbd> "Nodes", <kbd>x</kbd></td><td>a <code>deny</code> mask in the subscription settings</td></tr>
@@ -211,7 +211,7 @@ lan = true
 lan_interface = "eth1"     # the interface facing the local network
 ```
 
-Without `lan_interface`, raycat picks a private interface that has no default route: a WAN interface with `default` is never a candidate. If there are several private interfaces (for example, LAN and Docker), this is an error and `lan_interface` is required; if the only interface carries the default route, raycat warns. Always set `lan_interface` explicitly on a multi-homed host.
+Without `lan_interface`, raycat picks the only private interface. If there are several private interfaces (for example, LAN and Docker, even when one of them carries the default route), this is an error and `lan_interface` is required; if the only interface carries the default route, raycat warns. Always set `lan_interface` explicitly on a multi-homed host.
 
 On the device or in your router's DHCP, set the server's address as the gateway and DNS server. Enabling `ip_forward` is not required, and SSH and other host services keep working. `sudo raycat check` shows the intercepted interface and subnets. If the interface address or subnet changes, the daemon recalculates them at most every 5 minutes and replaces the rules.
 
@@ -248,7 +248,7 @@ These override values from the settings file, which is convenient in Docker.
 
 **`raycat status` reports that the daemon is not running.** Check `sudo systemctl status raycat` and `journalctl -u raycat -n 100`. Client commands are run with `sudo`.
 
-**Interception rules remain after a crash.** The daemon removes them itself, the service's `ExecStopPost` retries on stop, and the installer does so on uninstall. If the process was killed (`kill -9`, OOM, power loss), run:
+**Interception rules remain after a crash.** The daemon removes them itself on a normal stop, and the installer does so on uninstall. If the process was killed (`kill -9`, OOM, power loss), run:
 
 ```sh
 sudo systemctl stop raycat
