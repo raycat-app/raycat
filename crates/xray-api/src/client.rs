@@ -319,4 +319,112 @@ mod tests {
 
         assert_eq!(traffic(stats), vec![]);
     }
+
+    #[test]
+    fn negative_delay_becomes_zero_and_empty_error_is_none() {
+        let mut alive = status(true, -5);
+        alive.last_error_reason = String::new();
+        let node = health(alive);
+        assert!(node.alive);
+        assert_eq!(node.delay, Some(Duration::ZERO));
+        assert_eq!(node.last_error, None);
+        assert_eq!(unix_time(i64::MIN), None);
+    }
+
+    #[test]
+    fn duplicate_counters_use_the_last_value_and_missing_sides_are_zero() {
+        let stats = vec![
+            stat("outbound>>>node-001-main>>>traffic>>>uplink", 10),
+            stat("outbound>>>node-001-main>>>traffic>>>uplink", 25),
+            stat("outbound>>>node-002-main>>>traffic>>>downlink", 7),
+        ];
+        assert_eq!(
+            traffic(stats),
+            vec![
+                OutboundTraffic {
+                    tag: "node-001-main".into(),
+                    uplink: 25,
+                    downlink: 0,
+                },
+                OutboundTraffic {
+                    tag: "node-002-main".into(),
+                    uplink: 0,
+                    downlink: 7,
+                },
+            ]
+        );
+    }
+
+    fn lazy_api() -> XrayApi {
+        XrayApi {
+            channel: Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+            socket: PathBuf::from("/run/raycat/xray-api.sock"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_error_maps_connection_codes_to_unreachable_and_others_to_request() {
+        let api = lazy_api();
+        for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Cancelled] {
+            let error = api.status_error("QueryStats", &Status::new(code, "тайм-аут"));
+            assert_eq!(
+                error,
+                ApiError::Unreachable {
+                    socket: PathBuf::from("/run/raycat/xray-api.sock"),
+                    reason: "тайм-аут".to_owned(),
+                }
+            );
+        }
+        let error = api.status_error(
+            "OverrideBalancerTarget",
+            &Status::new(Code::InvalidArgument, "нет такого тега"),
+        );
+        match error {
+            ApiError::Request { method, details } => {
+                assert_eq!(method, "OverrideBalancerTarget");
+                assert!(details.contains("invalid argument"), "{details}");
+                assert!(details.contains("нет такого тега"), "{details}");
+            }
+            other => panic!("ожидалась ошибка запроса: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_to_a_closed_socket_is_unreachable_and_names_the_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "raycat-xray-api-unit-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("xray-api.sock");
+        let error = XrayApi::connect(socket.clone(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(&error, ApiError::Unreachable { socket: path, .. } if path == &socket),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains(&socket.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_to_a_dead_endpoint_are_reported_as_unreachable() {
+        let api = lazy_api();
+        for error in [
+            api.outbound_status().await.unwrap_err(),
+            api.pin("auto", "node-001-main").await.unwrap_err(),
+            api.unpin("auto").await.unwrap_err(),
+            api.balancer_info("auto").await.unwrap_err(),
+            api.outbound_traffic().await.unwrap_err(),
+        ] {
+            assert!(matches!(error, ApiError::Unreachable { .. }), "{error:?}");
+        }
+        assert_eq!(api.pin("auto", "").await, Err(ApiError::EmptyTag));
+    }
 }

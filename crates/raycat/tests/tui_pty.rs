@@ -2,9 +2,10 @@
 //!
 //! Запуск бинарника под `script` проверяет то, что не видно модульным тестам:
 //! переход в raw-режим, чтение клавиатуры отдельным потоком, `select!` и возврат
-//! termios при выходе по клавише и по сигналу. Без `script` (util-linux) этот тест
-//! пропускается: интерактивный терминал в CI не требуется. Отдельная проверка
-//! убеждается, что без терминала TUI сразу отказывает, а не ждёт ввода.
+//! termios при выходе по клавише и по сигналу. Без `script` (util-linux) тест
+//! пропускается с явным сообщением: интерактивный терминал в CI обязателен, поэтому
+//! при `CI` или `RAYCAT_REQUIRE_PTY=1` пропуск превращается в ошибку. Отдельная
+//! проверка убеждается, что без терминала TUI сразу отказывает, а не ждёт ввода.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -17,11 +18,28 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Оболочка внутри pty: снимает termios до и после TUI и возвращает код выхода.
+/// Оболочка внутри pty: TUI идёт фоном, дожидается `-icanon`, только потом тест
+/// посылает клавишу, а после выхода проверяет, что termios вернулся к исходному.
 const WRAP_KEY: &str = r#"#!/bin/sh
 set -u
 before=$(stty -g) || exit 3
-"$RAYCAT_BIN" tui
+"$RAYCAT_BIN" tui </dev/tty &
+pid=$!
+i=0
+while [ "$i" -lt 200 ]; do
+  if stty -a 2>/dev/null | grep -q -- '-icanon'; then
+    break
+  fi
+  sleep 0.05
+  i=$((i + 1))
+done
+if [ "$i" -ge 200 ]; then
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  exit 6
+fi
+printf 'ready\n' > "$READYFILE"
+wait "$pid"
 status=$?
 after=$(stty -g) || exit 4
 [ "$before" = "$after" ] || exit 5
@@ -36,14 +54,14 @@ before=$(stty -g) || exit 3
 pid=$!
 printf '%s\n' "$pid" > "$PIDFILE"
 i=0
-while [ "$i" -lt 100 ]; do
+while [ "$i" -lt 200 ]; do
   if stty -a 2>/dev/null | grep -q -- '-icanon'; then
     break
   fi
   sleep 0.05
   i=$((i + 1))
 done
-[ "$i" -lt 100 ] || exit 6
+[ "$i" -lt 200 ] || exit 6
 printf 'ready\n' > "$READYFILE"
 wait "$pid"
 status=$?
@@ -103,14 +121,28 @@ fn tui_refuses_a_non_interactive_terminal() {
 
 #[test]
 fn tui_reads_q_and_restores_the_terminal() {
-    if !script_available() {
+    if !script_ready("tui_reads_q_and_restores_the_terminal") {
         return;
     }
     let dir = TempDir::new("key");
     let wrapper = dir.path().join("run.sh");
     write_wrapper(&wrapper, WRAP_KEY);
     let typescript = dir.path().join("typescript");
-    let mut child = script(&wrapper, &typescript, Stdio::piped());
+    let ready = dir.path().join("ready");
+    let mut child = script_with_env(
+        &wrapper,
+        &typescript,
+        Stdio::piped(),
+        &[("READYFILE", &ready)],
+    );
+    if !wait_for_ready(&mut child, &ready, TIMEOUT) {
+        let _ = child.kill();
+        let status = child.wait();
+        panic!(
+            "TUI не перешёл в raw-режим до отправки клавиши: {status:?}\n{}",
+            transcript(&typescript)
+        );
+    }
     if let Some(mut stdin) = child.stdin.take() {
         let _ = std::io::Write::write_all(&mut stdin, b"q\n");
     }
@@ -120,7 +152,7 @@ fn tui_reads_q_and_restores_the_terminal() {
 
 #[test]
 fn tui_restores_the_terminal_on_termination_signals() {
-    if !script_available() {
+    if !script_ready("tui_restores_the_terminal_on_termination_signals") {
         return;
     }
     for signal in ["TERM", "HUP"] {
@@ -166,6 +198,29 @@ fn script_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// В CI и при `RAYCAT_REQUIRE_PTY=1` отсутствие `script` — ошибка, а не тихий пропуск.
+fn script_ready(test: &str) -> bool {
+    if script_available() {
+        return true;
+    }
+    assert!(
+        !require_pty(),
+        "{test}: не найдена команда script (util-linux) для pty; \
+         установите util-linux или уберите CI/RAYCAT_REQUIRE_PTY"
+    );
+    let message = format!(
+        "{test}: пропущен — не найдена команда script (util-linux); \
+         задайте RAYCAT_REQUIRE_PTY=1, чтобы пропуск считался ошибкой\n"
+    );
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), message.as_bytes());
+    false
+}
+
+fn require_pty() -> bool {
+    std::env::var_os("CI").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("RAYCAT_REQUIRE_PTY").is_some_and(|value| value == "1")
+}
+
 fn write_wrapper(path: &Path, text: &str) {
     assert!(
         fs::write(path, text).is_ok(),
@@ -177,10 +232,6 @@ fn write_wrapper(path: &Path, text: &str) {
         "не удалось сделать исполняемым {}",
         path.display()
     );
-}
-
-fn script(wrapper: &Path, typescript: &Path, stdin: Stdio) -> Child {
-    script_with_env(wrapper, typescript, stdin, &[])
 }
 
 /// `script` даёт дочернему процессу pty; `-e` возвращает его код выхода.
@@ -220,6 +271,20 @@ fn script_with_env(
         Ok(child) => child,
         Err(error) => panic!("не удалось запустить script: {error}"),
     }
+}
+
+fn wait_for_ready(child: &mut Child, ready: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if ready.exists() {
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return false,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    false
 }
 
 fn wait_for_pid(child: &mut Child, pidfile: &Path, ready: &Path) -> Option<u32> {

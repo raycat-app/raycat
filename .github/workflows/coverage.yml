@@ -1,11 +1,8 @@
 name: Покрытие
 
+# Регулярная и ручная проверка покрытия. На PR и push main покрытие уже входит в общий
+# гейт ci.yml (job coverage), поэтому здесь нет push: main не запускается дважды.
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - ".github/assets/**"
   schedule:
     # Раз в неделю, чтобы деградация покрытия была видна и без правок кода.
     - cron: "23 4 * * 1"
@@ -27,7 +24,7 @@ jobs:
   coverage:
     name: Порог покрытия строк
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -45,7 +42,19 @@ jobs:
           tool: cargo-llvm-cov
       - name: Инструменты LLVM
         run: rustup component add llvm-tools-preview
-      # Порог общий по строкам: он не даёт незаметно выпасть целым модулям (например,
-      # циклу событий TUI, который проверяется только запуском бинарника под pty).
+      # Общий порог и per-file baseline для ключевых production-файлов — в coverage.sh и
+      # coverage_report.py; комментарий о том, как считаются inline-тесты, там же.
       - name: Покрытие
-        run: cargo llvm-cov --workspace --all-features --locked --fail-under-lines 85
+        env:
+          COVERAGE_JSON: ${{ runner.temp }}/coverage-summary.json
+          COVERAGE_REPORT: ${{ runner.temp }}/coverage-report.md
+        run: bash .github/build/coverage.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: |
+            ${{ runner.temp }}/coverage-summary.json
+            ${{ runner.temp }}/coverage-report.md
+          retention-days: 7
+          if-no-files-found: error

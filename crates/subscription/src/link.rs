@@ -606,6 +606,43 @@ mod tests {
         parsed(line).node.outbounds.remove(0)
     }
 
+    fn assert_warnings_are_known_and_unique(warnings: &[String], input: &str) {
+        for (index, warning) in warnings.iter().enumerate() {
+            let known = warning == INSECURE_WARNING
+                || warning == "параметр fm не JSON-объект, пропущен"
+                || warning == "параметр extra не JSON-объект, пропущен"
+                || (warning.starts_with("headerType «")
+                    && warning.ends_with("» не поддерживается"));
+            assert!(known, "неожиданное предупреждение {warning:?}: {input:?}");
+            assert!(
+                !warnings[..index].contains(warning),
+                "повтор предупреждения {warning:?}: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn warnings_cover_known_sources_once() {
+        let raw = format!(
+            "vless://{UUID}@w.example.com:443?security=tls&insecure=1&headerType=weird&fm=nope"
+        );
+        let link = parsed(&raw);
+        assert_eq!(link.warnings.len(), 3);
+        assert_warnings_are_known_and_unique(&link.warnings, &raw);
+
+        let xhttp = format!(
+            "vless://{UUID}@w.example.com:443?type=xhttp&security=tls&insecure=1&extra=nope&fm=nope"
+        );
+        let link = parsed(&xhttp);
+        assert_eq!(link.warnings.len(), 3);
+        assert_warnings_are_known_and_unique(&link.warnings, &xhttp);
+
+        let hy2 = "hy2://secret@hy.example.com:443?insecure=1";
+        let link = parsed(hy2);
+        assert_eq!(link.warnings, [INSECURE_WARNING]);
+        assert_warnings_are_known_and_unique(&link.warnings, hy2);
+    }
+
     #[test]
     fn vless_reality_tcp() {
         let link = format!(
@@ -1137,7 +1174,7 @@ mod tests {
                         .any(|c| matches!(c, '\u{1b}' | '\u{202e}')),
                     "в имени остались управляющие символы: {input:?}"
                 );
-                assert!(link.warnings.len() <= 16, "{input:?}");
+                assert_warnings_are_known_and_unique(&link.warnings, &input);
             }
         }
     }
@@ -1176,6 +1213,7 @@ mod tests {
             if let Ok(link) = parse(&input) {
                 assert!(link.node.name.chars().count() <= MAX_NAME, "{input:?}");
                 assert_eq!(link.node.outbounds.len(), 1, "{input:?}");
+                assert_warnings_are_known_and_unique(&link.warnings, &input);
             }
         }
     }

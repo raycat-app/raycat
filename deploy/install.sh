@@ -61,6 +61,11 @@ prev=
 prev_raycat=
 prev_xray=
 prev_unit=
+prev_comp_bash=
+prev_comp_zsh=
+prev_comp_fish=
+prev_man=
+prev_license=
 unit_changed=0
 started_new=
 service_was_active=
@@ -84,9 +89,10 @@ usage() {
 перезапускается, только если файлы изменились.
 
 Перед перезапуском установщик проверяет, что новый raycat читает настройки. Если
-настройки не приняты или служба не поднялась, бинарники и юнит возвращаются к
-прежней версии, служба запускается снова, а установщик завершается с ошибкой. На
-первой установке прежней версии нет: он только сообщает об ошибке.
+настройки не приняты или служба не поднялась, все установленные файлы (бинарники,
+юнит, автодополнение, man и лицензия) возвращаются к прежней версии, служба
+запускается снова, а установщик завершается с ошибкой. На первой установке прежней
+версии нет: он только сообщает об ошибке.
 
 Параметры:
   --channel stable|dev   канал выпусков (по умолчанию stable)
@@ -630,6 +636,21 @@ save_installed() {
   if save_previous "$UNIT" raycat.service; then
     prev_unit=1
   fi
+  if save_previous "$COMP_BASH" raycat.bash; then
+    prev_comp_bash=1
+  fi
+  if save_previous "$COMP_ZSH" _raycat; then
+    prev_comp_zsh=1
+  fi
+  if save_previous "$COMP_FISH" raycat.fish; then
+    prev_comp_fish=1
+  fi
+  if save_previous "$MAN_PAGE" raycat.1; then
+    prev_man=1
+  fi
+  if save_previous "$LICENSE_FILE" LICENSE; then
+    prev_license=1
+  fi
 }
 
 # Возвращает файл из $tmp/.prev или убирает новый, если прежнего не было.
@@ -653,6 +674,11 @@ restore_previous() {
   restore_file "$BIN" raycat "$prev_raycat" || ok=
   restore_file "$XRAY" xray "$prev_xray" || ok=
   restore_file "$UNIT" raycat.service "$prev_unit" || ok=
+  restore_file "$COMP_BASH" raycat.bash "$prev_comp_bash" || ok=
+  restore_file "$COMP_ZSH" _raycat "$prev_comp_zsh" || ok=
+  restore_file "$COMP_FISH" raycat.fish "$prev_comp_fish" || ok=
+  restore_file "$MAN_PAGE" raycat.1 "$prev_man" || ok=
+  restore_file "$LICENSE_FILE" LICENSE "$prev_license" || ok=
   if have_systemd; then
     systemctl daemon-reload || ok=
     if [ -n "$prev_unit" ]; then
@@ -682,7 +708,8 @@ restore_previous() {
 # Ошибка после замены файлов: вернуть прежнюю версию и выйти ненулевым кодом.
 fail_install() {
   warn "$1"
-  if [ -n "$prev_raycat$prev_xray$prev_unit" ]; then
+  if [ -n "$prev_raycat$prev_xray$prev_unit" ] ||
+    [ -n "$prev_comp_bash$prev_comp_zsh$prev_comp_fish$prev_man$prev_license" ]; then
     say "Возвращаю предыдущую версию raycat."
     if restore_previous; then
       say "Предыдущая версия восстановлена."
