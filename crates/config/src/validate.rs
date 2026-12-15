@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use raycat_netfilter::{Cidr, MAX_LAN_SUBNETS, interface_name_problem, lan_subnet_problem};
@@ -882,6 +882,11 @@ fn xray(raw: &RawXray, p: &mut Problems) -> Xray {
                 p.add(
                     "xray.path",
                     "ожидается путь к исполняемому файлу без управляющих символов",
+                );
+            } else if !Path::new(value).is_absolute() {
+                p.add(
+                    "xray.path",
+                    "нужен абсолютный путь к исполняемому файлу, например /usr/libexec/raycat/xray",
                 );
             }
             value
