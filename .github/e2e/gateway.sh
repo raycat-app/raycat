@@ -473,7 +473,7 @@ if rule_present docker exec "$holder"; then
 fi
 docker exec "$holder" nft list table ip raycat-e2e-foreign >/dev/null ||
   fail "netfilter cleanup удалил чужую таблицу nftables"
-docker exec "$holder" ip -4 route show table "$route_table" | grep -q '198\.18\.0\.0/24' ||
+grep -q '198\.18\.0\.0/24' < <(docker exec "$holder" ip -4 route show table "$route_table") ||
   fail "netfilter cleanup удалил чужой маршрут в таблице $route_table"
 docker exec "$holder" nft delete table ip raycat-e2e-foreign
 docker exec "$holder" ip -4 route del 198.18.0.0/24 dev lo table "$route_table"
