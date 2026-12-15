@@ -220,7 +220,9 @@ docker ps --format 'table {{.Names}}\t{{.Status}}'
 
 lan_if=$(router_run ip -o -4 addr show | awk '$4 ~ /^10\.77\.0\.2\// { print $2 }')
 wan_if=$(router_run ip -o -4 addr show | awk '$4 ~ /^11\.60\.0\.2\// { print $2 }')
-[ -n "$lan_if" ] && [ -n "$wan_if" ] || fail "не нашли интерфейсы маршрутизатора (lan: $lan_if, wan: $wan_if)"
+if [ -z "$lan_if" ] || [ -z "$wan_if" ]; then
+  fail "не нашли интерфейсы маршрутизатора (lan: $lan_if, wan: $wan_if)"
+fi
 echo "  интерфейсы маршрутизатора: сеть $lan_if, интернет $wan_if"
 write_config main "lan_interface = \"$lan_if\""
 write_config auto ""
@@ -278,9 +280,9 @@ alive "новое входящее соединение при правилах"
 
 echo "== DNS устройства отвечает fake-IP: и хост, и любой другой сервер"
 answer=$(client_run nslookup site.e2e.test) || fail "nslookup к хосту не ответил"
-echo "$answer" | grep -q 'Address: 198\.1[89]\.' || fail "DNS хоста ответил не fake-IP: $answer"
+grep -q 'Address: 198\.1[89]\.' <<<"$answer" || fail "DNS хоста ответил не fake-IP: $answer"
 outside=$(client_run nslookup site.e2e.test 1.1.1.1) || fail "nslookup к 1.1.1.1 не ответил"
-echo "$outside" | grep -q 'Address: 198\.1[89]\.' || fail "DNS к внешнему серверу ответил не fake-IP: $outside"
+grep -q 'Address: 198\.1[89]\.' <<<"$outside" || fail "DNS к внешнему серверу ответил не fake-IP: $outside"
 
 echo "== хост и соседи сети не перехватываются"
 expect_seen_as http://10.77.0.2:8081/ host-10.77.0.10

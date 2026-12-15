@@ -8,14 +8,15 @@ name: Исправление зависимостей
 # и unsound из advisory) — сразу, с явной пометкой в PR. PR бот не сливает: обязательные проверки
 # идут на PR сами, решение о слиянии за человеком.
 # Свежий PR бота (моложе 12 часов, проверки не упали) не даёт открыть новый; упавший или старый PR
-# обновляется поверх: та же ветка и тот же PR.
+# обновляется поверх: та же ветка bot/deps-fix и тот же PR. Старые PR с датированными ветками
+# закрываются.
 # Если исправить не удалось, заводится issue с отчётом cargo-deny (одно).
 # Когда cargo deny на main снова проходит, открытые issue бота закрываются.
 # Разбор отчёта, выдержка версий и тесты — в .github/deps.
 #
 # Ветку и PR бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
 # secrets.RELEASE_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
-# Токен создаётся прямо перед коммитом и живёт до конца задачи; слияния нет.
+# Токен создаётся после обновления и живёт до конца задачи; слияния нет.
 
 on:
   schedule:
@@ -75,13 +76,12 @@ jobs:
     permissions:
       actions: read
       checks: read
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
       statuses: read
     outputs:
       pr: ${{ steps.pr.outputs.number }}
     env:
-      GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       RUSTUP_TOOLCHAIN: stable
@@ -98,8 +98,10 @@ jobs:
           path: ${{ runner.temp }}/main
       - name: Открытый PR бота
         id: open
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          prs=$(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName,updatedAt,statusCheckRollup --jq '[.[] | select(.headRefName | startswith("bot/deps-fix-"))]')
+          prs=$(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName,updatedAt,statusCheckRollup --jq '[.[] | select(.headRefName | startswith("bot/deps-fix"))]')
           decision=$(printf '%s' "$prs" | bash .github/bots/pr.sh "$(date -u +%s)" 43200)
           if [[ "$decision" == wait:* ]]; then
             echo "::notice::открыт свежий PR бота исправления зависимостей ($decision), новый не открывается"
@@ -170,7 +172,8 @@ jobs:
             exit 1
           }
       # Ветку и PR бот делает токеном приложения: в отличие от событий GITHUB_TOKEN, его события
-      # запускают обычные проверки PR. Токен создаётся прямо перед коммитом; слияния нет.
+      # запускают обычные проверки PR. Токен создаётся после обновления и передаётся только шагам
+      # записи; слияния нет.
       - id: app
         if: ${{ steps.open.outputs.open == '0' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -190,7 +193,7 @@ jobs:
             exit 0
           fi
           title=$(jq -r '.title' "$RUNNER_TEMP/selected.json")
-          branch="bot/deps-fix-$(date -u +%Y-%m-%d)"
+          branch="bot/deps-fix"
           {
             echo "Зависимости обновлены автоматически: cargo deny на main нашёл уязвимые или отозванные версии."
             echo
@@ -240,6 +243,16 @@ jobs:
           {
             echo "number=$number"
           } >> "$GITHUB_OUTPUT"
+      - name: Старые PR бота
+        if: ${{ steps.open.outputs.open == '0' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("bot/deps-fix-")) | .number' |
+            while read -r old; do
+              gh pr close "$old" -R "$REPO" --delete-branch --comment "Бот обновляет исправление зависимостей в ветке bot/deps-fix, закрываю старый PR."
+            done
       - name: Артефакт проверки после обновления
         if: ${{ always() && steps.open.outputs.open == '0' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

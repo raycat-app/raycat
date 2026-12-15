@@ -139,8 +139,9 @@ rule_present() {
 }
 # Пересылка закрыта: в forward есть завершающий drop.
 forward_present() {
-  gateway_run nft list chain inet raycat forward 2>/dev/null |
-    grep -Eq '^[[:space:]]+drop$'
+  local out
+  out=$(gateway_run nft list chain inet raycat forward 2>/dev/null || true)
+  grep -Eq '^[[:space:]]+drop$' <<<"$out"
 }
 # Неготовность raycat health — ненулевой код; для скрипта важен только текст ответа.
 health_says() { local out; out=$(gateway_run raycat health 2>&1 || true); grep -q -- "$1" <<<"$out"; }
@@ -217,9 +218,9 @@ grep -q '"mode": "gateway"' <<<"$status_json" || fail "raycat status ответ�
 
 echo "== DNS приложения отвечает fake-IP (пул 198.18.0.0/15)"
 answer=$(app_run nslookup site.e2e.test) || fail "nslookup не ответил"
-echo "$answer" | grep -q 'Address: 198\.1[89]\.' || fail "DNS ответил не fake-IP: $answer"
+grep -q 'Address: 198\.1[89]\.' <<<"$answer" || fail "DNS ответил не fake-IP: $answer"
 outside=$(app_run nslookup site.e2e.test 1.1.1.1) || fail "nslookup к 1.1.1.1 не ответил"
-echo "$outside" | grep -q 'Address: 198\.1[89]\.' || fail "DNS к внешнему серверу ответил не fake-IP: $outside"
+grep -q 'Address: 198\.1[89]\.' <<<"$outside" || fail "DNS к внешнему серверу ответил не fake-IP: $outside"
 
 echo "== IPv6: адрес и маршрут есть, но наружу и к соседу по сети не выходит"
 # Стенд выдаёт IPv6-адреса и маршрут (compose.yml: enable_ipv6). Если Docker в CI
@@ -228,7 +229,7 @@ echo "== IPv6: адрес и маршрут есть, но наружу и к с
 v6=$(app_run sh -c 'ip -6 addr show scope global' |
   sed -n 's/.*inet6 \([^/]*\)\/.*/\1/p' | head -n1)
 [ -n "$v6" ] || fail "у приложения нет глобального IPv6-адреса"
-app_run sh -c 'ip -6 route show default' | grep -q '^default ' ||
+grep -q '^default ' < <(app_run sh -c 'ip -6 route show default') ||
   fail "у приложения нет IPv6-маршрута по умолчанию"
 table=$(gateway_run nft list table inet raycat)
 # IPv6 не перехватывается и с kill switch попадает под завершающий reject цепочки guard.
@@ -236,7 +237,7 @@ grep -Eq '^[[:space:]]+reject$' <<<"$table" || fail "в таблице нет з
 # Kill switch без локальной сети: пересылка закрыта завершающим drop цепочки forward.
 grep -Eq '^[[:space:]]+drop$' <<<"$table" || fail "в таблице нет завершающего drop forward"
 # canary в той же сети отвечает по IPv6; если guard пропустит, ответ будет виден.
-canary6=http://[2001:db8:11:30::50]/
+canary6='http://[2001:db8:11:30::50]/'
 panel_seen=$("${compose[@]}" exec -T panel python -c "import urllib.request; print(urllib.request.urlopen('$canary6', timeout=4).read().decode().strip())") ||
   fail "canary не отвечает по IPv6 в обход шлюза"
 echo "  canary без шлюза отвечает по IPv6: $panel_seen"
@@ -288,6 +289,7 @@ echo "  правка log.level применена без перезапуска"
 
 echo "== kill switch: xray убит, демон заморожен"
 docker kill --signal STOP "$gateway" >/dev/null
+# shellcheck disable=SC2016
 gateway_run sh -c 'kill -9 $(pidof xray)'
 sleep 1
 refuse "трафик приложения ушёл мимо xray" app_run wget -q -T 4 -O - "$canary"
@@ -332,8 +334,8 @@ set -e
 echo "$leak_output"
 [ "$leak_code" -ne 0 ] || fail "шлюз с утечкой DNS стартовал"
 [ "$leak_code" -ne 124 ] || fail "шлюз с утечкой DNS не отказался стартовать за 30 с"
-echo "$leak_output" | grep -q "Docker разрешает имена" || fail "нет сообщения об утечке DNS"
-echo "$leak_output" | grep -q "правила перехвата установлены" && fail "правила поставлены несмотря на утечку"
+grep -q "Docker разрешает имена" <<<"$leak_output" || fail "нет сообщения об утечке DNS"
+grep -q "правила перехвата установлены" <<<"$leak_output" && fail "правила поставлены несмотря на утечку"
 
 echo "== без привилегии NET_ADMIN шлюз отказывается стартовать"
 set +e
@@ -345,7 +347,7 @@ set -e
 echo "$cap_output"
 [ "$cap_code" -ne 124 ] || fail "шлюз без NET_ADMIN не отказался стартовать за 30 с"
 [ "$cap_code" -ne 0 ] || fail "шлюз без CAP_NET_ADMIN стартовал"
-echo "$cap_output" | grep -q "CAP_NET_ADMIN" || fail "нет сообщения о CAP_NET_ADMIN"
+grep -q "CAP_NET_ADMIN" <<<"$cap_output" || fail "нет сообщения о CAP_NET_ADMIN"
 
 echo "== демон отвечает, но подписка недоступна: raycat health отказывает с причиной"
 docker run --detach --name raycat-e2e-unready --network raycat-e2e-wan --read-only --cap-drop ALL \
@@ -397,7 +399,9 @@ for _ in $(seq 1 30); do
   [ -n "$code" ] && [ "$code" -ne 0 ] && break
   sleep 1
 done
-[ -n "$code" ] && [ "$code" -ne 0 ] || fail "второй экземпляр в том же netns не отказался"
+if [ -z "$code" ] || [ "$code" -eq 0 ]; then
+  fail "второй экземпляр в том же netns не отказался"
+fi
 log_has "$gw4" "другой экземпляр" || fail "нет сообщения о занятом netns"
 docker rm -f "$gw4" >/dev/null 2>&1 || true
 echo "  gw4 отказался от второго экземпляра"

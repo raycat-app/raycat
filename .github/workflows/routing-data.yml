@@ -2,12 +2,12 @@ name: Подсети РФ для маршрутизации
 
 # Раз в неделю скачивает статистику RIPE NCC, пересобирает crates/routing/data/ru-ipv4.txt
 # инструментом update-ru-ipv4 и открывает PR бота с меткой «маршрутизация». Обязательные
-# проверки идут на PR сами (PR открыт токеном приложения, как в client-update.yml), бот ждёт
-# «Итог» и «Заголовок PR», а токен для слияния создаёт прямо перед ним. Если число подсетей изменилось больше чем на 20 %,
-# PR не сливается сам: такой скачок почти всегда означает ошибку источника. Ручной запуск с dry_run только
-# собирает файл в артефакт ru-ipv4 и не создаёт ветку. Если проверки упали, заводится issue
-# «Не удалось обновить подсети РФ» (одно, при повторе сбоя обновляется комментарий), а после
-# слияния он закрывается.
+# проверки идут на PR сами (PR открыт токеном приложения, как в client-update.yml), а решение
+# о слиянии за человеком: бот PR не сливает. Если число подсетей изменилось больше чем на 20 %,
+# PR помечается комментарием: такой скачок почти всегда означает ошибку источника. Ручной
+# запуск с dry_run только собирает файл в артефакт ru-ipv4 и не создаёт ветку. Если сборка или
+# создание PR не удались, заводится issue «Не удалось обновить подсети РФ» (одно, при повторе
+# сбоя обновляется комментарий), а после успешной сборки без скачка оно закрывается.
 
 on:
   schedule:
@@ -31,16 +31,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     outputs:
       pr: ${{ steps.pr.outputs.number }}
-      sha: ${{ steps.commit.outputs.sha }}
-      branch: ${{ steps.commit.outputs.branch }}
       jump: ${{ steps.build.outputs.jump }}
       date: ${{ steps.build.outputs.date }}
     env:
-      GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       LC_ALL: C.UTF-8
@@ -94,8 +90,9 @@ jobs:
           path: crates/routing/data/ru-ipv4.txt
           if-no-files-found: error
           retention-days: 14
-      # Ветку, PR и слияние бот делает токеном приложения: в отличие от событий
-      # GITHUB_TOKEN, его события запускают обычные проверки PR и CI на main после слияния.
+      # Ветку и PR бот делает токеном приложения: в отличие от событий GITHUB_TOKEN,
+      # его события запускают обычные проверки PR. Токен создаётся после сборки, поэтому
+      # не живёт во время долгих шагов, и передаётся только шагам записи.
       - id: app
         if: ${{ steps.build.outputs.changed == 'true' && !inputs.dry_run }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -125,7 +122,7 @@ jobs:
             echo "- прогон: $RUN_URL"
             if [ "$JUMP" = true ]; then
               echo
-              echo "Число подсетей изменилось больше чем на 20 %. Слияние не выполнено автоматически: проверьте источник и сольите PR вручную."
+              echo "Число подсетей изменилось больше чем на 20 %. Бот не сливает PR автоматически: проверьте источник и сольите PR вручную."
             fi
           } > "$RUNNER_TEMP/body.md"
           { echo "$title"; echo; cat "$RUNNER_TEMP/body.md"; } > "$RUNNER_TEMP/message.txt"
@@ -136,7 +133,6 @@ jobs:
           git commit -q -F "$RUNNER_TEMP/message.txt"
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --force origin "$branch"
           {
-            echo "sha=$(git rev-parse HEAD)"
             echo "branch=$branch"
             echo "title=$title"
           } >> "$GITHUB_OUTPUT"
@@ -166,75 +162,17 @@ jobs:
       - name: Комментарий о скачке
         if: ${{ steps.pr.outputs.number != '' && steps.build.outputs.jump == 'true' }}
         env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           PR: ${{ steps.pr.outputs.number }}
           OLD: ${{ steps.build.outputs.old }}
           NEW: ${{ steps.build.outputs.new }}
         run: |
-          gh pr comment "$PR" -R "$REPO" --body "Число подсетей изменилось с $OLD на $NEW, то есть больше чем на 20 %. Резкий скачок обычно означает ошибку источника, поэтому PR не сливается автоматически. Проверьте статистику RIPE NCC и сольите PR вручную, если изменение верное."
-
-  verify:
-    name: Проверки и слияние
-    needs: update
-    if: ${{ needs.update.outputs.pr != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      checks: read
-      contents: read
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      PR: ${{ needs.update.outputs.pr }}
-      SHA: ${{ needs.update.outputs.sha }}
-      BRANCH: ${{ needs.update.outputs.branch }}
-    steps:
-      - name: Ожидание проверок PR
-        run: |
-          # PR открыт токеном приложения, на нём идут обычные проверки. Бот ждёт
-          # обязательные из ruleset — «Заголовок PR» и «Итог» — на своём коммите.
-          state() {
-            gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" |
-              jq -r --arg name "$1" '[.check_runs[] | select(.name == $name)] | sort_by(.started_at) | last | if . == null then "нет" else "\(.status) \(.conclusion)" end'
-          }
-          for _ in $(seq 1 160); do
-            title=$(state "Заголовок PR")
-            total=$(state "Итог")
-            echo "Заголовок PR: $title; Итог: $total"
-            if [[ $title == completed* && $total == completed* ]]; then
-              [ "$title" = "completed success" ] && [ "$total" = "completed success" ]
-              exit
-            fi
-            sleep 30
-          done
-          echo "::error::проверки PR не закончились за 80 минут"
-          exit 1
-      # Токен приложения живёт час, а проверки могут идти дольше: создаём его прямо перед
-      # слиянием, а не на старте ожидания.
-      - id: app
-        if: ${{ needs.update.outputs.jump != 'true' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-      - name: Слияние
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        if: ${{ needs.update.outputs.jump != 'true' }}
-        run: |
-          title=$(gh pr view "$PR" -R "$REPO" --json title --jq .title)
-          body=$(gh pr view "$PR" -R "$REPO" --json body --jq .body)
-          gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" --subject "$title (#$PR)" --body "$body"
-      - name: Слияние отключено скачком
-        if: ${{ needs.update.outputs.jump == 'true' }}
-        run: echo "::notice::проверки зелёные, но число подсетей изменилось больше чем на 20 %, PR $PR остаётся открытым"
+          gh pr comment "$PR" -R "$REPO" --body "Число подсетей изменилось с $OLD на $NEW, то есть больше чем на 20 %. Резкий скачок обычно означает ошибку источника. Бот не сливает PR автоматически: проверьте статистику RIPE NCC и сольите PR вручную, если изменение верное."
 
   report:
     name: Отчёт об ошибке
-    needs: [update, verify]
-    if: ${{ always() && !inputs.dry_run && (needs.update.result == 'failure' || needs.verify.result == 'failure') }}
+    needs: [update]
+    if: ${{ always() && !inputs.dry_run && needs.update.result == 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -250,7 +188,7 @@ jobs:
         run: |
           title="Не удалось обновить подсети РФ"
           {
-            echo "Автоматическое обновление подсетей РФ не дошло до слияния."
+            echo "Автоматическое обновление подсетей РФ не дошло до создания PR."
             echo
             if [ -n "$DATE" ]; then
               echo "- снимок: $DATE"
@@ -275,8 +213,8 @@ jobs:
 
   close:
     name: Закрытие issue
-    needs: [update, verify]
-    if: ${{ !inputs.dry_run && needs.update.result == 'success' && needs.update.outputs.jump != 'true' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+    needs: [update]
+    if: ${{ !inputs.dry_run && needs.update.result == 'success' && needs.update.outputs.jump != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -47,4 +47,4 @@ for pid in "${pids[@]}"; do
   wait "$pid"
 done
 
-(cd "$out" && sha256sum raycat-*.tar.gz >SHA256SUMS)
+write_sha256sums "$out"
