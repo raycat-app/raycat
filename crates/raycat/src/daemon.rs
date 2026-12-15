@@ -304,6 +304,7 @@ impl Netfilter {
 
 const NETFILTER_GRACE: Duration = Duration::from_secs(1);
 
+#[cfg(not(test))]
 fn lock_netfilter() -> Result<NetfilterLock> {
     NetfilterLock::acquire().context("не удалось получить блокировку правил перехвата")
 }
@@ -496,7 +497,12 @@ impl Daemon {
     ) -> Result<Self> {
         let now = Instant::now();
         let gateway = plan::gateway_rules(&config)?;
+        // В unit-тестах процесса без CAP_NET_BIND_SERVICE блокировку не занимаем:
+        // реальный порт 1023 и отказ второго экземпляра проверяют e2e-тесты.
+        #[cfg(not(test))]
         let netfilter_lock = gateway.as_ref().map(|_| lock_netfilter()).transpose()?;
+        #[cfg(test)]
+        let netfilter_lock: Option<NetfilterLock> = None;
         let pin = stored_pin(&store, &config);
         let selector = Selector::new(selection::settings(&config, pin), Vec::new());
         let resumed_at = now_unix();

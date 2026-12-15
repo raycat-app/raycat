@@ -205,7 +205,7 @@ run_check() {
 # Настройки, которые советует README: корень только для чтения, без лишних привилегий.
 start_daemon() {
   docker run --detach --name "$daemon" --network "container:$router" \
-    --read-only --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true \
+    --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_BIND_SERVICE --security-opt no-new-privileges:true \
     --tmpfs /tmp --volume "$state_volume:/var/lib/raycat" \
     --env RAYCAT_CONFIG=/lan/main.toml --volume "$conf:/lan:ro" "$image" >/dev/null
 }

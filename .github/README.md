@@ -62,7 +62,9 @@ services:
   raycat:
     image: ghcr.io/raycat-app/raycat
     restart: unless-stopped
-    cap_add: [NET_ADMIN]
+    cap_add: [NET_ADMIN, NET_BIND_SERVICE]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 1024
     dns: [1.1.1.1]
     environment:
       XDG_CONFIG_HOME: /root/.config   # куда TUI пишет tui.toml
@@ -257,9 +259,9 @@ sudo raycat netfilter cleanup
 
 `netfilter cleanup` идемпотентна и не требует xray и подписок: имя таблицы nftables, метка перехвата и таблица маршрутизации фиксированы, а `/etc/raycat/config.toml` читается только для проверки (если файл не читается, выводится предупреждение и используются значения по умолчанию).
 
-**Второй экземпляр не запускается.** Правилами перехвата владеет один процесс в одном сетевом пространстве имён: демон всё время работы держит `flock` на inode `/proc/self/ns/net`. Файла блокировки нет, а область действия — один netns. В Docker у каждого контейнера свой netns, поэтому блокировки независимы; общий netns бывает только при `network_mode: host`, `network_mode: service:<сервис>` или `network_mode: container:<контейнер>` (например, `service:raycat`). Остановите лишний экземпляр в том же netns: `sudo systemctl stop raycat` или `docker stop …`.
+**Второй экземпляр не запускается.** Правилами перехвата владеет один процесс в одном сетевом пространстве имён: демон всё время работы держит привилегированный TCP-порт 1023 на `127.0.0.1` (нужен `CAP_NET_BIND_SERVICE`). Ядро атомарно выдаёт порт одному владельцу и освобождает его при завершении процесса, поэтому после аварии блокировка не зависает; непривилегированный пользователь в том же netns занять порт не может (если `net.ipv4.ip_unprivileged_port_start` не ниже 1024 — так по умолчанию на хосте и в примере Docker с `sysctls`). Файла блокировки нет, а область действия — один netns. В Docker у каждого контейнера свой netns, поэтому блокировки независимы; общий netns бывает только при `network_mode: host`, `network_mode: service:<сервис>` или `network_mode: container:<контейнер>` (например, `service:raycat`). Остановите лишний экземпляр в том же netns: `sudo systemctl stop raycat` или `docker stop …`.
 
-**Шлюз в Docker не запускается.** Требуются `cap_add: [NET_ADMIN]` и `dns: [1.1.1.1]`, как в примере.
+**Шлюз в Docker не запускается.** Требуются `cap_add: [NET_ADMIN, NET_BIND_SERVICE]` и `dns: [1.1.1.1]`, как в примере.
 
 **Настройки из интерфейса не сохраняются в Docker.** Монтируйте каталог, а не отдельный файл, как в примере.
 
