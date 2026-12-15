@@ -36,6 +36,8 @@ The subscription is requested the same way Happ (Windows and Android) and INCY (
 
 ### Docker
 
+Docker images are published only for amd64 and arm64; for a 32-bit Raspberry Pi (armv7), use the installer or archives.
+
 Only containers attached to raycat are routed through the VPN. Other containers and the server itself are not affected.
 
 `raycat/config.toml`:
@@ -86,26 +88,30 @@ volumes:
 > A container on an ordinary bridge network (the default `network_mode`) does not go through the VPN: in Docker with the default networking shown above, raycat's rules do not see it. With `kill_switch = true`, the raycat service on the host blocks such forwarded traffic instead of routing it through the tunnel, so when run as a service, bridge containers lose internet access. This is deliberate: fail-closed is better than a leak. The supported path for containers is `network_mode: service:raycat` or a separate VPN sidecar.
 
 ```sh
+chmod 600 raycat/config.toml   # the file contains the subscription link
 docker compose up -d
 docker compose exec raycat raycat tui
 ```
+
+> [!NOTE]
+> The daemon runs as root and reads the settings file only with mode `0600` (or stricter): a file readable or writable by the group or others (`644`, `640`, `664`, `666`, `777`) is rejected because it contains the subscription link and `xray.path`, and another user could replace it. A file owned by a host user is accepted with a warning — that is what the `./raycat:/etc/raycat` bind mount looks like. If the container runs with `cap_drop: [ALL]`, root without `CAP_DAC_OVERRIDE` can read only a file it owns: give the settings to root (`sudo chown -R 0:0 ./raycat`). The `raycat-state` state directory must also be owned by root; if the volume is mounted from the host, give it to root (`chown -R 0:0`).
 
 ### Service on a server
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh
-printf '%s\n' "$URL" | sudo raycat init --subscription-file - --force
+sudo raycat init --force      # the link is entered hidden; the wizard asks for the app, platform and mode
 sudo systemctl start raycat
 sudo raycat tui
 ```
 
 > [!TIP]
-> Do not pass the subscription link with `--subscription`: it stays in `/proc/<pid>/cmdline` and shell history. `--subscription-file -` reads it from stdin, and `--subscription-file PATH` reads a `0600` file.
+> In `sudo raycat init --force` the subscription link is entered hidden and is not kept in history. Do not pass it with `--subscription`: it is visible in `/proc/<pid>/cmdline` and shell history. For non-interactive automation: `printf '%s\n' "$URL" | sudo raycat init --subscription-file - --force --mode gateway --app happ --platform windows`; without a TTY unspecified flags get default values (happ/windows/proxy), and `init` prints the selected values and a hint. `--subscription-file PATH` reads the link from a `0600` file.
 
 The installer verifies the archive provenance with `gh attestation verify` and the
-`release-stable.yml` workflow (`release-dev.yml` for `--channel dev`). `gh` is required; without
-it the installer stops before changing anything. Disable the check explicitly with
-`--no-attestation`, or pin another workflow with
+`release-stable.yml` workflow (`release-dev.yml` for `--channel dev`). `gh` with a completed
+`gh auth login` is required; without it the installer stops before changing anything. Disable
+the check explicitly with `--no-attestation`, or pin another workflow with
 `--signer-workflow owner/repo/.github/workflows/file.yml`.
 
 <p align="right"><a href="#raycat">back to top</a></p>
@@ -121,7 +127,7 @@ it the installer stops before changing anything. Disable the check explicitly wi
 </table>
 
 > [!IMPORTANT]
-> The killswitch applies in `gateway` mode: without the tunnel, traffic and DNS queries do not leave. Forwarded traffic from bridge containers, VMs and other network namespaces does not go through the VPN; when raycat runs as a host service, the killswitch blocks it. Containers need `network_mode: service:raycat` or a separate VPN sidecar. In `proxy` mode, programs that do not use the proxy connect directly.
+> The killswitch applies in `gateway` mode: without the tunnel, traffic and DNS queries do not leave. If the routing rule or interception route disappears, the fallback blackhole rule drops marked packets, and the daemon restores the rules on its next check. Forwarded traffic from bridge containers, VMs and other network namespaces does not go through the VPN; when raycat runs as a host service, the killswitch blocks it. Containers need `network_mode: service:raycat` or a separate VPN sidecar. In `proxy` mode, programs that do not use the proxy connect directly.
 
 Builds are available for x86_64, arm64 and armv7, including Raspberry Pi.
 
@@ -152,7 +158,7 @@ The main actions are available both in the interface and from the command line. 
 <tr><td>Exclude a node from automatic selection</td><td>tab <kbd>2</kbd> "Nodes", <kbd>x</kbd></td><td>a <code>deny</code> mask in the subscription settings</td></tr>
 <tr><td>Change subscription masks</td><td>tab <kbd>3</kbd> "Subscriptions", <kbd>m</kbd></td><td><code>allow</code>, <code>deny</code> and <code>priority</code> in the settings file</td></tr>
 <tr><td>Change settings</td><td>tab <kbd>5</kbd></td><td>the settings file and <code>raycat reload</code></td></tr>
-<tr><td>Check the settings file</td><td>—</td><td><code>raycat check</code></td></tr>
+<tr><td>Check the settings file</td><td>—</td><td><code>sudo raycat check</code></td></tr>
 <tr><td>Remove rules after a crash</td><td>—</td><td><code>sudo systemctl stop raycat; sudo raycat netfilter cleanup</code></td></tr>
 </table>
 
@@ -207,7 +213,7 @@ lan_interface = "eth1"     # the interface facing the local network
 
 Without `lan_interface`, raycat picks the only private interface. If there are several private interfaces (for example, LAN and Docker, even when one of them carries the default route), this is an error and `lan_interface` is required; if the only interface carries the default route, raycat warns. Always set `lan_interface` explicitly on a multi-homed host.
 
-On the device or in your router's DHCP, set the server's address as the gateway and DNS server. Enabling `ip_forward` is not required, and SSH and other host services keep working. `raycat check` shows the intercepted interface and subnets. If the interface address or subnet changes, the daemon recalculates them at most every 5 minutes and replaces the rules.
+On the device or in your router's DHCP, set the server's address as the gateway and DNS server. Enabling `ip_forward` is not required, and SSH and other host services keep working. `sudo raycat check` shows the intercepted interface and subnets. If the interface address or subnet changes, the daemon recalculates them at most every 5 minutes and replaces the rules.
 
 </details>
 
@@ -223,11 +229,13 @@ These override values from the settings file, which is convenient in Docker.
 <tr><td><code>RAYCAT_SUBSCRIPTION</code>, <code>RAYCAT_SUBSCRIPTION_FILE</code></td><td>the link of the first subscription, or a file with it</td></tr>
 <tr><td><code>RAYCAT_APP</code>, <code>RAYCAT_PLATFORM</code></td><td>the app and platform of the first subscription</td></tr>
 <tr><td><code>RAYCAT_MODE</code>, <code>RAYCAT_KILL_SWITCH</code>, <code>RAYCAT_LAN</code>, <code>RAYCAT_LISTEN</code></td><td>the operating mode</td></tr>
-<tr><td><code>RAYCAT_PROXY_AUTH</code>, <code>RAYCAT_PROXY_AUTH_FILE</code></td><td>the proxy login and password</td></tr>
+<tr><td><code>RAYCAT_PROXY_AUTH</code>, <code>RAYCAT_PROXY_AUTH_FILE</code></td><td>the proxy login and password: <code>login:password</code>, login 1–128, password 8–128 characters</td></tr>
 <tr><td><code>RAYCAT_SEED</code>, <code>RAYCAT_LOG</code></td><td>the device and the log level</td></tr>
-<tr><td><code>RAYCAT_DNS</code></td><td>DNS servers for service requests instead of <code>resolv.conf</code>; without it, <code>1.1.1.1</code>/<code>8.8.8.8</code> is used with a warning when no suitable server is found</td></tr>
+<tr><td><code>RAYCAT_DNS</code></td><td>DNS servers for raycat's service HTTP requests (subscriptions, node checks) instead of <code>/etc/resolv.conf</code>, format <code>ip[,ip]</code>; without it, <code>1.1.1.1</code>/<code>8.8.8.8</code> is used with a warning when no suitable server is found. Does not affect <code>[dns].resolvers</code> for xray/fakedns</td></tr>
 <tr><td><code>RAYCAT_CONFIG</code>, <code>RAYCAT_STATE_DIR</code>, <code>RAYCAT_SOCKET</code></td><td>paths</td></tr>
 </table>
+
+<code>[dns].resolvers</code> sets DNS only for xray and fakedns; raycat's service HTTP requests take servers from <code>RAYCAT_DNS</code> or <code>/etc/resolv.conf</code>.
 
 </details>
 
@@ -236,7 +244,7 @@ These override values from the settings file, which is convenient in Docker.
 
 <br>
 
-**The provider returns no nodes.** Run `raycat fetch <subscription>` to see the provider's response. Errors 403 and 404 usually mean a different app or platform is required. The device limit may also be exhausted, or the subscription may have expired.
+**The provider returns no nodes.** Run `sudo raycat fetch <subscription>` to see the provider's response. Errors 403 and 404 usually mean a different app or platform is required. The device limit may also be exhausted, or the subscription may have expired.
 
 **`raycat status` reports that the daemon is not running.** Check `sudo systemctl status raycat` and `journalctl -u raycat -n 100`. Client commands are run with `sudo`.
 
@@ -247,15 +255,15 @@ sudo systemctl stop raycat
 sudo raycat netfilter cleanup
 ```
 
-`netfilter cleanup` is idempotent, needs neither xray nor subscriptions, and takes the routing table and marks from `/etc/raycat/config.toml` when it is readable; otherwise it uses the defaults. Without this, the rules may keep the kill switch active after a reboot.
+`netfilter cleanup` is idempotent and needs neither xray nor subscriptions: the nftables table name, the interception mark and the routing table are fixed, and `/etc/raycat/config.toml` is read only for validation (if the file cannot be read, it prints a warning and uses the defaults).
 
-**A second instance does not start.** Only one process owns the interception rules: the daemon holds a `flock` on the network namespace inode (`/proc/self/ns/net`) for its whole lifetime, so a second instance in the same netns sees it even with a different state directory. Stop the extra instance: `sudo systemctl stop raycat` or `docker stop …`.
+**A second instance does not start.** Only one process owns the interception rules in a given network namespace: the daemon holds a `flock` on the `/proc/self/ns/net` inode for its whole lifetime. There is no lock file, and the scope is one netns. In Docker each container has its own netns, so the locks are independent; a netns is shared only with `network_mode: host`, `network_mode: service:<service>` or `network_mode: container:<container>` (for example, `service:raycat`). Stop the extra instance in the same netns: `sudo systemctl stop raycat` or `docker stop …`.
 
 **The gateway does not start in Docker.** It requires `cap_add: [NET_ADMIN]` and `dns: [1.1.1.1]`, as in the example.
 
 **Settings from the interface are not saved in Docker.** Mount the directory, not a single file, as in the example.
 
-**Low speed on Raspberry Pi 3 and 4.** These processors have no hardware AES acceleration. The installer selects the right build automatically; in Docker, use the tag with the `-noaes` suffix, for example `:latest-noaes`.
+**Low speed on Raspberry Pi 3 and 4.** These processors have no hardware AES acceleration. The installer selects the right build automatically, including `-noaes` for arm64 and armv7; install a 32-bit Pi (armv7) with the installer or from an archive. Docker images exist only for amd64 and arm64, and the `-noaes` tag only for arm64: on a 64-bit Pi use, for example, `:latest-noaes`.
 
 </details>
 
@@ -264,12 +272,14 @@ sudo raycat netfilter cleanup
 
 <br>
 
-Releases are published on two channels. `dev` is built from every change, and `stable` is released automatically after a build has spent its holding period on dev. Xray-core updates and vulnerability fixes are released without a holding period. To update a server installation, run the install command again; settings are kept. To uninstall: `curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh -s -- --uninstall` (or download `install.sh` and run `sudo sh install.sh --uninstall`).
+Releases are published on two channels. `dev` is built from every change, and `stable` is released automatically after a build has spent its holding period on dev. Xray-core updates and vulnerability fixes are released without a holding period. To update a server installation, run the install command again; settings are kept. Before restarting, the installer checks that the new raycat reads the settings. If the settings are rejected or the service does not start, the binaries and unit are rolled back to the previous version, the service is started again, and the installer exits with an error. On a fresh install there is no previous version, so the installer only reports the error. To uninstall: `curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh -s -- --uninstall` (or download `install.sh` and run `sudo sh install.sh --uninstall`).
 
-Archives and images are signed with GitHub attestations:
+Archives and images are signed with GitHub attestations. To verify archives, sign in to the GitHub CLI (`gh auth login`), and for the ghcr.io image also sign in to the registry (`docker login ghcr.io`):
 
 ```sh
+gh auth login
 gh attestation verify raycat-X.Y.Z-x86_64-linux-musl.tar.gz --repo raycat-app/raycat
+docker login ghcr.io
 gh attestation verify oci://ghcr.io/raycat-app/raycat:latest --repo raycat-app/raycat
 ```
 

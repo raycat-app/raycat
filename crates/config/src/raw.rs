@@ -10,19 +10,21 @@ use serde::Deserialize;
         title = "Настройки raycat",
         description = "Файл настроек raycat в формате TOML.",
         extend("$id" = "https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/config.schema.json"),
+        extend("required" = ["subscription"]),
     )
 )]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Raw {
     /// Что сообщается провайдеру об устройстве.
     pub(crate) device: RawDevice,
-    /// Подписки (`[[subscription]]`): первая основная, остальные резервные.
+    /// Подписки (`[[subscription]]`): первая основная, остальные резервные. Нужна хотя бы одна, если подписка не задана переменными окружения.
+    #[cfg_attr(feature = "schema", schemars(extend("minItems" = 1)))]
     pub(crate) subscription: Vec<RawSubscription>,
     /// Выбор узла: проверки доступности, переключение, закрепление.
     pub(crate) selection: RawSelection,
     /// Режим работы: прокси или шлюз.
     pub(crate) mode: RawMode,
-    /// DNS-серверы, которыми пользуется raycat.
+    /// DNS-серверы для xray и fakedns. Служебные HTTP-запросы raycat (подписки, проверка узлов) их не используют: для них есть переменная окружения `RAYCAT_DNS`.
     pub(crate) dns: RawDns,
     /// Маршрутизация, которую присылает провайдер.
     pub(crate) routing: RawRouting,
@@ -58,6 +60,24 @@ pub(crate) struct RawDevice {
 
 #[derive(Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "schema",
+    schemars(
+        extend("required" = ["app", "platform"]),
+        extend(
+            "oneOf" = [
+                { "required": ["url"] },
+                { "required": ["url_file"] }
+            ]
+        ),
+        extend(
+            "dependentRequired" = {
+                "url": ["app", "platform"],
+                "url_file": ["app", "platform"]
+            }
+        ),
+    )
+)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawSubscription {
     /// Имя подписки для команд и `selection.pin`: от 1 до 64 символов, без `/` и управляющих символов. Имена не повторяются. Не задано: `main` для первой подписки, `backup` для второй, дальше `3`, `4`…
@@ -126,17 +146,19 @@ pub(crate) struct RawMode {
     pub(crate) lan_interface: Option<String>,
     /// Подсети устройств в виде CIDR, например `192.168.1.0/24`: от 1 до 32, только `IPv4`. Не задано: подсети интерфейса. Действует только при `lan = true`.
     pub(crate) lan_subnets: Option<Vec<String>>,
-    /// Вход в прокси: `off` или `логин:пароль`, логин и пароль до 128 символов каждый. Обязателен, если прокси слушает не петлевой адрес, например `0.0.0.0`; `off` снимает это требование. Нельзя вместе с `auth_file`. Это секрет.
+    /// Вход в прокси: `off` или `логин:пароль`: логин от 1 до 128 символов, пароль от 8 до 128 символов. Обязателен, если прокси слушает не петлевой адрес, например `0.0.0.0`; `off` снимает это требование. Нельзя вместе с `auth_file`. Это секрет.
     pub(crate) auth: Option<String>,
     /// Путь к файлу (до 1 килобайта) с `off` или `логин:пароль`: то же, что `auth`, но значение читается из файла. Нельзя вместе с `auth`.
     pub(crate) auth_file: Option<String>,
 }
 
+/// DNS-серверы для самого xray и fakedns; служебные HTTP-запросы raycat используют `RAYCAT_DNS` или `/etc/resolv.conf`.
 #[derive(Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawDns {
-    /// IP-адреса DNS-серверов: от 1 до 8. По умолчанию `1.1.1.1` и `8.8.8.8`.
+    /// IP-адреса DNS-серверов для xray и fakedns: от 1 до 8. По умолчанию `1.1.1.1` и `8.8.8.8`. Не влияет на служебные HTTP-запросы raycat (`RAYCAT_DNS`).
+    #[cfg_attr(feature = "schema", schemars(extend("minItems" = 1, "maxItems" = 8)))]
     pub(crate) resolvers: Option<Vec<String>>,
 }
 
@@ -156,6 +178,30 @@ pub(crate) struct RawRouting {
 
 #[derive(Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "schema",
+    schemars(
+        extend("required" = ["action"]),
+        extend(
+            "anyOf" = [
+                {
+                    "required": ["domains"],
+                    "properties": { "domains": { "minItems": 1 } }
+                },
+                {
+                    "required": ["ips"],
+                    "properties": { "ips": { "minItems": 1 } }
+                }
+            ]
+        ),
+        extend(
+            "dependentRequired" = {
+                "domains": ["action"],
+                "ips": ["action"]
+            }
+        ),
+    )
+)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawRule {
     /// Домены: `example.ru` — только это имя; `*.example.ru` — сам домен и все его поддомены. Без `http://`, пути и порта; только латинские буквы, цифры и «-» (кириллицу записывайте в punycode, например `xn--p1ai`). До 4096 записей.
@@ -175,7 +221,8 @@ pub(crate) struct RawRule {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawXray {
-    /// Путь к исполняемому файлу xray. По умолчанию `/usr/libexec/raycat/xray`.
+    /// Абсолютный путь к исполняемому файлу xray, например `/usr/libexec/raycat/xray`. По умолчанию `/usr/libexec/raycat/xray`. При запуске от root файл должен принадлежать root, быть исполняемым (обычно 0755), без права записи для группы и всех, а каталоги в пути — без записи для всех.
+    #[cfg_attr(feature = "schema", schemars(extend("pattern" = "^/")))]
     pub(crate) path: Option<String>,
     /// Лимит памяти процесса xray, например `96MiB`: от `16MiB` до `16GiB`. По умолчанию `96MiB`. Единицы: `B`, `KiB`, `MiB`, `GiB`.
     pub(crate) memory_limit: Option<String>,

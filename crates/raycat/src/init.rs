@@ -76,6 +76,16 @@ enum ModeChoice {
     GatewayLan,
 }
 
+impl ModeChoice {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Gateway => "gateway",
+            Self::GatewayLan => "gateway + lan",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Answers {
     url: String,
@@ -219,7 +229,8 @@ fn wizard(sub: &ArgMatches, env: &Env) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from(paths::DEFAULT_CONFIG));
     check_overwrite(&path, flags.force)?;
     let link = flags.link()?;
-    let answers = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let answers = if interactive {
         let mut dialog = Dialog {
             input: io::stdin().lock(),
             output: io::stdout().lock(),
@@ -235,8 +246,30 @@ fn wizard(sub: &ArgMatches, env: &Env) -> Result<()> {
     if let Some(backup) = backup {
         writeln!(out, "Прежний файл сохранён: {}", backup.display())?;
     }
+    if !interactive {
+        writeln!(out, "{}", non_interactive_note(&answers, &flags))?;
+    }
     writeln!(out, "{}", next_steps(Path::new(SYSTEMD_DIR).is_dir()))?;
     Ok(())
+}
+
+/// Без терминала мастер не задаёт вопросы: громко перечисляем выбранные значения
+/// и подсказываем флаги, чтобы значения по умолчанию не стали неожиданностью.
+fn non_interactive_note(answers: &Answers, flags: &Flags) -> String {
+    let mut text = format!(
+        "Без терминала выбрано: приложение {}, платформа {}, режим {}.",
+        answers.app.key(),
+        answers.platform.key(),
+        answers.mode.key()
+    );
+    if flags.app.is_none() || flags.platform.is_none() || flags.mode.is_none() {
+        text.push_str(
+            "\n  Не указанные флагами значения взяты по умолчанию: happ, windows (для incy — android), \
+             proxy. Укажите --app, --platform и --mode (для сервера обычно --mode gateway) или \
+             запустите raycat init --force в терминале.",
+        );
+    }
+    text
 }
 
 fn check_overwrite(path: &Path, force: bool) -> Result<()> {
@@ -946,6 +979,40 @@ mod tests {
         };
         let answers = from_flags(&flags, Some(URL.to_owned())).unwrap();
         assert_eq!(answers.platform, PlatformChoice::Android);
+    }
+
+    #[test]
+    fn without_a_terminal_the_chosen_values_and_a_hint_are_printed() {
+        let flags = Flags::default();
+        let answers = from_flags(&flags, Some(URL.to_owned())).unwrap();
+        let note = non_interactive_note(&answers, &flags);
+        assert!(note.contains("приложение happ"), "{note}");
+        assert!(note.contains("платформа windows"), "{note}");
+        assert!(note.contains("режим proxy"), "{note}");
+        assert!(note.contains("--mode gateway"), "{note}");
+
+        let flags = Flags {
+            app: Some(AppChoice::Incy),
+            mode: Some(ModeChoice::Gateway),
+            ..Flags::default()
+        };
+        let answers = from_flags(&flags, Some(URL.to_owned())).unwrap();
+        let note = non_interactive_note(&answers, &flags);
+        assert!(note.contains("приложение incy"), "{note}");
+        assert!(note.contains("платформа android"), "{note}");
+        assert!(note.contains("режим gateway"), "{note}");
+        assert!(note.contains("--platform"), "{note}");
+
+        let flags = Flags {
+            subscription_file: Some(PathBuf::from("-")),
+            app: Some(AppChoice::Happ),
+            platform: Some(PlatformChoice::Windows),
+            mode: Some(ModeChoice::Proxy),
+            ..Flags::default()
+        };
+        let answers = from_flags(&flags, Some(URL.to_owned())).unwrap();
+        let note = non_interactive_note(&answers, &flags);
+        assert!(!note.contains("по умолчанию"), "{note}");
     }
 
     #[test]

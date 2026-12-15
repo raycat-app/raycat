@@ -75,6 +75,12 @@ installed && fail "--dry-run установил файлы"
 [ ! -e /etc/raycat ] || fail "--dry-run создал /etc/raycat"
 out=$(inst --uninstall --dry-run 2>&1) || fail "--uninstall --dry-run завершилась ошибкой: $out"
 expect 'План' "$out"
+out=$(inst --uninstall --purge --dry-run 2>&1) || fail "--uninstall --purge --dry-run завершилась ошибкой: $out"
+expect 'План' "$out"
+expect 'rm -rf /etc/raycat /var/lib/raycat' "$out"
+if printf '%s\n' "$out" | grep -q 'удалены'; then
+  fail "--uninstall --purge --dry-run напечатал «удалены»: $out"
+fi
 
 echo "== установка"
 out=$(inst 2>&1) || fail "установка не удалась: $out"

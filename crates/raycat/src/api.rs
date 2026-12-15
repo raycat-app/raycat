@@ -782,14 +782,43 @@ mod tests {
     }
 
     async fn request(socket: &Path, method: &str, target: &str, body: &str) -> (u16, String) {
-        let mut stream = UnixStream::connect(socket).await.unwrap();
         let head = format!(
             "{method} {target} HTTP/1.1\r\nHost: raycat\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        stream.write_all(head.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.unwrap();
+        let mut last_error = None;
+        // Под медленной эмуляцией qemu закрытие сокета после ответа иногда приходит
+        // как ECONNRESET: уже прочитанные байты ответа важнее кода закрытия, а пустой
+        // сброс до ответа повторяем.
+        for _ in 0..2 {
+            let mut stream = match UnixStream::connect(socket).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            if let Err(error) = stream.write_all(head.as_bytes()).await {
+                last_error = Some(error);
+                continue;
+            }
+            raw.clear();
+            match stream.read_to_end(&mut raw).await {
+                Ok(_) => break,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !raw.is_empty(),
+            "не удалось получить ответ API: {last_error:?}"
+        );
         let text = String::from_utf8(raw).unwrap();
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
         let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();

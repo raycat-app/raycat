@@ -936,6 +936,11 @@ fn xray(raw: &RawXray, p: &mut Problems) -> Xray {
                     "xray.path",
                     "ожидается путь к исполняемому файлу без управляющих символов",
                 );
+            } else if !Path::new(value).is_absolute() {
+                p.add(
+                    "xray.path",
+                    "нужен абсолютный путь к исполняемому файлу, например /usr/libexec/raycat/xray",
+                );
             }
             value
         }
