@@ -14,7 +14,7 @@ on:
         required: true
     secrets:
       RELEASE_APP_KEY:
-        description: Закрытый ключ приложения, которое ставит теги выпусков
+        description: Закрытый ключ приложения из environment release, которое ставит теги выпусков
         required: false
 
 permissions: {}
@@ -257,6 +257,8 @@ jobs:
     needs: [version, files, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # RELEASE_APP_KEY берётся из environment secret release, а не из repository secret.
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -277,13 +279,16 @@ jobs:
           for arch in amd64 arm64 arm64-noaes; do
             src="sbom/$arch.spdx.json"
             [ -f "$src" ] || { echo "::error::нет SBOM $src"; exit 1; }
-            mv "$src" "sbom/sbom-${VERSION}-${arch}.spdx.json"
+            mv "$src" "release/sbom-${VERSION}-${arch}.spdx.json"
           done
-      - name: Аттестация происхождения архивов
+          bash .github/release/sums.sh release
+      - name: Аттестация происхождения архивов и SBOM
         if: ${{ !inputs.dry_run }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: release/*.tar.gz
+          subject-path: |
+            release/*.tar.gz
+            release/*.spdx.json
       # Тег выпуска ставит приложение с правом workflows: GITHUB_TOKEN этого права не
       # получает, и GitHub отказывает ему (HTTP 403), если файлы workflow в main уже не
       # такие, как в коммите выпуска. Пока приложение не настроено — GITHUB_TOKEN.
@@ -303,7 +308,7 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
           SHA: ${{ github.sha }}
         run: |
-          gh release create "$TAG" release/*.tar.gz release/SHA256SUMS sbom/*.spdx.json \
+          gh release create "$TAG" release/*.tar.gz release/SHA256SUMS release/*.spdx.json \
             --repo "$REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes-file release/notes.md
       - name: Сухой прогон
         if: ${{ inputs.dry_run }}

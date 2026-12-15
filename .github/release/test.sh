@@ -355,7 +355,7 @@ check "архивы: состав" "$expected_members" "$(tar -tzf "$work/dev-a/
 mkdir -p "$work/x-plain" "$work/x-noaes"
 tar -xzf "$work/dev-a/raycat-0.2.0-dev.7-armv7-linux-musleabihf.tar.gz" -C "$work/x-plain"
 tar -xzf "$work/dev-a/$name.tar.gz" -C "$work/x-noaes"
-archive_diff=$(diff -rq "$work/x-plain/raycat-0.2.0-dev.7-armv7-linux-musleabihf" "$work/x-noaes/$name")
+archive_diff=$(LC_ALL=C diff -rq "$work/x-plain/raycat-0.2.0-dev.7-armv7-linux-musleabihf" "$work/x-noaes/$name")
 check "архивы: noaes отличается одним файлом" 1 "$(printf '%s\n' "$archive_diff" | wc -l | tr -d ' ')"
 check "архивы: noaes отличается только xray" yes "$(contains "$archive_diff" "/xray and ")"
 check "архивы: noaes берёт xray без AES" "xray-armv7-noaes" "$(cat "$work/x-noaes/$name/xray")"
@@ -364,8 +364,12 @@ check "архивы: служебные файлы без прав на испо
 
 bash "$dir/repack.sh" 0.2.0-dev.7 0.2.0 "$work/dev-a" "$work/stable"
 check "stable: имена архивов" "$(printf 'raycat-0.2.0-%s.tar.gz\n' "${ARCHIVE_SUFFIXES[@]}" | LC_ALL=C sort | paste -sd ' ')" \
-  "$(cd "$work/stable" && ls raycat-*.tar.gz | LC_ALL=C sort | paste -sd ' ')"
+  "$(cd "$work/stable" && find . -maxdepth 1 -type f -name 'raycat-*.tar.gz' -printf '%f\n' | LC_ALL=C sort | paste -sd ' ')"
 check "stable: суммы сходятся" ok "$(cd "$work/stable" && sha256sum -c SHA256SUMS >/dev/null && echo ok)"
+printf '{}\n' >"$work/stable/sbom-0.2.0-amd64.spdx.json"
+bash "$dir/sums.sh" "$work/stable"
+check "суммы: SBOM включён в SHA256SUMS" yes "$(contains "$(cat "$work/stable/SHA256SUMS")" "sbom-0.2.0-amd64.spdx.json")"
+check "суммы: SBOM сходится" ok "$(cd "$work/stable" && sha256sum -c SHA256SUMS >/dev/null && echo ok)"
 mkdir -p "$work/x-stable"
 tar -xzf "$work/stable/raycat-0.2.0-x86_64-linux-musl.tar.gz" -C "$work/x-stable"
 mkdir -p "$work/x-dev"
@@ -388,15 +392,113 @@ check "проверка dev-выпуска: полный набор" ok "$(SKIP_
 for arch in amd64 arm64 arm64-noaes; do
   printf '{}\n' >"$work/dev-c/sbom-0.2.0-dev.7-$arch.spdx.json"
 done
+bash "$dir/sums.sh" "$work/dev-c"
 check "проверка dev-выпуска: SBOM" ok "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok)"
+check "проверка dev-выпуска: SBOM в SHA256SUMS" yes "$(contains "$(cat "$work/dev-c/SHA256SUMS")" "sbom-0.2.0-dev.7-amd64.spdx.json")"
+printf 'повреждено\n' >>"$work/dev-c/sbom-0.2.0-dev.7-amd64.spdx.json"
+check "проверка dev-выпуска: испорченный SBOM" error "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok || echo error)"
+printf '{}\n' >"$work/dev-c/sbom-0.2.0-dev.7-amd64.spdx.json"
+bash "$dir/sums.sh" "$work/dev-c"
 rm "$work/dev-c/sbom-0.2.0-dev.7-arm64.spdx.json"
+bash "$dir/sums.sh" "$work/dev-c"
 check "проверка dev-выпуска: неполный SBOM" error "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok || echo error)"
 rm "$work/dev-c"/sbom-0.2.0-dev.7-*.spdx.json
+bash "$dir/sums.sh" "$work/dev-c"
 echo лишнее >"$work/dev-c/extra.txt"
 check "проверка dev-выпуска: лишний файл" error "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok || echo error)"
 rm "$work/dev-c/extra.txt"
 echo повреждено >>"$work/dev-c/raycat-0.2.0-dev.7-x86_64-linux-musl.tar.gz"
 check "проверка dev-выпуска: испорченный архив" error "$(SKIP_ATTESTATION=1 bash "$dir/verify-dev.sh" "$work/dev-c" 0.2.0-dev.7 >/dev/null 2>&1 && echo ok || echo error)"
+
+# Проверка dev-выпуска: аттестации закреплены на ветке, коммите исходников, коммите
+# workflow и только github-hosted раннерах.
+bash "$dir/package.sh" 0.2.0-dev.7 "$inputs" "$work/dev-att"
+for arch in amd64 arm64 arm64-noaes; do
+  printf '{}\n' >"$work/dev-att/sbom-0.2.0-dev.7-$arch.spdx.json"
+done
+bash "$dir/sums.sh" "$work/dev-att"
+mkdir -p "$work/gh-att-bin"
+cat >"$work/gh-att-bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_ATTEST_LOG"
+[ "$1 $2" = "attestation verify" ] || exit 1
+exit 0
+EOF
+chmod +x "$work/gh-att-bin/gh"
+sha_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+sha_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+: >"$work/attest.log"
+if PATH="$work/gh-att-bin:$PATH" GH_ATTEST_LOG="$work/attest.log" REPO=raycat-app/raycat \
+  SOURCE_DIGEST="$sha_a" SIGNER_DIGEST="$sha_b" bash "$dir/verify-dev.sh" "$work/dev-att" 0.2.0-dev.7 >/dev/null; then
+  check "проверка dev-выпуска: аттестация с закреплением" ok ok
+else
+  check "проверка dev-выпуска: аттестация с закреплением" ok error
+fi
+check "проверка dev-выпуска: проверяются архивы и SBOM" 8 "$(wc -l <"$work/attest.log" | tr -d ' ')"
+check "проверка dev-выпуска: source-ref" yes "$(contains "$(cat "$work/attest.log")" "--source-ref refs/heads/main")"
+check "проверка dev-выпуска: source-digest" yes "$(contains "$(cat "$work/attest.log")" "--source-digest $sha_a")"
+check "проверка dev-выпуска: signer-digest" yes "$(contains "$(cat "$work/attest.log")" "--signer-digest $sha_b")"
+check "проверка dev-выпуска: только github-hosted" yes "$(contains "$(cat "$work/attest.log")" "--deny-self-hosted-runners")"
+if PATH="$work/gh-att-bin:$PATH" GH_ATTEST_LOG="$work/attest.log" REPO=raycat-app/raycat \
+  bash "$dir/verify-dev.sh" "$work/dev-att" 0.2.0-dev.7 >/dev/null 2>&1; then
+  check "проверка dev-выпуска: без source-digest ошибка" error ok
+else
+  check "проверка dev-выпуска: без source-digest ошибка" error error
+fi
+
+# Установщик: происхождение архива закреплено на workflow, ветке, коммите релиза и github-hosted.
+mkdir -p "$work/gh-install-bin" "$work/install-root"
+cat >"$work/gh-install-bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_INSTALL_LOG"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "api repos/raycat-app/raycat/commits/v0.2.0")
+    printf '%s\n' "$GH_INSTALL_SHA"
+    exit 0
+    ;;
+  "attestation verify") exit 0 ;;
+  *)
+    echo "fake gh: неожиданная команда $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$work/gh-install-bin/gh"
+echo x >"$work/install-root/raycat-0.2.0-x86_64-linux-musl.tar.gz"
+sed '$d' deploy/install.sh >"$work/install-lib.sh"
+# shellcheck disable=SC2034
+install_verify() (
+  # shellcheck disable=SC1091
+  . "$work/install-lib.sh"
+  tmp=$1
+  archive=raycat-0.2.0-x86_64-linux-musl.tar.gz
+  asset_version=0.2.0
+  attest=${2-1}
+  from=
+  signer=
+  verify_attestation
+)
+: >"$work/install-attest.log"
+if PATH="$work/gh-install-bin:$PATH" GH_INSTALL_LOG="$work/install-attest.log" GH_INSTALL_SHA="$sha_a" \
+  install_verify "$work/install-root" >/dev/null; then
+  check "установщик: аттестация с закреплением" ok ok
+else
+  check "установщик: аттестация с закреплением" ok error
+fi
+install_log=$(cat "$work/install-attest.log")
+check "установщик: source-ref" yes "$(contains "$install_log" "--source-ref refs/heads/main")"
+check "установщик: source-digest из тега релиза" yes "$(contains "$install_log" "--source-digest $sha_a")"
+check "установщик: signer-digest" yes "$(contains "$install_log" "--signer-digest $sha_a")"
+check "установщик: только github-hosted" yes "$(contains "$install_log" "--deny-self-hosted-runners")"
+check "установщик: signer-workflow" yes "$(contains "$install_log" "--signer-workflow raycat-app/raycat/.github/workflows/release-stable.yml")"
+: >"$work/install-attest.log"
+if PATH="$work/gh-install-bin:$PATH" GH_INSTALL_LOG="$work/install-attest.log" GH_INSTALL_SHA="$sha_a" \
+  install_verify "$work/install-root" "" >/dev/null; then
+  check "установщик: --no-attestation не вызывает gh attestation" 0 "$(wc -l <"$work/install-attest.log" | tr -d ' ')"
+else
+  check "установщик: --no-attestation не вызывает gh attestation" 0 error
+fi
 
 # Обновление xray без нового кода
 
@@ -457,7 +559,7 @@ done
 bash "$dir/package.sh" 0.2.0 "$inputs" "$work/prev"
 bash "$dir/xray-repack.sh" 0.2.0 0.2.1 "$work/prev" "$xray_new" "$work/refresh"
 check "xray-repack: имена архивов" "$(printf 'raycat-0.2.1-%s.tar.gz\n' "${ARCHIVE_SUFFIXES[@]}" | LC_ALL=C sort | paste -sd ' ')" \
-  "$(cd "$work/refresh" && ls raycat-*.tar.gz | LC_ALL=C sort | paste -sd ' ')"
+  "$(cd "$work/refresh" && find . -maxdepth 1 -type f -name 'raycat-*.tar.gz' -printf '%f\n' | LC_ALL=C sort | paste -sd ' ')"
 check "xray-repack: суммы сходятся" ok "$(cd "$work/refresh" && sha256sum -c SHA256SUMS >/dev/null && echo ok)"
 mkdir -p "$work/x-refresh" "$work/x-prev"
 tar -xzf "$work/refresh/raycat-0.2.1-armv7-linux-musleabihf-noaes.tar.gz" -C "$work/x-refresh"
@@ -500,6 +602,9 @@ fi
 
 # Порядок выпуска: черновик с проверкой файлов, затем публикация; повторный запуск безопасен.
 
+tag=v9.9.9
+sha_a=1111111111111111111111111111111111111111
+sha_b=2222222222222222222222222222222222222222
 mkdir -p "$work/gh-bin" "$work/gh-state" "$work/rel-assets"
 cat >"$work/gh-bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -513,21 +618,36 @@ case $sub in
     tag=$1
     shift
     [ -f "$state/$tag.draft" ] || { echo "release not found" >&2; exit 1; }
-    if printf '%s\n' "$*" | grep -q -- '--json assets'; then
-      cat "$state/$tag.assets"
-    elif [ "$(cat "$state/$tag.draft")" = 1 ]; then
-      echo true
-    else
-      echo false
-    fi
+    case "$*" in
+      *'--json assets'*) cat "$state/$tag.assets" ;;
+      *'--json targetCommitish'*) cat "$state/$tag.target" ;;
+      *'--json tagName'*) printf '%s\n' "$tag" ;;
+      *'--json isDraft'*)
+        if [ "$(cat "$state/$tag.draft")" = 1 ]; then echo true; else echo false; fi
+        ;;
+      *)
+        if [ "$(cat "$state/$tag.draft")" = 1 ]; then echo true; else echo false; fi
+        ;;
+    esac
     ;;
   create)
     tag=$1
     shift
     : >"$state/$tag.assets"
     echo 1 >"$state/$tag.draft"
-    for f in "$@"; do
-      case $f in --*) continue ;; esac
+    target=
+    files=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --target) target=$2; shift 2 ;;
+        --title | --notes-file) shift 2 ;;
+        --draft | --prerelease | --latest) shift ;;
+        --*) shift ;;
+        *) files+=("$1"); shift ;;
+      esac
+    done
+    printf '%s\n' "$target" >"$state/$tag.target"
+    for f in "${files[@]}"; do
       case $f in *.tar.gz | *SHA256SUMS | *.spdx.json) ;; *) continue ;; esac
       printf '%s\tsha256:%s\t%s\n' "$(basename "$f")" "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")" >>"$state/$tag.assets"
     done
@@ -562,43 +682,55 @@ chmod +x "$work/gh-bin/gh"
 
 printf 'a' >"$work/rel-assets/raycat-0.2.0-x86_64-linux-musl.tar.gz"
 printf 'b' >"$work/rel-assets/raycat-0.2.0-aarch64-linux-musl.tar.gz"
-(cd "$work/rel-assets" && sha256sum raycat-*.tar.gz >SHA256SUMS)
 for arch in amd64 arm64 arm64-noaes; do
   printf '{"spdxVersion":"SPDX-2.3"}\n' >"$work/rel-assets/sbom-0.2.0-$arch.spdx.json"
 done
+bash "$dir/sums.sh" "$work/rel-assets"
 echo заметки >"$work/notes.md"
 
 rel() {
   PATH="$work/gh-bin:$PATH" GH_STATE="$work/gh-state" bash "$dir/release.sh" "$@"
 }
 
-rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null
-check "выпуск: черновик создан" 1 "$(cat "$work/gh-state/v0.2.0.draft")"
-check "выпуск: в черновике все файлы" 6 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
-check "выпуск: SBOM в черновике" 3 "$(awk -F '\t' '$1 ~ /\.spdx\.json$/ {n++} END {print n+0}' "$work/gh-state/v0.2.0.assets")"
-rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null
-check "выпуск: повторный черновик не дублирует файлы" 6 "$(wc -l <"$work/gh-state/v0.2.0.assets" | tr -d ' ')"
-if rel verify v0.2.0 "$work/rel-assets" >/dev/null 2>&1; then
+rel draft "$tag" "$sha_a" "$work/notes.md" "$work/rel-assets" >/dev/null
+check "выпуск: черновик создан" 1 "$(cat "$work/gh-state/$tag.draft")"
+check "выпуск: коммит черновика сохранён" "$sha_a" "$(cat "$work/gh-state/$tag.target")"
+check "выпуск: в черновике все файлы" 6 "$(wc -l <"$work/gh-state/$tag.assets" | tr -d ' ')"
+check "выпуск: SBOM в черновике" 3 "$(awk -F '\t' '$1 ~ /\.spdx\.json$/ {n++} END {print n+0}' "$work/gh-state/$tag.assets")"
+rel draft "$tag" "$sha_a" "$work/notes.md" "$work/rel-assets" >/dev/null
+check "выпуск: повторный черновик не дублирует файлы" 6 "$(wc -l <"$work/gh-state/$tag.assets" | tr -d ' ')"
+if rel draft "$tag" "$sha_b" "$work/notes.md" "$work/rel-assets" >/dev/null 2>&1; then
+  check "выпуск: черновик с другим коммитом не переиспользуется" error ok
+else
+  check "выпуск: черновик с другим коммитом не переиспользуется" error error
+fi
+check "выпуск: коммит черновика не изменился" "$sha_a" "$(cat "$work/gh-state/$tag.target")"
+if rel verify "$tag" "$sha_a" "$work/rel-assets" >/dev/null 2>&1; then
   check "выпуск: файлы и digest сходятся" ok ok
 else
   check "выпуск: файлы и digest сходятся" ok error
 fi
+if rel verify "$tag" "$sha_b" "$work/rel-assets" >/dev/null 2>&1; then
+  check "выпуск: verify проверяет коммит" error ok
+else
+  check "выпуск: verify проверяет коммит" error error
+fi
 printf 'c' >>"$work/rel-assets/raycat-0.2.0-x86_64-linux-musl.tar.gz"
-if rel verify v0.2.0 "$work/rel-assets" >/dev/null 2>&1; then
+if rel verify "$tag" "$sha_a" "$work/rel-assets" >/dev/null 2>&1; then
   check "выпуск: изменённый файл не проходит проверку" error ok
 else
   check "выпуск: изменённый файл не проходит проверку" error error
 fi
 printf 'a' >"$work/rel-assets/raycat-0.2.0-x86_64-linux-musl.tar.gz"
-rel publish v0.2.0 >/dev/null
-check "выпуск: публикация снимает черновик" 0 "$(cat "$work/gh-state/v0.2.0.draft")"
-if rel publish v0.2.0 >/dev/null 2>&1; then
+rel publish "$tag" >/dev/null
+check "выпуск: публикация снимает черновик" 0 "$(cat "$work/gh-state/$tag.draft")"
+if rel publish "$tag" >/dev/null 2>&1; then
   check "выпуск: повторная публикация безопасна" ok ok
 else
   check "выпуск: повторная публикация безопасна" ok error
 fi
-if rel draft v0.2.0 abc "$work/notes.md" "$work/rel-assets" >/dev/null 2>&1; then
-  check "выпуск: опубликованный не перезаписывается" 0 "$(cat "$work/gh-state/v0.2.0.draft")"
+if rel draft "$tag" "$sha_a" "$work/notes.md" "$work/rel-assets" >/dev/null 2>&1; then
+  check "выпуск: опубликованный не перезаписывается" 0 "$(cat "$work/gh-state/$tag.draft")"
 else
   check "выпуск: опубликованный не перезаписывается" 0 error
 fi

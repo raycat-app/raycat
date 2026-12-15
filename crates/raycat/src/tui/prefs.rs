@@ -2,8 +2,11 @@
 //! интерфейс, а настройки демона идут через его API.
 
 use std::fs;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use raycat_config::Env;
 use serde::Deserialize;
@@ -96,26 +99,73 @@ pub(crate) fn path(env: &Env) -> Option<PathBuf> {
     set(env, "HOME").map(|home| Path::new(home).join(".config/raycat").join(FILE))
 }
 
-/// Вид из файла; без файла или с непонятными значениями — значения по умолчанию.
-pub(crate) fn load(path: &Path) -> Prefs {
-    fs::read_to_string(path).map_or_else(|_| Prefs::default(), |text| parse(&text))
+/// Что прочитано из `tui.toml`: вид и, если файл повреждён, предупреждение.
+pub(crate) struct Loaded {
+    pub(crate) prefs: Prefs,
+    pub(crate) warning: Option<String>,
 }
 
+/// Вид из файла; без файла — значения по умолчанию.
+#[cfg(test)]
+pub(crate) fn load(path: &Path) -> Prefs {
+    load_with_warning(path).prefs
+}
+
+/// Вид из файла и предупреждение, если файл повреждён. Повреждённый TOML не теряется:
+/// перед возвратом умолчаний он копируется в `tui.toml.bak`.
+pub(crate) fn load_with_warning(path: &Path) -> Loaded {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Loaded {
+            prefs: Prefs::default(),
+            warning: None,
+        };
+    };
+    match toml::from_str::<File>(&text) {
+        Ok(file) => Loaded {
+            prefs: from_file(file),
+            warning: None,
+        },
+        Err(error) => {
+            let backup = backup_path(path);
+            let warning = if fs::copy(path, &backup).is_ok() {
+                format!(
+                    "Файл вида TUI повреждён ({error}); копия сохранена в {}",
+                    backup.display()
+                )
+            } else {
+                format!("Файл вида TUI повреждён ({error}); копию сохранить не удалось")
+            };
+            Loaded {
+                prefs: Prefs::default(),
+                warning: Some(warning),
+            }
+        }
+    }
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+#[cfg(test)]
 fn parse(text: &str) -> Prefs {
-    let file = toml::from_str::<File>(text).ok();
+    toml::from_str::<File>(text).map_or_else(|_| Prefs::default(), from_file)
+}
+
+fn from_file(file: File) -> Prefs {
     let names = file
-        .as_ref()
-        .and_then(|file| file.names.as_deref())
+        .names
+        .as_deref()
         .and_then(NameStyle::parse)
         .unwrap_or_default();
     let colors = file
-        .as_ref()
-        .and_then(|file| file.colors.as_deref())
+        .colors
+        .as_deref()
         .and_then(ColorMode::parse)
         .unwrap_or_default();
-    let hidden = file
-        .and_then(|file| file.hidden)
-        .map_or_else(Vec::new, |list| split_masks(&list));
+    let hidden = file.hidden.map_or_else(Vec::new, |list| split_masks(&list));
     Prefs {
         names,
         hidden,
@@ -132,11 +182,46 @@ pub(crate) fn split_masks(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Сохранения в `tui.toml` идут по очереди: два быстрых переключения не должны
+/// гоняться за один файл.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Атомарная запись: временный файл в том же каталоге, fsync, rename, fsync каталога.
 pub(crate) fn save(path: &Path, prefs: &Prefs) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    let _guard = SAVE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("tui.toml"),
+        std::ffi::OsStr::to_os_string,
+    );
+    let sequence = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(&name);
+    temp_name.push(format!(".tmp.{}.{sequence}", std::process::id()));
+    let temp = dir.join(temp_name);
+    let result = write_atomic(&temp, path, dir, &text(prefs));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::write(path, text(prefs))
+    result
+}
+
+fn write_atomic(temp: &Path, path: &Path, dir: &Path, text: &str) -> io::Result<()> {
+    {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(temp, path)?;
+    let dir = fs::File::open(dir)?;
+    dir.sync_all()
 }
 
 fn text(prefs: &Prefs) -> String {
@@ -239,5 +324,65 @@ mod tests {
             colors: ColorMode::Ansi16,
         };
         assert_eq!(parse(&text(&prefs)), prefs);
+    }
+
+    #[test]
+    fn a_broken_file_is_backed_up_and_reported() {
+        let temp = crate::testing::TempDir::new("prefs-broken");
+        let path = temp.path().join("tui.toml");
+        let broken = "names = [broken\n";
+        assert!(fs::write(&path, broken).is_ok());
+        let loaded = load_with_warning(&path);
+        assert_eq!(loaded.prefs, Prefs::default());
+        let warning = loaded.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("повреждён"), "{warning}");
+        let backup = temp.path().join("tui.toml.bak");
+        assert_eq!(fs::read_to_string(&backup).ok().as_deref(), Some(broken));
+        // Новое сохранение не затирает резервную копию повреждённого файла.
+        let prefs = Prefs {
+            names: NameStyle::AsIs,
+            hidden: Vec::new(),
+            colors: ColorMode::None,
+        };
+        assert!(save(&path, &prefs).is_ok());
+        assert_eq!(fs::read_to_string(&backup).ok().as_deref(), Some(broken));
+        assert_eq!(load(&path), prefs);
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_valid_file_and_no_temp_files() {
+        let temp = crate::testing::TempDir::new("prefs-save");
+        let path = temp.path().join("raycat").join("tui.toml");
+        let modes = [
+            (NameStyle::Country, ColorMode::Auto),
+            (NameStyle::AsIs, ColorMode::Ansi16),
+            (NameStyle::Country, ColorMode::Ansi256),
+            (NameStyle::AsIs, ColorMode::None),
+        ];
+        std::thread::scope(|scope| {
+            for round in 0..8 {
+                for (index, (names, colors)) in modes.iter().enumerate() {
+                    let path = path.clone();
+                    let prefs = Prefs {
+                        names: *names,
+                        hidden: vec![format!("mask-{round}-{index}")],
+                        colors: *colors,
+                    };
+                    scope.spawn(move || {
+                        assert!(save(&path, &prefs).is_ok());
+                    });
+                }
+            }
+        });
+        let loaded = load_with_warning(&path);
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(loaded.prefs.hidden.len(), 1);
+        let entries = fs::read_dir(path.parent().unwrap_or(temp.path()));
+        if let Ok(entries) = entries {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".tmp."), "остался временный файл {name}");
+            }
+        }
     }
 }

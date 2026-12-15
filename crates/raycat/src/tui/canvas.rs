@@ -25,8 +25,9 @@ const ACCENT: u8 = 111;
 const SELECTED: u8 = 236;
 /// Рамки, разделители, пустая часть полоски.
 const BORDER: u8 = 239;
-/// Второстепенный текст и подписи.
-const SECONDARY: u8 = 245;
+/// Второстепенный текст и подписи. Светлее прежнего 245: на выделении 236
+/// контраст должен быть не меньше 4.5.
+const SECONDARY: u8 = 248;
 const GREEN: u8 = 114;
 const YELLOW: u8 = 222;
 const RED: u8 = 210;
@@ -102,7 +103,7 @@ fn opts_out(env: &Env) -> bool {
 }
 
 /// Число после последней `;` в `COLORFGBG`; 7 и яркие цвета считаются светлым фоном.
-fn light_background(env: &Env) -> bool {
+pub(super) fn light_background(env: &Env) -> bool {
     let Some(value) = env.get("COLORFGBG") else {
         return false;
     };
@@ -120,11 +121,25 @@ fn light_background(env: &Env) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Palette {
     colors: Colors,
+    /// Светлый фон терминала: для ANSI-16 выбирается отдельная палитра.
+    light: bool,
 }
 
 impl Palette {
+    #[cfg(test)]
     pub(super) fn new(colors: Colors) -> Self {
-        Self { colors }
+        Self {
+            colors,
+            light: false,
+        }
+    }
+
+    /// Палитра с учётом фона терминала. Светлый вариант нужен только ANSI-16.
+    pub(super) fn with_light(colors: Colors, light: bool) -> Self {
+        Self {
+            colors,
+            light: light && colors == Colors::Ansi16,
+        }
     }
 
     /// Цвет индекса 256-цветной палитры или ANSI-имя; без цвета стиль не меняется.
@@ -136,27 +151,71 @@ impl Palette {
         }
     }
 
-    fn style(self, tone: Tone) -> Style {
+    /// ANSI-16: на тёмном фоне яркие цвета xterm, на светлом — тёмные имена с DIM
+    /// там, где терминал иначе рисовал бы светло-жёлтый или салатовый по белому.
+    fn ansi_tone(self, tone: Tone, bold: bool) -> Style {
         let base = Style::new();
-        let bold = base.add_modifier(Modifier::BOLD);
-        match tone {
-            Tone::Plain => base,
-            Tone::Bold => bold,
-            Tone::Dim => match self.colors {
-                Colors::None => base.add_modifier(Modifier::DIM),
-                Colors::Ansi16 => base.fg(Color::Gray),
-                Colors::Ansi256 => base.fg(Color::Indexed(SECONDARY)),
-            },
-            Tone::Header => self.tint(bold, ACCENT, Color::Cyan),
-            Tone::Green => self.tint(base, GREEN, Color::Green),
-            Tone::Yellow => self.tint(base, YELLOW, Color::Yellow),
-            Tone::Red => self.tint(bold, RED, Color::Red),
+        let base = if bold {
+            base.add_modifier(Modifier::BOLD)
+        } else {
+            base
+        };
+        if self.light {
+            match tone {
+                Tone::Plain => base,
+                Tone::Bold => base.add_modifier(Modifier::BOLD),
+                Tone::Dim => base.fg(Color::Black).add_modifier(Modifier::DIM),
+                Tone::Header => base.fg(Color::Blue),
+                Tone::Green => base.fg(Color::Green).add_modifier(Modifier::DIM),
+                Tone::Yellow => base.fg(Color::Yellow).add_modifier(Modifier::DIM),
+                Tone::Red => base.fg(Color::Red),
+            }
+        } else {
+            match tone {
+                Tone::Plain => base,
+                Tone::Bold => base.add_modifier(Modifier::BOLD),
+                Tone::Dim => base.fg(Color::Gray),
+                Tone::Header => base.fg(Color::Cyan),
+                Tone::Green => base.fg(Color::Green),
+                Tone::Yellow => base.fg(Color::Yellow),
+                Tone::Red => base.fg(Color::LightRed),
+            }
+        }
+    }
+
+    fn style(self, tone: Tone) -> Style {
+        match self.colors {
+            Colors::None => {
+                let base = Style::new();
+                match tone {
+                    Tone::Plain | Tone::Green | Tone::Yellow => base,
+                    Tone::Bold | Tone::Header | Tone::Red => base.add_modifier(Modifier::BOLD),
+                    Tone::Dim => base.add_modifier(Modifier::DIM),
+                }
+            }
+            Colors::Ansi16 => self.ansi_tone(tone, false),
+            Colors::Ansi256 => {
+                let base = Style::new();
+                let bold = base.add_modifier(Modifier::BOLD);
+                match tone {
+                    Tone::Plain => base,
+                    Tone::Bold => bold,
+                    Tone::Dim => base.fg(Color::Indexed(SECONDARY)),
+                    Tone::Header => self.tint(bold, ACCENT, Color::Cyan),
+                    Tone::Green => self.tint(base, GREEN, Color::Green),
+                    Tone::Yellow => self.tint(base, YELLOW, Color::Yellow),
+                    Tone::Red => self.tint(bold, RED, Color::Red),
+                }
+            }
         }
     }
 
     fn border(self) -> Style {
         match self.colors {
             Colors::None => Style::new().add_modifier(Modifier::DIM),
+            Colors::Ansi16 if self.light => {
+                Style::new().fg(Color::Black).add_modifier(Modifier::DIM)
+            }
             Colors::Ansi16 => Style::new().fg(Color::DarkGray),
             Colors::Ansi256 => Style::new().fg(Color::Indexed(BORDER)),
         }
@@ -165,6 +224,7 @@ impl Palette {
     fn active_border(self) -> Style {
         match self.colors {
             Colors::None => Style::new().add_modifier(Modifier::BOLD),
+            Colors::Ansi16 if self.light => Style::new().fg(Color::Blue),
             Colors::Ansi16 => Style::new().fg(Color::Cyan),
             Colors::Ansi256 => Style::new().fg(Color::Indexed(ACCENT)),
         }
@@ -172,50 +232,89 @@ impl Palette {
 
     /// Состояние туннеля в шапке: цвет тона и жирный, без фона.
     fn state(self, tone: Tone) -> Style {
-        let (indexed, ansi) = match tone {
-            Tone::Green => (GREEN, Color::Green),
-            Tone::Yellow => (YELLOW, Color::Yellow),
-            Tone::Red => (RED, Color::Red),
-            _ => (SECONDARY, Color::Gray),
-        };
-        self.tint(Style::new().add_modifier(Modifier::BOLD), indexed, ansi)
+        match self.colors {
+            Colors::None => Style::new().add_modifier(Modifier::BOLD),
+            Colors::Ansi16 => self.ansi_tone(tone, true),
+            Colors::Ansi256 => {
+                let (indexed, ansi) = match tone {
+                    Tone::Green => (GREEN, Color::Green),
+                    Tone::Yellow => (YELLOW, Color::Yellow),
+                    Tone::Red => (RED, Color::Red),
+                    _ => (SECONDARY, Color::Gray),
+                };
+                self.tint(Style::new().add_modifier(Modifier::BOLD), indexed, ansi)
+            }
+        }
     }
 
     /// Активная вкладка: акцент, жирный и подчёркивание.
     fn active_tab(self) -> Style {
-        self.tint(
-            Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            ACCENT,
-            Color::Cyan,
-        )
+        let base = Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        match self.colors {
+            Colors::None => base,
+            Colors::Ansi16 if self.light => base.fg(Color::Blue),
+            Colors::Ansi16 => base.fg(Color::Cyan),
+            Colors::Ansi256 => self.tint(base, ACCENT, Color::Cyan),
+        }
     }
 
     /// Строка графика скорости обычным начертанием: `down` — приём, иначе отдача;
     /// `outer` — строка у края графика, иначе у черты.
     fn graph(self, down: bool, outer: bool) -> Style {
-        let (indexed, ansi) = match (down, outer) {
-            (true, false) => (DOWN_INNER, Color::Blue),
-            (true, true) => (DOWN_OUTER, Color::Cyan),
-            (false, false) => (UP_INNER, Color::Magenta),
-            (false, true) => (UP_OUTER, Color::LightMagenta),
-        };
-        self.tint(Style::new(), indexed, ansi)
+        match self.colors {
+            Colors::None => Style::new(),
+            Colors::Ansi16 if self.light => {
+                let color = match (down, outer) {
+                    (true, false) => Color::Blue,
+                    (true, true) => Color::Magenta,
+                    (false, false) => Color::Red,
+                    (false, true) => Color::Black,
+                };
+                Style::new().fg(color)
+            }
+            Colors::Ansi16 => {
+                let (color, dim) = match (down, outer) {
+                    (true, false) => (Color::Cyan, true),
+                    (true, true) => (Color::LightCyan, false),
+                    (false, false) => (Color::LightMagenta, true),
+                    (false, true) => (Color::LightMagenta, false),
+                };
+                let style = Style::new().fg(color);
+                if dim {
+                    style.add_modifier(Modifier::DIM)
+                } else {
+                    style
+                }
+            }
+            Colors::Ansi256 => {
+                let (indexed, ansi) = match (down, outer) {
+                    (true, false) => (DOWN_INNER, Color::Blue),
+                    (true, true) => (DOWN_OUTER, Color::Cyan),
+                    (false, false) => (UP_INNER, Color::Magenta),
+                    (false, true) => (UP_OUTER, Color::LightMagenta),
+                };
+                self.tint(Style::new(), indexed, ansi)
+            }
+        }
     }
 
-    /// Клавиша в подсказке: ярко-белая и жирная. Подпись рядом — серая.
+    /// Клавиша в подсказке: яркая и жирная. Подпись рядом — серая.
     fn key(self) -> Style {
-        self.tint(
-            Style::new().add_modifier(Modifier::BOLD),
-            BRIGHT,
-            Color::White,
-        )
+        let base = Style::new().add_modifier(Modifier::BOLD);
+        match self.colors {
+            Colors::None => base,
+            Colors::Ansi16 if self.light => base.fg(Color::Black),
+            Colors::Ansi16 => base.fg(Color::White),
+            Colors::Ansi256 => self.tint(base, BRIGHT, Color::White),
+        }
     }
 
-    /// Выделение: фон на всю строку, цвета текста сохраняются.
+    /// Выделение: фон на всю строку. В ANSI-16 цвет текста не переживает смену темы
+    /// надёжно, поэтому строка инвертируется: контраст даёт сам терминал.
     fn selected(self, style: Style) -> Style {
         match self.colors {
             Colors::None => style.add_modifier(Modifier::REVERSED | Modifier::BOLD),
-            Colors::Ansi16 => style.bg(Color::DarkGray).add_modifier(Modifier::BOLD),
+            Colors::Ansi16 => Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             Colors::Ansi256 => style
                 .bg(Color::Indexed(SELECTED))
                 .add_modifier(Modifier::BOLD),
@@ -834,11 +933,16 @@ mod tests {
         assert_eq!(ansi.style(Tone::Header).fg, Some(Color::Cyan));
         assert_eq!(ansi.style(Tone::Green).fg, Some(Color::Green));
         assert_eq!(ansi.style(Tone::Yellow).fg, Some(Color::Yellow));
-        assert_eq!(ansi.style(Tone::Red).fg, Some(Color::Red));
+        assert_eq!(ansi.style(Tone::Red).fg, Some(Color::LightRed));
         assert_eq!(ansi.border().fg, Some(Color::DarkGray));
-        assert_eq!(ansi.selected(Style::new()).bg, Some(Color::DarkGray));
         assert_eq!(ansi.active_tab().fg, Some(Color::Cyan));
-        assert_eq!(ansi.state(Tone::Red).fg, Some(Color::Red));
+        assert_eq!(ansi.state(Tone::Red).fg, Some(Color::LightRed));
+        // В ANSI-16 выделение инвертируется: контраст даёт терминал, а не серый фон.
+        let selected = ansi.selected(Style::new().fg(Color::Green));
+        assert!(selected.add_modifier.contains(Modifier::REVERSED));
+        assert!(selected.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(selected.fg, None);
+        assert_eq!(selected.bg, None);
         let none = Palette::new(Colors::None);
         for tone in [
             Tone::Header,
@@ -853,11 +957,50 @@ mod tests {
         assert_eq!(none.selected(Style::new()).bg, None);
     }
 
+    #[test]
+    fn light_ansi16_palette_uses_dark_names_and_dim_for_bright_ones() {
+        let light = Palette::with_light(Colors::Ansi16, true);
+        assert_eq!(light.style(Tone::Header).fg, Some(Color::Blue));
+        assert_eq!(light.style(Tone::Red).fg, Some(Color::Red));
+        assert_eq!(light.style(Tone::Dim).fg, Some(Color::Black));
+        assert_eq!(light.border().fg, Some(Color::Black));
+        assert_eq!(light.active_tab().fg, Some(Color::Blue));
+        assert_eq!(light.key().fg, Some(Color::Black));
+        for tone in [Tone::Green, Tone::Yellow] {
+            let style = light.style(tone);
+            assert!(style.add_modifier.contains(Modifier::DIM), "{tone:?}");
+            assert!(style.fg.is_some(), "{tone:?}");
+        }
+        let selected = light.selected(Style::new().fg(Color::Yellow));
+        assert!(selected.add_modifier.contains(Modifier::REVERSED));
+        assert_eq!(selected.fg, None);
+        assert_eq!(selected.bg, None);
+    }
+
     /// Цвет xterm по индексу 256-цветной палитры: куб 6×6×6 и серая лестница.
     fn xterm_rgb(index: u8) -> (f64, f64, f64) {
         const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
         if index < 16 {
-            return (0.0, 0.0, 0.0);
+            const ANSI: [(u8, u8, u8); 16] = [
+                (0, 0, 0),
+                (205, 0, 0),
+                (0, 205, 0),
+                (205, 205, 0),
+                (0, 0, 238),
+                (205, 0, 205),
+                (0, 205, 205),
+                (229, 229, 229),
+                (127, 127, 127),
+                (255, 0, 0),
+                (0, 255, 0),
+                (255, 255, 0),
+                (92, 92, 255),
+                (255, 0, 255),
+                (0, 255, 255),
+                (255, 255, 255),
+            ];
+            let (r, g, b) = ANSI.get(usize::from(index)).copied().unwrap_or((0, 0, 0));
+            return (f64::from(r), f64::from(g), f64::from(b));
         }
         if index < 232 {
             let n = usize::from(index - 16);
@@ -901,9 +1044,112 @@ mod tests {
             assert!(ratio >= 4.5, "контраст {color} на {SELECTED}: {ratio:.2}");
         }
         assert!(
+            contrast(SECONDARY, SELECTED) >= 4.5,
+            "второстепенный текст на выделении: {:.2}",
+            contrast(SECONDARY, SELECTED)
+        );
+        assert!(
             contrast(SECONDARY, 0) >= 4.5,
             "второстепенный текст на тёмном фоне"
         );
+    }
+
+    fn ansi_index(color: Color) -> Option<u8> {
+        match color {
+            Color::Black => Some(0),
+            Color::Red => Some(1),
+            Color::Green => Some(2),
+            Color::Yellow => Some(3),
+            Color::Blue => Some(4),
+            Color::Magenta => Some(5),
+            Color::Cyan => Some(6),
+            Color::Gray => Some(7),
+            Color::DarkGray => Some(8),
+            Color::LightRed => Some(9),
+            Color::LightGreen => Some(10),
+            Color::LightYellow => Some(11),
+            Color::LightBlue => Some(12),
+            Color::LightMagenta => Some(13),
+            Color::LightCyan => Some(14),
+            Color::White => Some(15),
+            _ => None,
+        }
+    }
+
+    fn ansi_contrast(foreground: Color, background: u8) -> f64 {
+        let Some(index) = ansi_index(foreground) else {
+            panic!("не ANSI-16 цвет: {foreground:?}");
+        };
+        let fg = xterm_rgb(index);
+        let bg = xterm_rgb(background);
+        let luminance = |rgb: (f64, f64, f64)| relative_luminance(rgb);
+        let (a, b) = (luminance(fg), luminance(bg));
+        let (bright, dark) = if a > b { (a, b) } else { (b, a) };
+        (bright + 0.05) / (dark + 0.05)
+    }
+
+    #[test]
+    fn every_ansi16_pair_and_the_light_variant_stay_readable() {
+        // Тёмный фон: все явные цвета палитры дают не меньше 4.5.
+        let dark = Palette::new(Colors::Ansi16);
+        let tones = [
+            Tone::Header,
+            Tone::Green,
+            Tone::Yellow,
+            Tone::Red,
+            Tone::Dim,
+        ];
+        for tone in tones {
+            let style = dark.style(tone);
+            let fg = style.fg.unwrap_or_else(|| panic!("нет цвета у {tone:?}"));
+            let ratio = ansi_contrast(fg, 0);
+            assert!(ratio >= 4.5, "тёмный {tone:?}: {fg:?} {ratio:.2}");
+        }
+        for style in [
+            dark.border(),
+            dark.active_tab(),
+            dark.key(),
+            dark.state(Tone::Red),
+            dark.state(Tone::Green),
+            dark.graph(true, false),
+            dark.graph(true, true),
+            dark.graph(false, false),
+            dark.graph(false, true),
+        ] {
+            let fg = style.fg.unwrap_or(Color::Black);
+            let ratio = ansi_contrast(fg, 0);
+            assert!(ratio >= 4.5, "тёмный {style:?}: {ratio:.2}");
+        }
+        // Светлый фон: второстепенный текст и все явные цвета читаются на белом.
+        let light = Palette::with_light(Colors::Ansi16, true);
+        for (name, style) in [
+            ("dim", light.style(Tone::Dim)),
+            ("header", light.style(Tone::Header)),
+            ("red", light.style(Tone::Red)),
+            ("border", light.border()),
+            ("active", light.active_tab()),
+            ("key", light.key()),
+            ("graph-down-in", light.graph(true, false)),
+            ("graph-down-out", light.graph(true, true)),
+            ("graph-up-in", light.graph(false, false)),
+            ("graph-up-out", light.graph(false, true)),
+        ] {
+            let fg = style.fg.unwrap_or_else(|| panic!("{name}: нет цвета"));
+            let ratio = ansi_contrast(fg, 15);
+            assert!(ratio >= 4.5, "светлый {name}: {fg:?} {ratio:.2}");
+        }
+        assert!(
+            ansi_contrast(Color::Black, 15) >= 4.5,
+            "второстепенный на светлом фоне"
+        );
+        // Выделение в ANSI-16 инвертирует стандартную пару терминала (чёрный/белый).
+        let default_pair = ansi_contrast(Color::Black, 15);
+        assert!(default_pair >= 4.5, "выделение: {default_pair:.2}");
+        for palette in [dark, light] {
+            let selected = palette.selected(Style::new().fg(Color::Green));
+            assert!(selected.add_modifier.contains(Modifier::REVERSED));
+            assert!(selected.fg.is_none() && selected.bg.is_none());
+        }
     }
 
     #[test]

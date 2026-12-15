@@ -96,17 +96,23 @@ fn replace_with(exec: &dyn Executor, old: &Rules, new: &Rules) -> Result<Vec<Str
         || old.route_table != new.route_table
         || old.rule_priority != new.rule_priority;
     // Таблица маршрутов может быть общей с другим инструментом. Если номер не
-    // менялся, новые правила уже используют её, и чистить её нельзя.
-    let flush_table = old.route_table != new.route_table;
+    // менялся, новые правила уже используют её, и трогать чужие маршруты нельзя;
+    // удаляем только свой локальный маршрут, и то при смене таблицы или семьи.
+    let remove_route = old.route_table != new.route_table;
     let mut warnings = Vec::new();
     for family in [Family::V4, Family::V6] {
         let before = family_enabled(old, family);
         let after = family_enabled(new, family);
         if before && (routing_changed || !after) {
-            // Blackhole-правило зависит только от метки. Если она не менялась,
-            // новое правило уже использует то же самое, и снимать его нельзя.
-            let remove_blackhole = !after || old.intercept_mark != new.intercept_mark;
-            if let Err(error) = teardown_routing(exec, old, family, remove_blackhole, flush_table) {
+            // Blackhole-правило зависит от метки и следующего приоритета. Если
+            // и метка, и приоритет не менялись, новое правило уже использует то же
+            // самое, и снимать его нельзя.
+            let remove_blackhole = !after
+                || old.intercept_mark != new.intercept_mark
+                || old.rule_priority != new.rule_priority;
+            if let Err(error) =
+                teardown_routing(exec, old, family, remove_blackhole, remove_route || !after)
+            {
                 warnings.push(format!("{error:#}"));
             }
         }
@@ -179,6 +185,9 @@ impl TableContent {
         let mut chains = Vec::new();
         let mut current: Option<(String, Vec<Vec<String>>)> = None;
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if line.starts_with('#') {
+                continue;
+            }
             if current.is_none() {
                 let mut header = line.split_whitespace();
                 if header.next() == Some("chain")
@@ -210,94 +219,114 @@ impl TableContent {
     }
 }
 
+/// Разбивает правило на токены и приводит к каноническому виду, который
+/// одинаков для текста из [`ruleset`] и вывода `nft list table`: nft опускает
+/// избыточные `meta nfproto ipv4`/`meta l4proto tcp`, сворачивает одиночные
+/// множества и печатает `/32` без префикса, а reject — с типом ICMP.
 fn tokens(line: &str) -> Vec<String> {
-    line.split_whitespace()
-        .map(|token| token.trim_end_matches(';').to_owned())
-        .collect()
+    let raw: Vec<String> = line
+        .split_whitespace()
+        .map(|token| token.trim_end_matches([';', ',']).to_owned())
+        .collect();
+    canonical_rule(&raw)
 }
 
-/// Совпадает ли содержимое таблицы с тем, что ставит [`install`]. Проверяются
-/// ключевые цепочки и правила, без которых перехват, kill switch или запрет
-/// пересылки не работают.
+fn canonical_rule(tokens: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        let rest = &tokens[index..];
+        if rest[0] == "reject" {
+            out.push("reject".to_owned());
+            break;
+        }
+        if rest.len() >= 4
+            && rest[0] == "meta"
+            && rest[1] == "nfproto"
+            && rest[2] == "ipv6"
+            && rest[3] == "reject"
+        {
+            out.push("reject".to_owned());
+            break;
+        }
+        if rest.len() >= 5
+            && rest[0] == "meta"
+            && rest[1] == "nfproto"
+            && rest[2] == "ipv4"
+            && rest[3] == "ip"
+            && (rest[4] == "saddr" || rest[4] == "daddr")
+        {
+            index += 3;
+            continue;
+        }
+        if rest.len() >= 4
+            && rest[0] == "meta"
+            && rest[1] == "l4proto"
+            && (rest[2] == "tcp" || rest[2] == "udp")
+        {
+            let proto = rest[2].clone();
+            if rest[3] == proto {
+                index += 3;
+                continue;
+            }
+            if rest.len() >= 5 && rest[3] == "th" && rest[4] == "dport" {
+                out.push(proto);
+                out.push("dport".to_owned());
+                index += 5;
+                continue;
+            }
+        }
+        out.push(rest[0].clone());
+        index += 1;
+    }
+    normalize_tokens(out)
+}
+
+fn normalize_tokens(tokens: Vec<String>) -> Vec<String> {
+    let stripped: Vec<String> = tokens
+        .into_iter()
+        .map(|token| match token.rsplit_once('/') {
+            Some((address, "32")) if address.parse::<std::net::Ipv4Addr>().is_ok() => {
+                address.to_owned()
+            }
+            Some((address, "128")) if address.parse::<std::net::Ipv6Addr>().is_ok() => {
+                address.to_owned()
+            }
+            _ => token,
+        })
+        .collect();
+    let mut out = Vec::with_capacity(stripped.len());
+    let mut index = 0;
+    while index < stripped.len() {
+        if stripped[index] == "{" && index + 2 < stripped.len() && stripped[index + 2] == "}" {
+            out.push(stripped[index + 1].clone());
+            index += 3;
+        } else {
+            out.push(stripped[index].clone());
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Совпадает ли содержимое таблицы с тем, что ставит [`install`]. Сравниваются
+/// цепочки целиком и в том же порядке правил: выпавшее или переставленное
+/// ключевое правило (own mark, финальный mark tcp/udp, guard accept/drop/reject,
+/// подсети и финальные tproxy/return локальной сети) считается пропажей правил.
 fn table_matches(text: &str, rules: &Rules) -> bool {
-    let table = TableContent::parse(text);
-    let Some(output) = table.chain("output") else {
+    let Ok(expected_text) = ruleset(rules) else {
         return false;
     };
-    if !chain_has(
-        output,
-        &["type", "route", "hook", "output", "priority", "mangle"],
-    ) || !has_mark(output, rules.intercept_mark)
-        || !has_ct_mark_not(output, rules.intercept_mark)
-    {
+    let expected = TableContent::parse(&expected_text);
+    let actual = TableContent::parse(text);
+    if !owner_matches(&actual) || actual.chains.len() != expected.chains.len() {
         return false;
     }
-    let Some(prerouting) = table.chain("prerouting") else {
-        return false;
-    };
-    let port = format!(":{}", rules.tproxy_port);
-    if !chain_has(
-        prerouting,
-        &["type", "filter", "hook", "prerouting", "priority", "mangle"],
-    ) || !chain_has(prerouting, &["tproxy", "ip", "to", port.as_str()])
-        || (rules.intercept_ipv6 && !chain_has(prerouting, &["tproxy", "ip6", "to", port.as_str()]))
-    {
-        return false;
-    }
-    let guard = table.chain("guard");
-    if guard.is_some() != (rules.kill_switch || !rules.intercept_ipv6) {
-        return false;
-    }
-    if let Some(guard) = guard
-        && !guard_matches(guard, rules)
-    {
-        return false;
-    }
-    input_matches(&table, rules)
-        && forward_matches(&table, rules)
-        && lan_matches(&table, rules)
-        && owner_matches(&table)
-}
-
-/// Порт xray закрыт снаружи всегда, даже без локальной сети: пропускаются только
-/// пакеты с меткой перехвата (их отдал TPROXY) и подключения с loopback.
-fn input_matches(table: &TableContent, rules: &Rules) -> bool {
-    let Some(chain) = table.chain("input") else {
-        return false;
-    };
-    let port = rules.tproxy_port.to_string();
-    chain_has(
-        chain,
-        &["type", "filter", "hook", "input", "priority", "filter"],
-    ) && chain_has(chain, &["iifname", "!=", "\"lo\""])
-        && has_mark_not(chain, rules.intercept_mark)
-        && chain_has(chain, &["th", "dport", port.as_str(), "drop"])
-}
-
-/// Есть ли правило `meta mark != <mark>`: nft печатает метку с ведущими нулями,
-/// поэтому сравнивается число, а не строка.
-fn has_mark_not(chain: &[Vec<String>], mark: u32) -> bool {
-    chain.iter().any(|tokens| {
-        tokens.windows(4).any(|window| {
-            window[0] == "meta"
-                && window[1] == "mark"
-                && window[2] == "!="
-                && parse_mark(&window[3]) == Some(mark)
-        })
-    })
-}
-
-/// Есть ли правило `ct mark != <mark> drop`: именно оно закрывает соединения без
-/// метки после сброса conntrack.
-fn has_ct_mark_not(chain: &[Vec<String>], mark: u32) -> bool {
-    chain.iter().any(|tokens| {
-        tokens.windows(5).any(|window| {
-            window[0] == "ct"
-                && window[1] == "mark"
-                && window[2] == "!="
-                && parse_mark(&window[3]) == Some(mark)
-                && window[4] == "drop"
-        })
+    expected.chains.iter().all(|(name, want)| {
+        let Some(got) = actual.chain(name) else {
+            return false;
+        };
+        name == "owner" || rules_equal(got, want)
     })
 }
 
@@ -309,96 +338,28 @@ fn owner_matches(table: &TableContent) -> bool {
         .is_some_and(|chain| chain_has(chain, &["comment", "\"raycat-owner\""]))
 }
 
-fn guard_matches(chain: &[Vec<String>], rules: &Rules) -> bool {
-    let Some(last) = chain.last() else {
-        return false;
-    };
-    chain_has(
-        chain,
-        &["type", "filter", "hook", "output", "priority", "filter"],
-    ) && has_mark(chain, rules.intercept_mark)
-        && (last.first().is_some_and(|token| token == "reject")
-            || contains_run(last, &["meta", "nfproto", "ipv6", "reject"]))
-        // Старые правила выпускали не-SYN без метки; такие надо заменить.
-        && chain_has(
-            chain,
-            &[
-                "tcp", "flags", "&", "(fin", "|", "syn", "|", "rst", "|", "ack)", "!=", "syn",
-                "drop",
-            ],
-        )
+fn rules_equal(actual: &[Vec<String>], expected: &[Vec<String>]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(got, want)| rule_equal(got, want))
 }
 
-/// Пересылка: при kill switch обязательна цепочка `forward` с ответами на
-/// входящие соединения, приватными назначениями и завершающим `drop`. С
-/// локальной сетью без kill switch она обязана завершаться отбрасыванием IPv6
-/// устройств. Без того и другого `forward` быть не должно.
-fn forward_matches(table: &TableContent, rules: &Rules) -> bool {
-    let Some(chain) = table.chain("forward") else {
-        return !rules.kill_switch && rules.lan.is_none();
-    };
-    if !chain_has(
-        chain,
-        &["type", "filter", "hook", "forward", "priority", "filter"],
-    ) || !chain_has(chain, &["ct", "direction", "reply", "return"])
-        || !returns_to(chain, "ip")
-        || !returns_to(chain, "ip6")
-    {
-        return false;
-    }
-    if rules.kill_switch {
-        return ends_with_drop(chain);
-    }
-    let Some(lan) = &rules.lan else {
-        return false;
-    };
-    let interface = format!("\"{}\"", lan.interface);
-    chain.last().is_some_and(|tokens| {
-        contains_run(
-            tokens,
-            &[
-                "iifname",
-                interface.as_str(),
-                "meta",
-                "nfproto",
-                "ipv6",
-                "drop",
-            ],
-        )
-    })
+fn rule_equal(actual: &[String], expected: &[String]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(got, want)| token_equal(got, want))
 }
 
-/// Есть ли правило вида `ip daddr … return` или `ip6 daddr … return`.
-fn returns_to(chain: &[Vec<String>], family: &str) -> bool {
-    chain.iter().any(|tokens| {
-        tokens.first().is_some_and(|token| token.as_str() == family)
-            && tokens.get(1).is_some_and(|token| token.as_str() == "daddr")
-            && tokens
-                .last()
-                .is_some_and(|token| token.as_str() == "return")
-    })
-}
-
-fn ends_with_drop(chain: &[Vec<String>]) -> bool {
-    chain
-        .last()
-        .is_some_and(|tokens| tokens.len() == 1 && tokens[0].as_str() == "drop")
-}
-
-fn lan_matches(table: &TableContent, rules: &Rules) -> bool {
-    let Some(lan) = &rules.lan else {
-        return true;
-    };
-    let Some(prerouting) = table.chain("prerouting") else {
-        return false;
-    };
-    let interface = format!("\"{}\"", lan.interface);
-    let port = format!(":{}", rules.tproxy_port);
-    // `nft list` убирает `meta nfproto ipv4` перед `ip saddr`, поэтому проверяем
-    // интерфейс и источник отдельно, а не одной последовательностью.
-    chain_has(prerouting, &["iifname", interface.as_str()])
-        && chain_has(prerouting, &["ip", "saddr"])
-        && chain_has(prerouting, &["tproxy", "ip", "to", port.as_str()])
+/// nft печатает метки шестнадцатеричными с ведущими нулями; сравнение идёт по числу.
+fn token_equal(actual: &str, expected: &str) -> bool {
+    actual == expected
+        || ((actual.starts_with("0x") || expected.starts_with("0x"))
+            && parse_mark(actual).is_some()
+            && parse_mark(actual) == parse_mark(expected))
 }
 
 /// Есть ли в цепочке строка с заданной последовательностью токенов.
@@ -419,23 +380,6 @@ fn contains_run(tokens: &[String], needle: &[&str]) -> bool {
     })
 }
 
-/// Есть ли в цепочке правило `meta mark <mark>` или `meta mark set <mark>`.
-fn has_mark(chain: &[Vec<String>], mark: u32) -> bool {
-    chain.iter().any(|tokens| {
-        tokens.iter().enumerate().any(|(index, token)| {
-            token == "meta"
-                && tokens.get(index + 1).is_some_and(|next| next == "mark")
-                && match tokens.get(index + 2) {
-                    Some(value) if value == "set" => tokens
-                        .get(index + 3)
-                        .is_some_and(|value| parse_mark(value) == Some(mark)),
-                    Some(value) => parse_mark(value) == Some(mark),
-                    None => false,
-                }
-        })
-    })
-}
-
 /// nft печатает метки шестнадцатеричными с ведущими нулями; сравнение идёт по числу.
 fn parse_mark(token: &str) -> Option<u32> {
     let value = token.split('/').next()?;
@@ -447,25 +391,38 @@ fn parse_mark(token: &str) -> Option<u32> {
 
 fn install_with(exec: &dyn Executor, rules: &Rules) -> Result<()> {
     let text = ruleset(rules)?;
-    setup_routing(exec, rules, Family::V4)?;
-    if rules.intercept_ipv6 {
-        setup_routing(exec, rules, Family::V6)?;
-    }
-    let output = exec.run("nft", &["-f", "-"], Some(&text))?;
-    if !output.success {
-        bail!("nft не принял правила: {}", output.stderr);
+    ensure_owned(exec)?;
+    let mut undo_v4 = RoutingUndo::default();
+    let mut undo_v6 = RoutingUndo::default();
+    let result = (|| {
+        setup_routing(exec, rules, Family::V4, &mut undo_v4)?;
+        if rules.intercept_ipv6 {
+            setup_routing(exec, rules, Family::V6, &mut undo_v6)?;
+        }
+        let output = exec.run("nft", &["-f", "-"], Some(&text))?;
+        if !output.success {
+            bail!("nft не принял правила: {}", output.stderr);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        rollback_routing(exec, rules, Family::V4, &undo_v4);
+        rollback_routing(exec, rules, Family::V6, &undo_v6);
+        return Err(error);
     }
     Ok(())
 }
 
 fn remove_with(exec: &dyn Executor, rules: &Rules) -> Result<()> {
     ensure_owned(exec)?;
-    let mut problems = Vec::new();
     match exec.run("nft", &["-f", "-"], Some(&removal())) {
         Ok(output) if output.success => {}
-        Ok(output) => problems.push(format!("nft: {}", output.stderr)),
-        Err(error) => problems.push(format!("{error:#}")),
+        Ok(output) => bail!("не удалось снять правила перехвата: nft: {}", output.stderr),
+        Err(error) => bail!("не удалось снять правила перехвата: {error:#}"),
     }
+    // Пока таблица nftables не снята, маршрутизацию не трогаем: иначе
+    // перехват или kill switch остались бы без защиты (fail-closed).
+    let mut problems = Vec::new();
     for family in [Family::V4, Family::V6] {
         if let Err(error) = teardown_routing(exec, rules, family, true, true) {
             problems.push(format!("{error:#}"));
@@ -496,7 +453,7 @@ impl Routing {
             mark: format!("{:#x}", rules.intercept_mark),
             table: rules.route_table.to_string(),
             priority: rules.rule_priority.to_string(),
-            blackhole: DEFAULT_BLACKHOLE_PRIORITY.to_string(),
+            blackhole: rules.blackhole_priority().to_string(),
         }
     }
 
@@ -601,8 +558,44 @@ fn ip(exec: &dyn Executor, args: &[&str]) -> Result<Output> {
     Ok(output)
 }
 
-fn setup_routing(exec: &dyn Executor, rules: &Rules, family: Family) -> Result<()> {
+/// Что именно добавил [`setup_routing`]: при ошибке загрузки правил откатываем
+/// только это, не трогая прежнюю маршрутизацию и чужие маршруты в таблице.
+#[derive(Default)]
+struct RoutingUndo {
+    route: bool,
+    lookup: bool,
+    blackhole: bool,
+}
+
+/// Есть ли в таблице наш маршрут `local default dev lo`. Чужой маршрут с тем же
+/// номером таблицы не считается нашим и при откате не удаляется.
+fn route_present(exec: &dyn Executor, routing: &Routing) -> Result<bool> {
+    let listing = exec.run(
+        "ip",
+        &[routing.flag, "route", "show", "table", &routing.table],
+        None,
+    )?;
+    // Отсутствующая таблица для `ip route show` — ошибка, но не повод падать:
+    // маршрут создаст `route replace` ниже, а реальные ошибки всплывут там.
+    if !listing.success {
+        return Ok(false);
+    }
+    Ok(listing.stdout.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .windows(4)
+            .any(|window| window == ["local", "default", "dev", "lo"])
+    }))
+}
+
+fn setup_routing(
+    exec: &dyn Executor,
+    rules: &Rules,
+    family: Family,
+    undo: &mut RoutingUndo,
+) -> Result<()> {
     let routing = Routing::new(rules, family);
+    let had_route = route_present(exec, &routing)?;
     ip(
         exec,
         &[
@@ -617,59 +610,100 @@ fn setup_routing(exec: &dyn Executor, rules: &Rules, family: Family) -> Result<(
             &routing.table,
         ],
     )?;
+    if !had_route {
+        undo.route = true;
+    }
     let listing = ip(exec, &[routing.flag, "rule", "show"])?;
-    ensure_rule(
+    if ensure_rule(
         exec,
         routing.count(&listing.stdout),
         &routing.rule_args("add"),
         &routing.rule_args("del"),
-    )?;
-    ensure_rule(
+    )? {
+        undo.lookup = true;
+    }
+    if ensure_rule(
         exec,
         routing.blackhole_count(&listing.stdout),
         &routing.blackhole_args("add"),
         &routing.blackhole_args("del"),
-    )
+    )? {
+        undo.blackhole = true;
+    }
+    Ok(())
 }
 
 /// Оставляет одно правило: добавляет недостающее или убирает лишние копии.
-fn ensure_rule(exec: &dyn Executor, copies: usize, add: &[&str], delete: &[&str]) -> Result<()> {
+/// Возвращает `true`, если правило было добавлено.
+fn ensure_rule(exec: &dyn Executor, copies: usize, add: &[&str], delete: &[&str]) -> Result<bool> {
     match copies {
         0 => {
             ip(exec, add)?;
+            Ok(true)
         }
-        1 => {}
+        1 => Ok(false),
         copies => {
             for _ in 1..copies {
                 ip(exec, delete)?;
             }
+            Ok(false)
         }
     }
+}
+
+fn delete_own_route(exec: &dyn Executor, routing: &Routing) -> Result<()> {
+    exec.run(
+        "ip",
+        &[
+            routing.flag,
+            "route",
+            "del",
+            "local",
+            "default",
+            "dev",
+            "lo",
+            "table",
+            &routing.table,
+        ],
+        None,
+    )?;
     Ok(())
+}
+
+/// Убирает добавленную [`setup_routing`] маршрутизацию, если загрузка nftables
+/// не удалась. Ошибки отката не заслоняют исходную ошибку: они игнорируются.
+fn rollback_routing(exec: &dyn Executor, rules: &Rules, family: Family, undo: &RoutingUndo) {
+    let routing = Routing::new(rules, family);
+    if undo.lookup {
+        let _ = exec.run("ip", &routing.rule_args("del"), None);
+    }
+    if undo.blackhole {
+        let _ = exec.run("ip", &routing.blackhole_args("del"), None);
+    }
+    if undo.route {
+        let _ = delete_own_route(exec, &routing);
+    }
 }
 
 /// Ошибки `ip` здесь игнорируются: команды падают, когда снимать уже нечего, а
 /// для IPv6 — и когда его нет в ядре. Правило перехвата снимается первым: пока
 /// blackhole на месте, помеченный пакет отбрасывается, а не уходит напрямую.
 /// `remove_blackhole` выключается, когда запасное правило общее с новыми.
+/// Маршрут удаляется только свой: таблица может быть общей с другим инструментом.
 fn teardown_routing(
     exec: &dyn Executor,
     rules: &Rules,
     family: Family,
     remove_blackhole: bool,
-    flush_table: bool,
+    remove_route: bool,
 ) -> Result<()> {
     let routing = Routing::new(rules, family);
     delete_rule_copies(exec, &routing.rule_args("del"))?;
     if remove_blackhole {
         delete_rule_copies(exec, &routing.blackhole_args("del"))?;
     }
-    if flush_table {
-        exec.run(
-            "ip",
-            &[routing.flag, "route", "flush", "table", &routing.table],
-            None,
-        )?;
+    if remove_route {
+        delete_own_route(exec, &routing)?;
     }
     Ok(())
 }
@@ -692,16 +726,29 @@ fn ensure_owned(exec: &dyn Executor) -> Result<()> {
     Ok(())
 }
 
-/// Таблица до появления маркера или после ручной очистки: только цепочки raycat.
-/// Это позволяет cleanup после аварии, но не даёт удалить чужую таблицу с тем же
-/// именем, у которой есть свои цепочки.
+/// Таблица до появления маркера или после ручной очистки: только цепочки raycat
+/// с узнаваемыми base-цепочками output/prerouting и tproxy. Это позволяет cleanup
+/// после аварии, но не считает чужую таблицу с одной `output` своей.
 fn legacy_raycat(table: &TableContent) -> bool {
     const OWN: [&str; 6] = ["output", "prerouting", "input", "forward", "guard", "owner"];
+    let (Some(output), Some(prerouting)) = (table.chain("output"), table.chain("prerouting"))
+    else {
+        return false;
+    };
     !table.chains.is_empty()
         && table
             .chains
             .iter()
             .all(|(name, _)| OWN.contains(&name.as_str()))
+        && chain_has(
+            output,
+            &["type", "route", "hook", "output", "priority", "mangle"],
+        )
+        && chain_has(
+            prerouting,
+            &["type", "filter", "hook", "prerouting", "priority", "mangle"],
+        )
+        && chain_has(prerouting, &["tproxy"])
 }
 
 fn delete_rule_copies(exec: &dyn Executor, args: &[&str]) -> Result<()> {
@@ -716,6 +763,7 @@ fn delete_rule_copies(exec: &dyn Executor, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::fmt::Write as _;
 
     use super::*;
 
@@ -769,8 +817,8 @@ mod tests {
     }
 
     const DEFAULT_RULES: &str = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n32767:\tfrom all lookup default\n";
-    const OURS: &str = "7263:\tfrom all fwmark 0x52540000 lookup 7263\n";
-    const BLACKHOLE: &str = "32765:\tfrom all fwmark 0x52540000 blackhole\n";
+    const OURS: &str = "5100:\tfrom all fwmark 0x52540000 lookup 7263\n";
+    const BLACKHOLE: &str = "5101:\tfrom all fwmark 0x52540000 blackhole\n";
 
     fn listing(ours: usize) -> String {
         format!(
@@ -783,47 +831,77 @@ mod tests {
         format!("{}{BLACKHOLE}", listing(1))
     }
 
+    const V4_SET: &str = "{ 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }";
+    const V6_SET: &str = "{ fc00::/7, fe80::/10, ff00::/8 }";
+
     /// Вывод `nft list table` для установленных правил: без IPv6 цепочка guard
     /// завершается запретом IPv6, с IPv6 её нет, а в prerouting есть tproxy ip6.
     fn table(ipv6: bool) -> String {
-        let mut text = String::from(
-            "table inet raycat {\n\
-             \tchain output {\n\
+        let v4_only = if ipv6 { "" } else { "meta nfproto ipv4 " };
+        let syn = if ipv6 {
+            "tcp flags & (fin | syn | rst | ack) == syn".to_owned()
+        } else {
+            "meta nfproto ipv4 tcp flags & (fin | syn | rst | ack) == syn".to_owned()
+        };
+        let mut text = format!(
+            "table inet raycat {{\n\
+             \tchain output {{\n\
              \t\ttype route hook output priority mangle; policy accept;\n\
-             \t\tmeta l4proto tcp ct mark != 0x52540000 drop\n\
-             \t\tmeta mark set 0x52540000\n\
-             \t}\n\
-             \tchain prerouting {\n\
+             \t\tmeta mark 0x52430000 return\n\
+             \t\toifname \"lo\" return\n\
+             \t\tct direction reply return\n\
+             \t\t{v4_only}meta l4proto {{ tcp, udp }} th dport 53 meta mark set 0x52540000 return\n"
+        );
+        if !ipv6 {
+            text.push_str("\t\tmeta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop\n");
+        }
+        let _ = write!(
+            text,
+            "\t\tip daddr {V4_SET} return\n\
+             \t\tip6 daddr {V6_SET} return\n\
+             \t\t{syn} ct mark set 0x52540000\n\
+             \t\t{v4_only}meta l4proto tcp ct mark != 0x52540000 drop\n\
+             \t\t{v4_only}meta l4proto {{ tcp, udp }} meta mark set 0x52540000\n\
+             \t}}\n\
+             \tchain prerouting {{\n\
              \t\ttype filter hook prerouting priority mangle; policy accept;\n\
-             \t\tmeta nfproto ipv4 meta l4proto tcp meta mark 0x52540000 tproxy ip to :12345 accept\n",
+             \t\tmeta nfproto ipv4 meta l4proto tcp meta mark 0x52540000 tproxy ip to :12345 accept\n\
+             \t\tmeta nfproto ipv4 meta l4proto udp meta mark 0x52540000 tproxy ip to :12345 accept\n"
         );
         if ipv6 {
             text.push_str(
                 "\t\tmeta nfproto ipv6 meta l4proto tcp meta mark 0x52540000 \
+                 tproxy ip6 to :12345 accept\n\
+                 \t\tmeta nfproto ipv6 meta l4proto udp meta mark 0x52540000 \
                  tproxy ip6 to :12345 accept\n",
             );
         }
-        text.push_str("\t}\n");
         text.push_str(
-            "\tchain input {\n\
+            "\t}\n\
+             \tchain input {\n\
              \t\ttype filter hook input priority filter; policy accept;\n\
              \t\tiifname != \"lo\" meta mark != 0x52540000 meta l4proto { tcp, udp } th dport 12345 drop\n\
              \t}\n",
         );
         if !ipv6 {
-            text.push_str(
-                "\tchain guard {\n\
+            let _ = write!(
+                text,
+                "\tchain guard {{\n\
                  \t\ttype filter hook output priority filter; policy accept;\n\
+                 \t\toifname \"lo\" accept\n\
                  \t\tmeta mark 0x52430000 accept\n\
                  \t\tmeta mark 0x52540000 accept\n\
+                 \t\tct direction reply accept\n\
+                 \t\tip daddr {V4_SET} accept\n\
+                 \t\tip6 daddr {V6_SET} accept\n\
                  \t\ttcp flags & (fin | syn | rst | ack) != syn drop\n\
                  \t\treject with icmpv6 port-unreachable\n\
-                 \t}\n",
+                 \t}}\n"
             );
         }
         text.push_str(
             "\tchain owner {\n\
-             \t\tcounter comment \"raycat-owner\"\n\
+             \t\tcounter packets 0 bytes 0 comment \"raycat-owner\"\n\
              \t}\n",
         );
         text.push_str("}\n");
@@ -844,10 +922,12 @@ mod tests {
         assert_eq!(
             fake.calls(),
             [
+                "nft list table inet raycat",
+                "ip -4 route show table 7263",
                 "ip -4 route replace local default dev lo table 7263",
                 "ip -4 rule show",
-                "ip -4 rule add fwmark 0x52540000 lookup 7263 priority 7263",
-                "ip -4 rule add fwmark 0x52540000 blackhole priority 32765",
+                "ip -4 rule add fwmark 0x52540000 lookup 7263 priority 5100",
+                "ip -4 rule add fwmark 0x52540000 blackhole priority 5101",
                 "nft -f -",
             ]
         );
@@ -899,22 +979,22 @@ mod tests {
     fn foreign_rules_are_not_counted() {
         let rules = Rules::default();
         let routing = Routing::new(&rules, Family::V4);
-        let foreign = "7263:\tfrom all fwmark 0x1 lookup 7263\n\
+        let foreign = "5100:\tfrom all fwmark 0x1 lookup 7263\n\
                        100:\tfrom all fwmark 0x52540000 lookup 7263\n\
-                       7263:\tfrom all fwmark 0x52540000 lookup 254\n\
-                       7263:\tfrom all lookup 7263\n";
+                       5100:\tfrom all fwmark 0x52540000 lookup 254\n\
+                       5100:\tfrom all lookup 7263\n";
         assert_eq!(routing.count(foreign), 0);
         assert_eq!(
-            routing.count("7263:\tfrom all fwmark 0x52540000/0xffffffff lookup 7263\n"),
+            routing.count("5100:\tfrom all fwmark 0x52540000/0xffffffff lookup 7263\n"),
             1
         );
         assert_eq!(routing.blackhole_count(BLACKHOLE), 1);
         assert_eq!(
-            routing.blackhole_count("32765:\tfrom all fwmark 0x52540000 lookup 7263\n"),
+            routing.blackhole_count("5101:\tfrom all fwmark 0x52540000 lookup 7263\n"),
             0
         );
         assert_eq!(
-            routing.blackhole_count("32765:\tfrom all fwmark 0x1 blackhole\n"),
+            routing.blackhole_count("5101:\tfrom all fwmark 0x1 blackhole\n"),
             0
         );
         assert_eq!(
@@ -939,10 +1019,10 @@ mod tests {
         assert!(calls.contains(&"ip -6 route replace local default dev lo table 7263".to_owned()));
         assert!(
             calls
-                .contains(&"ip -6 rule add fwmark 0x52540000 lookup 7263 priority 7263".to_owned())
+                .contains(&"ip -6 rule add fwmark 0x52540000 lookup 7263 priority 5100".to_owned())
         );
         assert!(
-            calls.contains(&"ip -6 rule add fwmark 0x52540000 blackhole priority 32765".to_owned())
+            calls.contains(&"ip -6 rule add fwmark 0x52540000 blackhole priority 5101".to_owned())
         );
         assert_eq!(calls.last().unwrap(), "nft -f -");
     }
@@ -963,14 +1043,14 @@ mod tests {
         );
         assert!(
             fake.calls()
-                .contains(&"ip -4 rule add fwmark 0x10000002 blackhole priority 32765".to_owned())
+                .contains(&"ip -4 rule add fwmark 0x10000002 blackhole priority 100".to_owned())
         );
     }
 
     #[test]
     fn failures_carry_the_command_output() {
         let fake = Fake::new(|line| {
-            if line.starts_with("nft") {
+            if line == "nft -f -" {
                 failed("Error: unsupported chain type")
             } else {
                 ok("")
@@ -995,19 +1075,18 @@ mod tests {
         assert!(error.contains("ip -4 route replace"), "{error}");
         assert!(error.contains("Operation not permitted"), "{error}");
         assert!(
-            !fake.calls().iter().any(|call| call.starts_with("nft")),
+            !fake.calls().contains(&"nft -f -".to_owned()),
             "правила без маршрутизации не ставятся"
         );
     }
 
     #[test]
     fn a_failed_replacement_keeps_the_old_routes() {
-        let fake = Fake::new(|line| {
-            if line.starts_with("nft") {
-                failed("syntax error")
-            } else {
-                ok(DEFAULT_RULES)
-            }
+        let fake = Fake::new(|line| match line {
+            "nft -f -" => failed("syntax error"),
+            "ip -4 route show table 7263" => ok("local default dev lo scope host \n"),
+            "ip -4 rule show" => ok(&installed_listing()),
+            _ => ok(""),
         });
         let old = Rules::default();
         let new = Rules {
@@ -1019,8 +1098,62 @@ mod tests {
         assert!(
             !calls
                 .iter()
-                .any(|call| call.contains(" del ") || call.contains("flush")),
-            "{calls:?}"
+                .any(|call| call.contains("route del") || call.contains("flush")),
+            "старый маршрут откат не трогает: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains("0x52540000") && call.contains("rule del")),
+            "старые правила откат не трогает: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.contains("0x52540001") && call.contains("rule del")),
+            "новые правила снимаются при откате: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_nft_load_rolls_back_new_routing() {
+        let fake = Fake::new(|line| match line {
+            "nft -f -" => failed("syntax error"),
+            "ip -4 rule show" => ok(DEFAULT_RULES),
+            _ => ok(""),
+        });
+        let error = install_with(&fake, &Rules::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("syntax error"), "{error}");
+        let calls = fake.calls();
+        let nft = calls.iter().position(|call| call == "nft -f -").unwrap();
+        assert_eq!(
+            &calls[nft + 1..],
+            [
+                "ip -4 rule del fwmark 0x52540000 lookup 7263 priority 5100",
+                "ip -4 rule del fwmark 0x52540000 blackhole priority 5101",
+                "ip -4 route del local default dev lo table 7263",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_install_keeps_preexisting_routing() {
+        let fake = Fake::new(|line| match line {
+            "nft -f -" => failed("syntax error"),
+            "ip -4 route show table 7263" => ok("local default dev lo scope host \n"),
+            "ip -4 rule show" => ok(&installed_listing()),
+            _ => ok(""),
+        });
+        assert!(install_with(&fake, &Rules::default()).is_err());
+        let calls = fake.calls();
+        assert_eq!(calls.last().map(String::as_str), Some("nft -f -"));
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains("rule del") || call.contains("route del")),
+            "прежняя маршрутизация остаётся: {calls:?}"
         );
     }
 
@@ -1073,7 +1206,7 @@ mod tests {
         let calls = fake.calls();
         assert!(
             calls.iter().any(|call| {
-                call == "ip -4 rule del fwmark 0x52540000 lookup 7263 priority 7263"
+                call == "ip -4 rule del fwmark 0x52540000 lookup 7263 priority 5100"
             }),
             "старое правило перехвата должно сниматься: {calls:?}"
         );
@@ -1086,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_with_the_same_table_does_not_flush_it() {
+    fn a_replacement_with_the_same_table_does_not_touch_its_routes() {
         let fake = Fake::new(|line| {
             if line == "ip -4 rule show" {
                 ok(DEFAULT_RULES)
@@ -1103,13 +1236,15 @@ mod tests {
         replace_with(&fake, &old, &new).unwrap();
         let calls = fake.calls();
         assert!(
-            !calls.iter().any(|call| call.contains("route flush")),
-            "таблица маршрутов общая, чистить её при смене метки нельзя: {calls:?}"
+            !calls
+                .iter()
+                .any(|call| call.contains("route flush") || call.contains("route del")),
+            "таблица маршрутов общая, трогать её при смене метки нельзя: {calls:?}"
         );
     }
 
     #[test]
-    fn a_replacement_with_another_table_flushes_the_old_one() {
+    fn a_replacement_with_another_table_removes_only_the_old_route() {
         let fake = Fake::new(|line| {
             if line == "ip -4 rule show" {
                 ok(DEFAULT_RULES)
@@ -1125,12 +1260,43 @@ mod tests {
         replace_with(&fake, &old, &new).unwrap();
         let calls = fake.calls();
         assert!(
-            calls.contains(&"ip -4 route flush table 7263".to_owned()),
-            "таблица старого номера должна очищаться: {calls:?}"
+            calls.contains(&"ip -4 route del local default dev lo table 7263".to_owned()),
+            "свой маршрут старой таблицы должен удаляться: {calls:?}"
         );
         assert!(
-            !calls.contains(&"ip -4 route flush table 4711".to_owned()),
-            "новую таблицу чистить нельзя: {calls:?}"
+            !calls.iter().any(|call| call.contains("route flush")
+                || call == "ip -4 route del local default dev lo table 4711"),
+            "чужую таблицу и новый маршрут трогать нельзя: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_priority_change_moves_the_blackhole() {
+        let fake = Fake::new(|line| {
+            if line == "ip -4 rule show" {
+                ok(DEFAULT_RULES)
+            } else {
+                ok("")
+            }
+        });
+        let old = Rules::default();
+        let new = Rules {
+            rule_priority: 4711,
+            ..Rules::default()
+        };
+        replace_with(&fake, &old, &new).unwrap();
+        let calls = fake.calls();
+        assert!(
+            calls.iter().any(|call| {
+                call == "ip -4 rule del fwmark 0x52540000 lookup 7263 priority 5100"
+            }),
+            "старое правило перехвата снимается: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| { call == "ip -4 rule del fwmark 0x52540000 blackhole priority 5101" }),
+            "старое blackhole-правило переезжает вместе с приоритетом: {calls:?}"
         );
     }
 
@@ -1154,6 +1320,10 @@ mod tests {
                 .iter()
                 .any(|call| call.starts_with("ip -6 rule del") && call.contains("blackhole")),
             "при выключении IPv6 его blackhole должен сниматься: {calls:?}"
+        );
+        assert!(
+            calls.contains(&"ip -6 route del local default dev lo table 7263".to_owned()),
+            "при выключении IPv6 удаляется только свой маршрут: {calls:?}"
         );
     }
 
@@ -1212,8 +1382,9 @@ mod tests {
             lookup < blackhole,
             "сначала снимается перехват, потом blackhole: {calls:?}"
         );
-        assert!(calls.contains(&"ip -4 route flush table 7263".to_owned()));
-        assert!(calls.contains(&"ip -6 route flush table 7263".to_owned()));
+        assert!(calls.contains(&"ip -4 route del local default dev lo table 7263".to_owned()));
+        assert!(calls.contains(&"ip -6 route del local default dev lo table 7263".to_owned()));
+        assert!(!calls.iter().any(|call| call.contains("route flush")));
     }
 
     fn healthy_with(line: &str, ipv6: bool) -> Output {
@@ -1263,8 +1434,8 @@ mod tests {
     const FORWARD: &str = "\tchain forward {\n\
         \t\ttype filter hook forward priority filter; policy accept;\n\
         \t\tct direction reply return\n\
-        \t\tip daddr { 10.0.0.0/8 } return\n\
-        \t\tip6 daddr { fc00::/7 } return\n\
+        \t\tip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } return\n\
+        \t\tip6 daddr { fc00::/7, fe80::/10, ff00::/8 } return\n\
         \t\tdrop\n\
         \t}\n";
 
@@ -1272,11 +1443,19 @@ mod tests {
     fn lan_table(ipv6: bool) -> String {
         let base = table(ipv6);
         let anchor = "\t\tmeta nfproto ipv4 meta l4proto tcp meta mark 0x52540000 \
+                      tproxy ip to :12345 accept\n\
+                      \t\tmeta nfproto ipv4 meta l4proto udp meta mark 0x52540000 \
                       tproxy ip to :12345 accept\n";
-        // Так эту строку печатает `nft list`: `meta nfproto ipv4` перед `ip saddr`
-        // опускается, и проверка установки должна это выдерживать.
-        let lan = "\t\tiifname \"eth1\" ip saddr { 10.77.0.0/24 } \
-                   fib daddr type { local, broadcast, multicast } return\n";
+        // Так эти строки печатает `nft list`: `meta nfproto ipv4` перед `ip saddr`
+        // опускается, одиночное множество без скобок, а `tcp dport` вместо
+        // `meta l4proto tcp th dport`.
+        let lan = "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 ct direction reply return\n\
+                   \t\tiifname \"eth1\" ip saddr 10.77.0.0/24 tcp dport 53 meta mark set 0x52540000 tproxy ip to :12345 accept\n\
+                   \t\tiifname \"eth1\" ip saddr 10.77.0.0/24 udp dport 53 meta mark set 0x52540000 tproxy ip to :12345 accept\n\
+                   \t\tiifname \"eth1\" ip saddr 10.77.0.0/24 fib daddr type { local, broadcast, multicast } return\n\
+                   \t\tiifname \"eth1\" ip saddr 10.77.0.0/24 ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } return\n\
+                   \t\tiifname \"eth1\" ip saddr 10.77.0.0/24 meta l4proto tcp meta mark set 0x52540000 tproxy ip to :12345 accept\n\
+                   \t\tiifname \"eth1\" ip saddr 10.77.0.0/24 meta l4proto udp meta mark set 0x52540000 tproxy ip to :12345 accept\n";
         base.replacen(anchor, &format!("{anchor}{lan}"), 1)
     }
 
@@ -1305,8 +1484,8 @@ mod tests {
         for broken in [
             FORWARD.replace("\t\tdrop\n", ""),
             FORWARD.replace("\t\tct direction reply return\n", ""),
-            FORWARD.replace("\t\tip daddr { 10.0.0.0/8 } return\n", ""),
-            FORWARD.replace("\t\tip6 daddr { fc00::/7 } return\n", ""),
+            FORWARD.replace(&format!("\t\tip daddr {V4_SET} return\n"), ""),
+            FORWARD.replace(&format!("\t\tip6 daddr {V6_SET} return\n"), ""),
         ] {
             let text = table_with(false, &broken);
             assert!(
@@ -1488,7 +1667,7 @@ mod tests {
     #[test]
     fn a_foreign_table_with_the_same_name_is_not_removed() {
         let foreign = table_with(false, "\tchain foreign {\n\t}\n").replace(
-            "\tchain owner {\n\t\tcounter comment \"raycat-owner\"\n\t}\n",
+            "\tchain owner {\n\t\tcounter packets 0 bytes 0 comment \"raycat-owner\"\n\t}\n",
             "",
         );
         let fake = Fake::new(move |line| {
@@ -1513,7 +1692,7 @@ mod tests {
     #[test]
     fn a_table_from_an_older_raycat_without_the_marker_can_be_removed() {
         let legacy = table(false).replace(
-            "\tchain owner {\n\t\tcounter comment \"raycat-owner\"\n\t}\n",
+            "\tchain owner {\n\t\tcounter packets 0 bytes 0 comment \"raycat-owner\"\n\t}\n",
             "",
         );
         let fake = Fake::new(move |line| {
@@ -1532,7 +1711,7 @@ mod tests {
         let text = table(false);
         assert!(table_matches(&text, &Rules::default()));
         let without_owner = text.replace(
-            "\tchain owner {\n\t\tcounter comment \"raycat-owner\"\n\t}\n",
+            "\tchain owner {\n\t\tcounter packets 0 bytes 0 comment \"raycat-owner\"\n\t}\n",
             "",
         );
         assert!(!table_matches(&without_owner, &Rules::default()));
@@ -1565,7 +1744,137 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Operation not permitted"), "{error}");
-        assert!(fake.calls().iter().any(|call| call.contains("route flush")));
+        assert!(
+            !fake.calls().iter().any(|call| call.starts_with("ip ")),
+            "при не снятой таблице маршрутизацию не трогаем: {:?}",
+            fake.calls()
+        );
+    }
+
+    const FOREIGN_OUTPUT: &str = "table inet raycat {\n\
+        \tchain output {\n\
+        \t\ttype route hook output priority mangle; policy accept;\n\
+        \t}\n\
+        }\n";
+
+    #[test]
+    fn a_foreign_table_with_only_output_is_not_ours() {
+        let fake = Fake::new(|line| {
+            if line == "nft list table inet raycat" {
+                ok(FOREIGN_OUTPUT)
+            } else {
+                ok("")
+            }
+        });
+        let error = remove_with(&fake, &Rules::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("не raycat"), "{error}");
+        assert_eq!(fake.calls(), ["nft list table inet raycat"]);
+    }
+
+    #[test]
+    fn install_and_replace_refuse_a_foreign_table_before_overwriting_it() {
+        let fake = Fake::new(|line| {
+            if line == "nft list table inet raycat" {
+                ok(FOREIGN_OUTPUT)
+            } else {
+                ok("")
+            }
+        });
+        let error = install_with(&fake, &Rules::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("не raycat"), "{error}");
+        assert_eq!(
+            fake.calls(),
+            ["nft list table inet raycat"],
+            "чужую таблицу нельзя перезаписать или тронуть маршрутизацию"
+        );
+
+        let fake = Fake::new(|line| {
+            if line == "nft list table inet raycat" {
+                ok(FOREIGN_OUTPUT)
+            } else {
+                ok("")
+            }
+        });
+        let new = Rules {
+            intercept_mark: 0x5254_0001,
+            ..Rules::default()
+        };
+        let error = replace_with(&fake, &Rules::default(), &new)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("не raycat"), "{error}");
+        assert_eq!(fake.calls(), ["nft list table inet raycat"]);
+    }
+
+    #[test]
+    fn every_key_rule_is_required_in_order() {
+        let rules = Rules::default();
+        let text = table(false);
+        assert!(table_matches(&text, &rules));
+        let key_lines = [
+            "\t\tmeta mark 0x52430000 return\n",
+            "\t\tct direction reply return\n",
+            "\t\tmeta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 meta mark set 0x52540000 return\n",
+            "\t\tmeta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop\n",
+            &format!("\t\tip daddr {V4_SET} return\n"),
+            "\t\tmeta nfproto ipv4 tcp flags & (fin | syn | rst | ack) == syn ct mark set 0x52540000\n",
+            "\t\tmeta nfproto ipv4 meta l4proto tcp ct mark != 0x52540000 drop\n",
+            "\t\tmeta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 0x52540000\n",
+            "\t\tmeta nfproto ipv4 meta l4proto tcp meta mark 0x52540000 tproxy ip to :12345 accept\n",
+            "\t\tmeta nfproto ipv4 meta l4proto udp meta mark 0x52540000 tproxy ip to :12345 accept\n",
+            "\t\tiifname != \"lo\" meta mark != 0x52540000 meta l4proto { tcp, udp } th dport 12345 drop\n",
+            "\t\tmeta mark 0x52430000 accept\n",
+            "\t\tmeta mark 0x52540000 accept\n",
+            "\t\tct direction reply accept\n",
+            &format!("\t\tip daddr {V4_SET} accept\n"),
+            &format!("\t\tip6 daddr {V6_SET} accept\n"),
+            "\t\ttcp flags & (fin | syn | rst | ack) != syn drop\n",
+            "\t\treject with icmpv6 port-unreachable\n",
+        ];
+        for line in key_lines {
+            let broken = text.replacen(line, "", 1);
+            assert_ne!(broken, text, "строка не найдена: {line:?}");
+            assert!(!table_matches(&broken, &rules), "пропущена строка {line:?}");
+        }
+        let swapped = text.replacen(
+            "\t\tmeta mark 0x52430000 return\n\t\toifname \"lo\" return\n",
+            "\t\toifname \"lo\" return\n\t\tmeta mark 0x52430000 return\n",
+            1,
+        );
+        assert_ne!(swapped, text);
+        assert!(!table_matches(&swapped, &rules), "порядок правил важен");
+    }
+
+    #[test]
+    fn every_lan_key_rule_is_required() {
+        let rules = lan_rules();
+        let lan_drop = FORWARD.replace(
+            "\t\tdrop\n",
+            "\t\tiifname \"eth1\" meta nfproto ipv6 drop\n",
+        );
+        let text = table_with_lan(false, &lan_drop);
+        assert!(table_matches(&text, &rules));
+        let key_lines = [
+            "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 ct direction reply return\n",
+            "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 tcp dport 53 meta mark set 0x52540000 tproxy ip to :12345 accept\n",
+            "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 udp dport 53 meta mark set 0x52540000 tproxy ip to :12345 accept\n",
+            "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 fib daddr type { local, broadcast, multicast } return\n",
+            "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } return\n",
+            "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 meta l4proto tcp meta mark set 0x52540000 tproxy ip to :12345 accept\n",
+            "\t\tiifname \"eth1\" ip saddr 10.77.0.0/24 meta l4proto udp meta mark set 0x52540000 tproxy ip to :12345 accept\n",
+            "\t\tiifname \"eth1\" meta nfproto ipv6 drop\n",
+        ];
+        for line in key_lines {
+            let broken = text.replacen(line, "", 1);
+            assert_ne!(broken, text, "строка не найдена: {line:?}");
+            assert!(!table_matches(&broken, &rules), "пропущена строка {line:?}");
+        }
+        let wrong_subnet = text.replace("10.77.0.0/24", "10.78.0.0/24");
+        assert!(!table_matches(&wrong_subnet, &rules));
     }
     #[test]
     fn one_operation_deadline_covers_every_command() {

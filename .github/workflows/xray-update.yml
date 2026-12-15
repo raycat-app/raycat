@@ -44,15 +44,14 @@ jobs:
     timeout-minutes: 30
     permissions:
       checks: read
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
       statuses: read
     outputs:
       version: ${{ steps.target.outputs.version }}
       pr: ${{ steps.pr.outputs.number }}
     env:
       REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ github.token }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +60,7 @@ jobs:
       - name: Новая версия
         id: target
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -99,6 +99,7 @@ jobs:
       - name: .github/versions.toml
         if: ${{ steps.target.outputs.version != '' }}
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.target.outputs.version }}
         run: |
           commit=$(gh api "repos/XTLS/Xray-core/commits/v$VERSION" --jq .sha)
@@ -106,6 +107,7 @@ jobs:
       - name: Описание
         if: ${{ steps.target.outputs.version != '' }}
         env:
+          GH_TOKEN: ${{ github.token }}
           OLD: ${{ steps.target.outputs.current }}
           NEW: ${{ steps.target.outputs.version }}
         run: |
@@ -141,7 +143,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       # Ветку и PR бот делает токеном приложения: в отличие от событий GITHUB_TOKEN, его события
-      # запускают обычные проверки PR. Токен создаётся прямо перед коммитом; слияния нет.
+      # запускают обычные проверки PR. Токен создаётся после сборки и передаётся только шагам
+      # записи; слияния нет.
       - id: app
         if: ${{ steps.target.outputs.version != '' && !inputs.dry_run }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -193,6 +196,7 @@ jobs:
       - name: Устаревшие PR
         if: ${{ steps.target.outputs.version != '' && !inputs.dry_run }}
         env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           VERSION: ${{ steps.target.outputs.version }}
         run: |
           gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName > "$RUNNER_TEMP/open.json"

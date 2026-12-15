@@ -249,7 +249,7 @@ grep -qi '^x-hwid: ' "$work/panel-requests.log" || fail "панель не по�
 
 echo "== raycat check с кэшем"
 "$raycat" check --config "$work/config.toml" || fail "check с кэшем завершился ошибкой"
-"$raycat" identity --config "$work/config.toml" | grep -q 'HWID: ' || fail "identity не показал HWID"
+grep -q 'HWID: ' < <("$raycat" identity --config "$work/config.toml") || fail "identity не показал HWID"
 
 echo "== API демона по unix-сокету"
 [ "$(stat -c %a "$RAYCAT_SOCKET")" = 600 ] || fail "права сокета API не 0600"
@@ -275,10 +275,10 @@ shows 'подписка: *e2e' status
 shows 'узлов: *1' status
 shows '«E2E»' status
 shows 'причина:' status
-if "$raycat" status | grep -q 'e2etoken'; then fail "status показал токен подписки"; fi
+if grep -q 'e2etoken' < <("$raycat" status); then fail "status показал токен подписки"; fi
 shows 'E2E' nodes
 shows '►' nodes
-if "$raycat" status | grep -q "$(printf '\033')"; then fail "вывод без терминала содержит цвета"; fi
+if grep -q "$(printf '\033')" < <("$raycat" status); then fail "вывод без терминала содержит цвета"; fi
 
 echo "  закрепление"
 refuses 'нет среди узлов подписок' use Nope
@@ -340,10 +340,10 @@ kill "$events_pid" "$cli_events_pid" 2>/dev/null || true
 wait "$events_pid" "$cli_events_pid" 2>/dev/null || true
 
 echo "  завершение, автодополнение, man"
-"$raycat" completions bash | grep -q 'raycat' || fail "completions bash пусто"
-"$raycat" completions zsh | grep -q 'raycat' || fail "completions zsh пусто"
-"$raycat" completions fish | grep -q 'raycat' || fail "completions fish пусто"
-"$raycat" man | grep -q '^\.TH' || fail "man не roff"
+grep -q 'raycat' < <("$raycat" completions bash) || fail "completions bash пусто"
+grep -q 'raycat' < <("$raycat" completions zsh) || fail "completions zsh пусто"
+grep -q 'raycat' < <("$raycat" completions fish) || fail "completions fish пусто"
+grep -q '^\.TH' < <("$raycat" man) || fail "man не roff"
 
 echo "== панель остановлена, SIGHUP: демон живёт на кэше"
 kill "$panel_pid"
