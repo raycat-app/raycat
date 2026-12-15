@@ -138,18 +138,19 @@ jobs:
           name: Cargo.lock
           path: Cargo.lock
           retention-days: 7
-      - name: "Установщик: shellcheck"
+      - name: "Скрипты: shellcheck"
         if: ${{ !cancelled() }}
         run: |
           shellcheck --shell=sh deploy/install.sh .github/e2e/installer/container.sh
-          shellcheck --shell=bash .github/e2e/installer/release.sh .github/e2e/installer/systemd.sh
-      - name: "Установщик: разбор dash и bash"
+          mapfile -t bash_scripts < <(find .github -type f -name '*.sh' ! -path '.github/e2e/installer/container.sh' | LC_ALL=C sort)
+          shellcheck -x -P SCRIPTDIR --shell=bash "${bash_scripts[@]}"
+      - name: "Скрипты: разбор dash и bash"
         if: ${{ !cancelled() }}
         run: |
           dash -n deploy/install.sh
           dash -n .github/e2e/installer/container.sh
-          bash -n .github/e2e/installer/release.sh
-          bash -n .github/e2e/installer/systemd.sh
+          mapfile -t bash_scripts < <(find .github -type f -name '*.sh' ! -path '.github/e2e/installer/container.sh' | LC_ALL=C sort)
+          bash -n "${bash_scripts[@]}"
       - name: Скрипты выпуска
         if: ${{ !cancelled() }}
         run: bash .github/release/test.sh
@@ -180,6 +181,22 @@ jobs:
             ./xray run -test -c "$config"
             echo "::endgroup::"
           done
+
+  dependency-review:
+    name: Dependency review
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: never
 
   schema:
     name: Схема настроек
@@ -928,6 +945,7 @@ jobs:
       - lint
       - scripts
       - schema
+      - dependency-review
       - test
       - msrv
       - deny
@@ -957,17 +975,23 @@ jobs:
       - name: Все проверки пройдены
         env:
           CODE: ${{ needs.changes.outputs.code }}
+          EVENT: ${{ github.event_name }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "$NEEDS" | jq -e --arg code "$CODE" '
+          echo "$NEEDS" | jq -e --arg code "$CODE" --arg event "$EVENT" '
             . as $jobs |
-            (["changes", "lint", "scripts", "deny", "workflows"] | INDEX(.)) as $required |
+            (["changes", "lint", "scripts", "deny", "workflows"] | INDEX(.)) as $base |
+            ($base + (if $event == "pull_request" then {"dependency-review": true} else {} end)) as $required |
+            def skipped_ok:
+              .key == "dependency-review" and $event != "pull_request";
             if $code == "true" then
-              all($jobs[]; .result == "success")
+              all($jobs | to_entries[]; .value.result == "success" or (.value.result == "skipped" and skipped_ok))
             elif $code == "false" then
               all($jobs | to_entries[];
                 if $required[.key] then
                   .value.result == "success"
+                elif .key == "dependency-review" and $event != "pull_request" then
+                  .value.result == "skipped"
                 else
                   .value.result == "success" or .value.result == "skipped"
                 end)
@@ -977,8 +1001,8 @@ jobs:
           ' > /dev/null
 
   # Публикует dev-выпуск тех же артефактов, что прошли этот запуск. С веток (ручной запуск CI)
-  # идёт сухой прогон без публикации. Ручной запуск на main публикует по-настоящему: так боты
-  # выпускают свои слияния, а push от GITHUB_TOKEN CI не запускает.
+  # идёт сухой прогон без публикации. Ручной запуск на main публикует по-настоящему: так можно
+  # повторить выпуск вручную, а push от GITHUB_TOKEN CI не запускает.
   release:
     name: Выпуск dev
     needs: [changes, result]

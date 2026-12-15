@@ -509,6 +509,12 @@ pub(super) struct ExcludeDialog {
     pub(super) remove: bool,
 }
 
+/// Диалог, который ждёт свежих настроек демона перед открытием.
+enum PendingDialog {
+    Exclude(Box<Node>),
+    SubMasks { subscription: String },
+}
+
 /// Тест скорости, который идёт сейчас.
 pub(super) struct SpeedRun {
     /// Что проверяем: id узла или «текущий узел».
@@ -632,35 +638,53 @@ impl LineEdit {
 
     /// Видимая часть поля шириной `width` вместе с курсором `█`. Курсор всегда
     /// остаётся в поле; у длинного текста виден его конец, а слева стоит «…».
+    /// Широкие символы не разрезаются и не выталкивают курсор на нечётной ширине.
     pub(super) fn display(&self, width: usize) -> String {
-        let width = width.max(2);
-        let content = width.saturating_sub(1);
-        let cursor_cell: usize = self.text.chars().take(self.cursor).map(char_width).sum();
-        let start = cursor_cell.saturating_sub(content.saturating_sub(1));
+        if width == 0 {
+            return String::new();
+        }
+        if width == 1 {
+            return "█".to_owned();
+        }
         let chars: Vec<char> = self.text.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let before_width: usize = chars[..cursor].iter().map(|c| char_width(*c)).sum();
+        let (start, ellipsis) = if before_width < width {
+            (0, false)
+        } else {
+            // Оставляем одну ячейку под «…» и одну под курсор; из символов до
+            // курсора берём максимальный суффикс, целиком помещающийся в остаток.
+            let mut budget = width.saturating_sub(2);
+            let mut start = cursor;
+            for index in (0..cursor).rev() {
+                let cells = char_width(chars[index]);
+                if cells > budget {
+                    break;
+                }
+                budget -= cells;
+                start = index;
+            }
+            (start, true)
+        };
         let mut out = String::new();
         let mut used = 0;
-        let mut cell = 0;
-        if start > 0 {
+        if ellipsis {
             out.push('…');
             used = 1;
         }
-        for (index, c) in chars.iter().enumerate() {
-            let cells = char_width(*c);
-            if index == self.cursor && used < width {
+        for (index, c) in chars.iter().enumerate().skip(start) {
+            if index == cursor && used < width {
                 out.push('█');
                 used += 1;
             }
-            if cell + cells > start {
-                if used + cells > width {
-                    break;
-                }
-                out.push(*c);
-                used += cells;
+            let cells = char_width(*c);
+            if used + cells > width {
+                break;
             }
-            cell += cells;
+            out.push(*c);
+            used += cells;
         }
-        if self.cursor >= chars.len() && used < width {
+        if cursor >= chars.len() && used < width {
             out.push('█');
         }
         out
@@ -813,18 +837,18 @@ fn bits_per_second(bytes: u64, millis: u128) -> u64 {
 
 /// Порядок двух узлов. Задержку сравнивают только у живых: непроверенные и мёртвые
 /// всегда в конце, независимо от направления.
-fn order(a: &Node, b: &Node, by: SortBy, descending: bool) -> Ordering {
+fn order(a: &Node, b: &Node, by: SortBy, descending: bool, names: NameStyle) -> Ordering {
     let ordering = match by {
         SortBy::Priority => return Ordering::Equal,
         SortBy::Latency => return latency_order(a, b, descending),
-        SortBy::Name => by_name(a, b),
+        SortBy::Name => by_name(a, b, names),
         SortBy::Subscription => a
             .subscription
             .cmp(&b.subscription)
-            .then_with(|| by_name(a, b)),
+            .then_with(|| by_name(a, b, names)),
         SortBy::Status => status_rank(a.status)
             .cmp(&status_rank(b.status))
-            .then_with(|| by_name(a, b)),
+            .then_with(|| by_name(a, b, names)),
     };
     if descending {
         ordering.reverse()
@@ -852,10 +876,10 @@ fn latency_order(a: &Node, b: &Node, descending: bool) -> Ordering {
     }
 }
 
-fn by_name(a: &Node, b: &Node) -> Ordering {
-    display_name(&a.name, NameStyle::Country)
+fn by_name(a: &Node, b: &Node, names: NameStyle) -> Ordering {
+    display_name(&a.name, names)
         .to_lowercase()
-        .cmp(&display_name(&b.name, NameStyle::Country).to_lowercase())
+        .cmp(&display_name(&b.name, names).to_lowercase())
 }
 
 fn status_rank(status: NodeStatus) -> u8 {
@@ -909,6 +933,7 @@ pub(super) fn names_label(style: NameStyle) -> &'static str {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct App {
     pub(super) now: u64,
     pub(super) link: Link,
@@ -956,6 +981,8 @@ pub(super) struct App {
     pub(super) color_mode: ColorMode,
     /// Палитра после выбора и возможностей терминала; по ней рисуется кадр.
     pub(super) color_depth: Colors,
+    /// Светлый фон терминала: для ANSI-16 нужна отдельная палитра.
+    pub(super) light_background: bool,
     /// Что даёт `auto` в этом терминале: при переключении окружение не переспрашиваем.
     pub(super) color_auto: Colors,
     /// Разрешает ли терминал цвет (`NO_COLOR`, `TERM=dumb` и не-tty уже учтены).
@@ -980,6 +1007,12 @@ pub(super) struct App {
     pub(super) setting_offset: usize,
     /// Текст поля, которое правят на вкладке «Настройки».
     pub(super) field: LineEdit,
+    /// Строка «Настроек», для которой открыто поле правки.
+    pub(super) field_row: Option<usize>,
+    /// Диалог, ожидающий свежих настроек демона.
+    pending_dialog: Option<PendingDialog>,
+    /// Терминал меньше минимального размера: работают только q и Ctrl+C.
+    pub(super) too_small: bool,
     /// Изменение ждёт подтверждения.
     pub(super) confirm: Option<Confirm>,
     /// Запрос на проверку или сохранение настроек идёт с этой секунды.
@@ -1094,6 +1127,7 @@ impl App {
             names: NameStyle::default(),
             color_mode: ColorMode::default(),
             color_depth: Colors::Ansi256,
+            light_background: false,
             color_auto: Colors::Ansi256,
             color_allowed: true,
             deny: Vec::new(),
@@ -1107,6 +1141,9 @@ impl App {
             setting_cursor: 0,
             setting_offset: 0,
             field: LineEdit::default(),
+            field_row: None,
+            pending_dialog: None,
+            too_small: false,
             confirm: None,
             saving: None,
             setting_error: None,
@@ -1177,11 +1214,12 @@ impl App {
             .collect()
     }
 
-    /// Есть ли у демона хоть одна подписка; до первого снимка считаем, что нет.
+    /// Есть ли у демона хоть одна подписка. До первого `status` это неизвестно:
+    /// онбординг «подписок нет» показывается только по полученному пустому списку.
     pub(super) fn no_subscriptions(&self) -> bool {
         self.status
             .as_ref()
-            .is_none_or(|status| status.subscriptions.is_empty())
+            .is_some_and(|status| status.subscriptions.is_empty())
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<Effect> {
@@ -1190,6 +1228,16 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
+            return None;
+        }
+        if self.too_small {
+            if key.code == KeyCode::Char('q')
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.quit = true;
+            }
             return None;
         }
         // Ошибка держится дольше обычных сообщений, но любая клавиша, кроме переключения
@@ -1217,15 +1265,43 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, at: Instant) -> Option<Effect> {
+        if self.too_small {
+            return None;
+        }
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_up(WHEEL_ROWS),
-            MouseEventKind::ScrollDown => self.scroll_down(WHEEL_ROWS),
+            MouseEventKind::ScrollUp => self.wheel(true),
+            MouseEventKind::ScrollDown => self.wheel(false),
             MouseEventKind::Down(MouseButton::Left) => {
                 return self.press(mouse.column, mouse.row, at);
             }
             _ => {}
         }
         None
+    }
+
+    /// Колесо мыши: в справке листает её, в модалках и полях ввода ничего не делает,
+    /// иначе прокручивает текущую вкладку.
+    fn wheel(&mut self, up: bool) {
+        if self.confirm.is_some() || self.exclude.is_some() {
+            return;
+        }
+        match self.input {
+            InputMode::Help => {
+                if up {
+                    self.help_offset = self.help_offset.saturating_sub(WHEEL_ROWS);
+                } else {
+                    self.help_offset = self.help_offset.saturating_add(WHEEL_ROWS);
+                }
+            }
+            InputMode::Normal => {
+                if up {
+                    self.scroll_up(WHEEL_ROWS);
+                } else {
+                    self.scroll_down(WHEEL_ROWS);
+                }
+            }
+            InputMode::Filter | InputMode::Masks | InputMode::Field | InputMode::SubMasks => {}
+        }
     }
 
     fn press(&mut self, column: u16, row: u16, at: Instant) -> Option<Effect> {
@@ -1253,6 +1329,9 @@ impl App {
                 InputMode::Filter | InputMode::Masks | InputMode::Field | InputMode::SubMasks
             )
         {
+            if self.input == InputMode::Field {
+                self.field_row = None;
+            }
             self.input = InputMode::Normal;
             self.sub_edit = None;
         }
@@ -1340,7 +1419,9 @@ impl App {
             }
             KeyCode::Tab | KeyCode::Right => return self.step_tab(true),
             KeyCode::BackTab | KeyCode::Left => return self.step_tab(false),
-            KeyCode::Char('m') if self.tab == Tab::Subscriptions => self.start_sub_edit(),
+            KeyCode::Char('m') if self.tab == Tab::Subscriptions => {
+                return self.start_sub_edit();
+            }
             KeyCode::Char('[') if self.tab == Tab::Subscriptions => return self.move_sub(true),
             KeyCode::Char(']') if self.tab == Tab::Subscriptions => return self.move_sub(false),
             KeyCode::Up | KeyCode::Char('k') => self.scroll_up(1),
@@ -1394,7 +1475,10 @@ impl App {
 
     fn field_key(&mut self, key: KeyEvent) -> Option<Effect> {
         match key.code {
-            KeyCode::Esc => self.input = InputMode::Normal,
+            KeyCode::Esc => {
+                self.field_row = None;
+                self.input = InputMode::Normal;
+            }
             KeyCode::Enter => return self.commit_field(),
             _ => {
                 edit_key(&mut self.field, &key, FILTER_MAX);
@@ -1449,7 +1533,10 @@ impl App {
     /// Применяет ответ. Если после ответа нужен ещё один запрос к демону, возвращает его.
     pub(super) fn apply(&mut self, msg: Msg) -> Option<Effect> {
         match msg {
-            Msg::Connected => self.link = Link::Up,
+            Msg::Connected => {
+                self.link = Link::Up;
+                return Some(self.reload_settings());
+            }
             Msg::Snapshot(snapshot) => self.set_snapshot(*snapshot),
             Msg::Event(event) => {
                 let (tone, text) = render::journal_text(&event, self.names);
@@ -1597,6 +1684,12 @@ impl App {
         });
     }
 
+    /// Предупреждение при запуске, например о повреждённом `tui.toml`.
+    pub(super) fn startup_warning(&mut self, text: &str) {
+        self.push_log(Tone::Yellow, text);
+        self.notify(Tone::Yellow, text, RESULT_SECS);
+    }
+
     fn clear_error_notice(&mut self) {
         if self
             .notice
@@ -1686,6 +1779,7 @@ impl App {
             NameStyle::Country => NameStyle::AsIs,
             NameStyle::AsIs => NameStyle::Country,
         };
+        self.refilter();
         let text = format!("Значки в именах: {}", names_label(self.names));
         self.notify(Tone::Green, &text, NOTICE_SECS);
         Effect::SavePrefs(self.prefs())
@@ -1895,10 +1989,10 @@ impl App {
             self.sub_details_offset = 0;
         }
         self.tab = tab;
-        if entering && tab == Tab::Settings && self.view.is_none() {
-            self.settings_state = SettingsState::Loading;
+        if entering && tab == Tab::Settings {
+            return Some(self.reload_settings());
         }
-        (entering && tab == Tab::Settings).then_some(Effect::LoadSettings)
+        None
     }
 
     fn step_tab(&mut self, forward: bool) -> Option<Effect> {
@@ -2011,19 +2105,25 @@ impl App {
     }
 
     /// `x`: исключить узел из автовыбора или снять исключение, если он уже исключён.
+    /// Перед диалогом перечитываем настройки, чтобы не отправить устаревший список масок.
     fn start_exclude(&mut self) -> Option<Effect> {
         let Some(node) = self.current().cloned() else {
             self.notify(Tone::Yellow, "Нет узла для исключения", NOTICE_SECS);
             return None;
         };
-        let remove = self.excluding_mask(&node);
+        self.request_settings_for(PendingDialog::Exclude(Box::new(node)))
+    }
+
+    /// Открывает диалог исключения по уже свежим настройкам демона.
+    fn open_exclude_dialog(&mut self, node: &Node) {
+        let remove = self.excluding_mask(node);
         if node.excluded && remove.is_none() {
             self.notify(
                 Tone::Yellow,
                 "Маска исключения не найдена: откройте «Подписки» (3), клавиша m, и проверьте deny",
                 NOTICE_SECS,
             );
-            return None;
+            return;
         }
         let choices = if let Some(mask) = &remove {
             vec![mask.clone()]
@@ -2047,7 +2147,28 @@ impl App {
             selected: 0,
             remove: remove.is_some(),
         });
-        None
+    }
+
+    /// Загружены ли настройки демона и готовы ли они для правки масок.
+    fn settings_ready(&self) -> bool {
+        self.view.is_some() && self.settings_state == SettingsState::Ready
+    }
+
+    /// Начать перечитывание настроек: форма показывает индикатор загрузки, а правки
+    /// масел ждут ответа `Ready`.
+    fn reload_settings(&mut self) -> Effect {
+        self.settings_state = SettingsState::Loading;
+        Effect::LoadSettings
+    }
+
+    /// Запоминает диалог и просит свежие настройки; откроется он после ответа `Ready`.
+    fn request_settings_for(&mut self, dialog: PendingDialog) -> Option<Effect> {
+        if self.pending_dialog.is_some() {
+            self.notify(Tone::Yellow, "Настройки уже загружаются", NOTICE_SECS);
+            return None;
+        }
+        self.pending_dialog = Some(dialog);
+        Some(self.reload_settings())
     }
 
     fn exclude_key(&mut self, key: KeyEvent) -> Option<Effect> {
@@ -2072,6 +2193,11 @@ impl App {
     /// Исключение или возврат узла: маска `deny` подписки. Сначала проверка, потом, если
     /// понадобится, вопрос про перезапуск xray.
     fn confirm_exclude(&mut self) -> Option<Effect> {
+        if !self.settings_ready() {
+            let text = "Настройки ещё не загружены: обновляю";
+            self.notify(Tone::Yellow, text, NOTICE_SECS);
+            return Some(self.reload_settings());
+        }
         let dialog = self.exclude.take()?;
         let choice = dialog.choices.get(dialog.selected)?.clone();
         let mut deny = self.deny_of(&dialog.subscription);
@@ -2103,6 +2229,14 @@ impl App {
             Ok(view) => {
                 self.settings_state = SettingsState::Ready;
                 self.set_view(view);
+                if let Some(dialog) = self.pending_dialog.take() {
+                    match dialog {
+                        PendingDialog::Exclude(node) => self.open_exclude_dialog(&node),
+                        PendingDialog::SubMasks { subscription } => {
+                            self.open_sub_edit(subscription, ListKind::Allow);
+                        }
+                    }
+                }
             }
             Err(error) => {
                 let (cause, _) = split_lines(&error);
@@ -2112,16 +2246,17 @@ impl App {
                     Tone::Yellow,
                     &format!("настройки демона не получены: {cause}"),
                 );
+                if self.pending_dialog.take().is_some() {
+                    let text = format!("Настройки не загружены: {cause}");
+                    self.notify(Tone::Red, &text, RESULT_SECS);
+                }
             }
         }
     }
 
     /// `r` на «Настройках»: повторить запрос после ошибки.
     fn retry_settings(&mut self) -> Effect {
-        if self.view.is_none() {
-            self.settings_state = SettingsState::Loading;
-        }
-        Effect::LoadSettings
+        self.reload_settings()
     }
 
     fn toggle_excluded(&mut self) {
@@ -2212,7 +2347,7 @@ impl App {
         let descending = self.filters.descending;
         let nodes = &self.nodes;
         self.visible
-            .sort_by(|a, b| order(&nodes[*a], &nodes[*b], by, descending));
+            .sort_by(|a, b| order(&nodes[*a], &nodes[*b], by, descending, names));
         let found = match &self.cursor_id {
             Some(id) => self.position_where(|node| node.id == *id),
             None => self.position_where(|node| node.selected),
@@ -2246,9 +2381,17 @@ impl App {
             };
         }
         if setting == Setting::Colors {
+            let (value, source) = if self.color_allowed {
+                (self.color_mode.label().to_owned(), "вид TUI")
+            } else {
+                (
+                    ColorMode::None.label().to_owned(),
+                    "цвет отключён терминалом",
+                )
+            };
             return Shown {
-                value: self.color_mode.label().to_owned(),
-                source: "вид TUI".to_owned(),
+                value,
+                source: source.to_owned(),
                 enabled: true,
             };
         }
@@ -2257,6 +2400,11 @@ impl App {
                 value: value_text(&item.value, setting),
                 source: item.source.clone(),
                 enabled: true,
+            },
+            None if self.settings_state == SettingsState::Loading => Shown {
+                value: "…".to_owned(),
+                source: "загрузка".to_owned(),
+                enabled: false,
             },
             None => Shown {
                 value: "—".to_owned(),
@@ -2284,9 +2432,27 @@ impl App {
     }
 
     /// Новые настройки демона: по ним показываются строки и маски исключений.
+    /// Списки масок обновляются по подпискам, а не заменяются целиком: ответ без
+    /// части списков (например, после внешнего изменения) не должен затирать кэш.
     fn set_view(&mut self, view: SettingsView) {
-        self.deny = deny_lists(&view);
-        self.sub_lists = sub_lists(&view);
+        for (name, masks) in deny_lists(&view) {
+            if let Some((_, old)) = self.deny.iter_mut().find(|(sub, _)| *sub == name) {
+                *old = masks;
+            } else {
+                self.deny.push((name, masks));
+            }
+        }
+        for (name, kind, masks) in sub_lists(&view) {
+            if let Some((_, _, old)) = self
+                .sub_lists
+                .iter_mut()
+                .find(|(sub, list, _)| *sub == name && *list == kind)
+            {
+                *old = masks;
+            } else {
+                self.sub_lists.push((name, kind, masks));
+            }
+        }
         self.view = Some(view);
         self.refilter();
     }
@@ -2329,12 +2495,13 @@ impl App {
     }
 
     /// `m` на вкладке «Подписки»: правка масок выбранной подписки, сначала `allow`.
-    fn start_sub_edit(&mut self) {
-        let Some(name) = self.subscription_names().get(self.sub_cursor).cloned() else {
+    /// Как и `x`, диалог открывается только по свежим настройкам демона.
+    fn start_sub_edit(&mut self) -> Option<Effect> {
+        let Some(subscription) = self.subscription_names().get(self.sub_cursor).cloned() else {
             self.notify(Tone::Yellow, "Нет подписки для правки масок", NOTICE_SECS);
-            return;
+            return None;
         };
-        self.open_sub_edit(name, ListKind::Allow);
+        self.request_settings_for(PendingDialog::SubMasks { subscription })
     }
 
     fn open_sub_edit(&mut self, subscription: String, kind: ListKind) {
@@ -2419,6 +2586,11 @@ impl App {
         if self.saving.is_some() {
             self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
             return None;
+        }
+        if !self.settings_ready() {
+            let text = "Настройки ещё не загружены: обновляю";
+            self.notify(Tone::Yellow, text, NOTICE_SECS);
+            return Some(self.reload_settings());
         }
         let mut edit = self.sub_edit.take()?;
         let draft = edit.text.text().to_owned();
@@ -2598,17 +2770,19 @@ impl App {
             .setting_item(setting)
             .map_or_else(String::new, |item| value_text(&item.value, setting));
         self.field = LineEdit::new(text);
+        self.field_row = Some(index);
         self.input = InputMode::Field;
     }
 
     /// Enter в поле: проверяет текст и отправляет изменение. Ошибка текста — у строки, поле
     /// остаётся открытым, чтобы его поправить.
     fn commit_field(&mut self) -> Option<Effect> {
-        let index = self.setting_cursor;
+        let index = self.field_row.unwrap_or(self.setting_cursor);
         let setting = *Setting::ALL.get(index)?;
         match parse_field(setting, self.field.text().trim()) {
             Ok(value) => {
                 self.input = InputMode::Normal;
+                self.field_row = None;
                 self.begin_edit(setting, value)
             }
             Err(problem) => {
@@ -3782,7 +3956,12 @@ mod tests {
     #[test]
     fn x_excludes_the_node_only_after_a_choice_and_enter() {
         let mut app = nodes_app(sample());
-        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Some(Effect::LoadSettings)
+        );
+        assert!(app.exclude.is_none(), "диалог не открыт до свежих настроек");
+        app.apply(Msg::Settings(Ok(deny_view(&[("main", &[])]))));
         let dialog = app.exclude.as_ref().unwrap();
         assert!(!dialog.remove);
         assert_eq!(dialog.choices, ["NL-1", "NL-1*"]);
@@ -3802,8 +3981,11 @@ mod tests {
     #[test]
     fn x_on_an_excluded_node_offers_to_remove_the_mask_that_excludes_it() {
         let mut app = nodes_app(sample());
-        app.deny = vec![("main".to_owned(), vec!["NL*".to_owned()])];
-        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Some(Effect::LoadSettings)
+        );
+        app.apply(Msg::Settings(Ok(deny_view(&[("main", &["NL*"])]))));
         let dialog = app.exclude.as_ref().unwrap();
         assert!(dialog.remove);
         assert_eq!(dialog.choices, ["NL*"]);
@@ -3822,7 +4004,11 @@ mod tests {
         let mut app = nodes_app(sample());
         app.nodes[0].excluded = true;
         app.refilter();
-        assert_eq!(press(&mut app, KeyCode::Char('x')), None);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Some(Effect::LoadSettings)
+        );
+        app.apply(Msg::Settings(Ok(deny_view(&[]))));
         assert!(app.exclude.is_none());
         assert_eq!(
             app.notice.as_ref().unwrap().text,
@@ -3918,6 +4104,44 @@ mod tests {
             changed: true,
             xray_restart,
             restart_required: Vec::new(),
+        }
+    }
+
+    fn empty_view() -> SettingsView {
+        SettingsView { items: Vec::new() }
+    }
+
+    fn mask_item(subscription: &str, key: &str, masks: &[&str]) -> SettingItem {
+        SettingItem {
+            table: None,
+            subscription: Some(subscription.to_owned()),
+            key: key.to_owned(),
+            value: SettingValue::Texts(masks.iter().map(|mask| (*mask).to_owned()).collect()),
+            source: "из файла".to_owned(),
+        }
+    }
+
+    fn deny_view(entries: &[(&str, &[&str])]) -> SettingsView {
+        SettingsView {
+            items: entries
+                .iter()
+                .map(|(subscription, masks)| mask_item(subscription, "deny", masks))
+                .collect(),
+        }
+    }
+
+    fn masks_view(
+        subscription: &str,
+        allow: &[&str],
+        deny: &[&str],
+        priority: &[&str],
+    ) -> SettingsView {
+        SettingsView {
+            items: vec![
+                mask_item(subscription, "allow", allow),
+                mask_item(subscription, "deny", deny),
+                mask_item(subscription, "priority", priority),
+            ],
         }
     }
 
@@ -4189,7 +4413,7 @@ mod tests {
                 .text
                 .contains("ещё не получены")
         );
-        assert_eq!(app.shown(Setting::RuDirect).source, "нет данных");
+        assert_eq!(app.shown(Setting::RuDirect).source, "загрузка");
 
         let mut proxy = settings_app(false);
         proxy.setting_cursor = Setting::KillSwitch.row();
@@ -4231,6 +4455,7 @@ mod tests {
         app.color_allowed = false;
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.color_depth, Colors::None, "NO_COLOR сильнее настройки");
+        assert_eq!(app.shown(Setting::Colors).value, "без цвета");
     }
 
     #[test]
@@ -4331,6 +4556,7 @@ mod tests {
     fn an_exclusion_that_restarts_xray_is_asked_before_it_is_saved() {
         let mut app = nodes_app(sample());
         press(&mut app, KeyCode::Char('x'));
+        app.apply(Msg::Settings(Ok(deny_view(&[]))));
         let edit = checked_edit(press(&mut app, KeyCode::Enter));
         let asked = app.apply(Msg::Checked {
             edit,
@@ -4347,6 +4573,7 @@ mod tests {
     fn an_exclusion_without_a_restart_is_saved_at_once_and_its_mask_applies() {
         let mut app = nodes_app(sample());
         press(&mut app, KeyCode::Char('x'));
+        app.apply(Msg::Settings(Ok(deny_view(&[]))));
         let edit = checked_edit(press(&mut app, KeyCode::Enter));
         let saved = app.apply(Msg::Checked {
             edit: edit.clone(),
@@ -4373,9 +4600,16 @@ mod tests {
     #[test]
     fn m_edits_the_masks_of_the_selected_subscription_and_tab_switches_the_list() {
         let mut app = app_with(sample());
-        app.sub_lists = vec![("main".to_owned(), ListKind::Allow, vec!["DE*".to_owned()])];
         press(&mut app, KeyCode::Char('3'));
-        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('m')),
+            Some(Effect::LoadSettings)
+        );
+        assert!(
+            app.sub_edit.is_none(),
+            "диалог не открыт до свежих настроек"
+        );
+        app.apply(Msg::Settings(Ok(masks_view("main", &["DE*"], &[], &[]))));
         assert_eq!(app.input, InputMode::SubMasks);
         let edit = app.sub_edit.as_ref().unwrap();
         assert_eq!(edit.subscription, "main");
@@ -4392,6 +4626,7 @@ mod tests {
         let mut app = app_with(sample());
         press(&mut app, KeyCode::Char('3'));
         press(&mut app, KeyCode::Char('m'));
+        app.apply(Msg::Settings(Ok(empty_view())));
         typed(&mut app, "NL*");
         let Some(Effect::Check(edit)) = press(&mut app, KeyCode::Enter) else {
             panic!("ожидалась проверка масок");
@@ -4408,6 +4643,7 @@ mod tests {
 
         app.saving = None;
         press(&mut app, KeyCode::Char('m'));
+        app.apply(Msg::Settings(Ok(empty_view())));
         assert_eq!(press(&mut app, KeyCode::Esc), None);
         assert_eq!(app.input, InputMode::Normal);
         assert!(app.notice.as_ref().unwrap().text.contains("не изменены"));
@@ -4566,6 +4802,7 @@ mod tests {
         let mut app = app_with(sample());
         press(&mut app, KeyCode::Char('3'));
         press(&mut app, KeyCode::Char('m'));
+        app.apply(Msg::Settings(Ok(empty_view())));
         typed(&mut app, "NL*");
         assert!(app.sub_edit.as_ref().unwrap().dirty(ListKind::Allow));
         press(&mut app, KeyCode::Tab);
@@ -4595,6 +4832,7 @@ mod tests {
         let mut app = app_with(sample());
         press(&mut app, KeyCode::Char('3'));
         press(&mut app, KeyCode::Char('m'));
+        app.apply(Msg::Settings(Ok(empty_view())));
         assert_eq!(press(&mut app, KeyCode::Enter), None);
         assert_eq!(app.input, InputMode::Normal);
         assert!(app.notice.as_ref().unwrap().text.contains("не изменены"));
@@ -4684,6 +4922,232 @@ mod tests {
             let shown = LineEdit::new("д".repeat(200)).display(width);
             assert!(crate::term::display_width(&shown) <= width, "{width}");
             assert!(shown.ends_with('█'), "{width}");
+        }
+    }
+
+    #[test]
+    fn settings_actions_wait_for_fresh_data_and_preserve_mask_lists() {
+        let mut app = nodes_app(sample());
+        app.sub_lists = vec![
+            ("main".to_owned(), ListKind::Allow, vec!["A*".to_owned()]),
+            ("main".to_owned(), ListKind::Deny, vec!["B*".to_owned()]),
+        ];
+        app.deny = vec![("main".to_owned(), vec!["B*".to_owned()])];
+        assert_eq!(
+            app.apply(Msg::Connected),
+            Some(Effect::LoadSettings),
+            "подключение перечитывает настройки"
+        );
+        let error = Msg::Settings(Err("демон не ответил".to_owned()));
+        app.apply(error);
+        assert_eq!(app.deny, [("main".to_owned(), vec!["B*".to_owned()])]);
+        assert_eq!(app.sub_lists[0].2, ["A*"]);
+        assert_eq!(app.sub_lists[1].2, ["B*"]);
+
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Some(Effect::LoadSettings)
+        );
+        assert!(app.exclude.is_none());
+        app.apply(Msg::Settings(Err("снова ошибка".to_owned())));
+        assert!(app.exclude.is_none());
+        assert_eq!(app.deny, [("main".to_owned(), vec!["B*".to_owned()])]);
+        assert_eq!(app.sub_lists.len(), 2);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|notice| notice.text.contains("не загружены"))
+        );
+
+        // Внешнее изменение: диалог открывается по свежему deny и сохраняет его.
+        assert_eq!(
+            press(&mut app, KeyCode::Char('x')),
+            Some(Effect::LoadSettings)
+        );
+        app.apply(Msg::Settings(Ok(SettingsView {
+            items: vec![mask_item("main", "deny", &["B*", "EXT*"])],
+        })));
+        let dialog = app.exclude.as_ref().expect("диалог после свежих настроек");
+        assert_eq!(dialog.choices, ["NL-1", "NL-1*"]);
+        let Some(Effect::Check(edit)) = press(&mut app, KeyCode::Enter) else {
+            panic!("ожидалась проверка исключения");
+        };
+        assert_eq!(
+            edit.changes[0].value,
+            SettingValue::Texts(vec!["B*".to_owned(), "EXT*".to_owned(), "NL-1".to_owned()])
+        );
+    }
+
+    #[test]
+    fn subscription_mask_editor_waits_for_fresh_data_and_keeps_external_lists() {
+        let mut app = app_with(sample());
+        app.sub_lists = vec![("main".to_owned(), ListKind::Deny, vec!["OLD*".to_owned()])];
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('m')),
+            Some(Effect::LoadSettings)
+        );
+        assert!(app.sub_edit.is_none());
+        app.apply(Msg::Settings(Err("сбой".to_owned())));
+        assert!(app.sub_edit.is_none());
+        assert_eq!(
+            app.sub_lists,
+            [("main".to_owned(), ListKind::Deny, vec!["OLD*".to_owned()])]
+        );
+
+        assert_eq!(
+            press(&mut app, KeyCode::Char('m')),
+            Some(Effect::LoadSettings)
+        );
+        app.apply(Msg::Settings(Ok(masks_view(
+            "main",
+            &["OLD*", "EXT*"],
+            &["KEEP*"],
+            &["TOP*"],
+        ))));
+        let edit = app.sub_edit.as_ref().expect("диалог масок");
+        assert_eq!(edit.text.text(), "OLD*, EXT*");
+        assert_eq!(app.input, InputMode::SubMasks);
+
+        // Если настройки перечитались с ошибкой, Enter не отправляет маски,
+        // а сначала просит свежие данные.
+        app.apply(Msg::Settings(Err("сбой".to_owned())));
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::LoadSettings));
+        assert!(app.sub_edit.is_some(), "диалог остаётся открытым");
+        assert!(app.saving.is_none());
+        app.apply(Msg::Settings(Ok(masks_view(
+            "main",
+            &["OLD*", "EXT*"],
+            &["KEEP*"],
+            &["TOP*"],
+        ))));
+
+        // Ответ без части списков не затирает уже известные allow/deny/priority.
+        app.apply(Msg::Settings(Ok(SettingsView {
+            items: vec![mask_item("main", "allow", &["NEW*"])],
+        })));
+        assert_eq!(app.sub_masks("main", ListKind::Allow), ["NEW*"]);
+        assert_eq!(app.sub_masks("main", ListKind::Deny), ["KEEP*"]);
+        assert_eq!(app.sub_masks("main", ListKind::Priority), ["TOP*"]);
+        app.apply(Msg::Settings(Ok(empty_view())));
+        assert_eq!(app.sub_masks("main", ListKind::Allow), ["NEW*"]);
+        assert_eq!(app.sub_masks("main", ListKind::Deny), ["KEEP*"]);
+        assert_eq!(app.sub_masks("main", ListKind::Priority), ["TOP*"]);
+    }
+
+    #[test]
+    fn wheel_follows_modes_help_and_field_owner() {
+        let mut app = nodes_app(many(30));
+        let at = Instant::now();
+        let wheel = |kind, app: &mut App| {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: 5,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                },
+                at,
+            );
+        };
+        app.confirm = Some(Confirm {
+            question: "вопрос".to_owned(),
+            edit: Edit {
+                changes: Vec::new(),
+                done: String::new(),
+                row: None,
+                warn: None,
+            },
+        });
+        wheel(MouseEventKind::ScrollDown, &mut app);
+        assert_eq!(app.cursor, 0, "в подтверждении колесо игнорируется");
+        app.confirm = None;
+        app.exclude = Some(ExcludeDialog {
+            subscription: "main".to_owned(),
+            node: "main/NL-1".to_owned(),
+            choices: vec!["NL-1".to_owned()],
+            selected: 0,
+            remove: false,
+        });
+        wheel(MouseEventKind::ScrollDown, &mut app);
+        assert_eq!(app.cursor, 0, "в диалоге исключения колесо игнорируется");
+        app.exclude = None;
+
+        press(&mut app, KeyCode::Char('?'));
+        wheel(MouseEventKind::ScrollDown, &mut app);
+        assert_eq!(app.help_offset, WHEEL_ROWS);
+        wheel(MouseEventKind::ScrollUp, &mut app);
+        assert_eq!(app.help_offset, 0);
+        app.input = InputMode::Normal;
+        wheel(MouseEventKind::ScrollDown, &mut app);
+        assert_eq!(app.cursor, WHEEL_ROWS);
+
+        // В поле колесо не двигает выбранную строку, а Enter правит ту строку,
+        // для которой поле открыто.
+        let mut settings = settings_app(true);
+        settings.setting_cursor = Setting::Failures.row();
+        press(&mut settings, KeyCode::Enter);
+        assert_eq!(settings.input, InputMode::Field);
+        wheel(MouseEventKind::ScrollDown, &mut settings);
+        assert_eq!(settings.setting_cursor, Setting::Failures.row());
+        settings.setting_cursor = Setting::CheckInterval.row();
+        settings.field = LineEdit::new("x");
+        assert_eq!(press(&mut settings, KeyCode::Enter), None);
+        assert_eq!(
+            settings.setting_error.as_ref().map(|(row, _)| *row),
+            Some(Setting::Failures.row())
+        );
+        settings.field = LineEdit::new("5");
+        let edit = checked_edit(press(&mut settings, KeyCode::Enter));
+        assert_eq!(edit.row, Some(Setting::Failures.row()));
+        assert_eq!(edit.changes[0].key, "failures");
+
+        let mut masks = nodes_app(sample());
+        press(&mut masks, KeyCode::Char('h'));
+        assert_eq!(masks.input, InputMode::Masks);
+        wheel(MouseEventKind::ScrollDown, &mut masks);
+        assert_eq!(masks.cursor, 0, "в масках колесо не двигает узлы");
+    }
+
+    #[test]
+    fn names_toggle_refilters_and_name_sort_uses_visible_names() {
+        let mut nodes = vec![
+            node("main", "🇩🇪 Я", NodeStatus::Alive),
+            node("main", "X", NodeStatus::Alive),
+        ];
+        nodes[0].name = "🇩🇪 Я".to_owned();
+        let mut app = nodes_app(nodes);
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.filters.sort, SortBy::Name);
+        assert_eq!(visible_ids(&app), ["main/🇩🇪 Я", "main/X"]);
+        press(&mut app, KeyCode::Char('5'));
+        app.setting_cursor = Setting::Names.row();
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Some(Effect::SavePrefs(_))
+        ));
+        assert_eq!(app.names, NameStyle::AsIs);
+        assert_eq!(visible_ids(&app), ["main/X", "main/🇩🇪 Я"]);
+    }
+
+    #[test]
+    fn line_edit_display_keeps_cursor_on_wide_and_odd_widths() {
+        let samples = ["abcdef", "ддд", "aдb", "🇩🇪x", "д"];
+        for text in samples {
+            let mut edit = LineEdit::new(text);
+            let count = edit.chars();
+            for cursor in 0..=count {
+                edit.cursor = cursor;
+                for width in 1..=9 {
+                    let shown = edit.display(width);
+                    assert!(shown.contains('█'), "{text:?} {cursor} {width}: {shown:?}");
+                    assert!(
+                        crate::term::display_width(&shown) <= width,
+                        "{text:?} {cursor} {width}: {shown:?}"
+                    );
+                }
+            }
         }
     }
 }

@@ -37,6 +37,18 @@ digest_of() {
   echo "sha256:$(docker buildx imagetools inspect --raw "$1" | sha256sum | cut -d' ' -f1)"
 }
 
+# write_sha256sums <каталог>: SHA256SUMS для архивов raycat-*.tar.gz и *.spdx.json.
+write_sha256sums() {
+  local dir=$1
+  (
+    cd "$dir" || exit 1
+    local files
+    files=$(find . -maxdepth 1 -type f \( -name 'raycat-*.tar.gz' -o -name '*.spdx.json' \) -printf '%f\n' | LC_ALL=C sort)
+    [ -n "$files" ] || fail "в $dir нет файлов для SHA256SUMS"
+    printf '%s\n' "$files" | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS
+  )
+}
+
 # retag <репозиторий> <digest> <тег>...: новые теги на тот же манифест без изменения digest.
 # crane tag ставит тег на существующий манифест, поэтому digest не меняется (imagetools create
 # заворачивает одиночный образ в новый список). crane ставит .github/release/crane.sh.

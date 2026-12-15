@@ -36,4 +36,4 @@ for suffix in "${ARCHIVE_SUFFIXES[@]}"; do
   [ "$before" = "$after" ] || fail "содержимое $new.tar.gz отличается от $old.tar.gz"
 done
 
-(cd "$out" && sha256sum raycat-*.tar.gz >SHA256SUMS)
+write_sha256sums "$out"

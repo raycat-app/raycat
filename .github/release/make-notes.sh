@@ -94,10 +94,10 @@ case $kind in
     also_noaes=":dev-noaes"
     ;;
   xray)
-    [ -n "$since" ] && [ -n "$extra" ] || {
+    if [ -z "$since" ] || [ -z "$extra" ]; then
       echo "ОШИБКА: для xray нужны прошлая stable и коммит main" >&2
       exit 1
-    }
+    fi
     intro="Обновление xray до @XRAY@. Сам raycat не менялся: его файлы те же, что в @PREVIOUS@, заменён только xray."
     intro+=$'\n\n'"Версия xray взята из .github/versions.toml коммита @COMMIT@. Релиз xray: https://github.com/XTLS/Xray-core/releases/tag/v@XRAY@"
     template="$intro"$'\n\n'"$install_block"
