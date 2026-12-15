@@ -399,6 +399,8 @@ struct PendingUpdate {
     reply: oneshot::Sender<Result<Updates, Refusal>>,
 }
 
+type GuardResult = (Latch, Rules, Option<String>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Restart {
     Idle,
@@ -440,11 +442,13 @@ struct Daemon {
     next_guard: Instant,
     /// Когда в следующий раз пересчитать автоматическую локальную сеть.
     next_lan_check: Instant,
+    /// Интервал пересчёта локальной сети; в тестах можно уменьшить.
+    lan_refresh_interval: Duration,
     /// Очередь всех мутаций netfilter.
     netfilter: Netfilter,
     /// Tracking-задача проверки правил: результат забирается, даже если первый срок
     /// ожидания истёк; пока она жива, новую проверку и мутации не начинаем.
-    guard_task: Option<tokio::task::JoinHandle<(Latch, Rules, Option<String>)>>,
+    guard_task: Option<tokio::task::JoinHandle<GuardResult>>,
     shared: Arc<Shared>,
     selector: Selector,
     /// Тег, закреплённый сейчас в балансировщике xray; `None` после его запуска.
@@ -558,6 +562,7 @@ impl Daemon {
             rules_refusal: None,
             next_guard: now + gateway::GUARD_INTERVAL,
             next_lan_check: now + gateway::LAN_REFRESH_INTERVAL,
+            lan_refresh_interval: gateway::LAN_REFRESH_INTERVAL,
             netfilter: Netfilter::new(),
             guard_task: None,
             shared,
@@ -724,18 +729,8 @@ impl Daemon {
             self.finish_gathering();
         }
         self.drain_guard().await;
-        if self.gateway.is_some() && self.next_guard <= now {
-            if self.guard_task.is_some() {
-                // Предыдущая проверка ещё не закончилась: подпроцессы не накладываем.
-                self.next_guard = now + GUARD_RETRY;
-            } else if let Some(rules) = self.gateway.clone() {
-                self.next_guard = now + gateway::GUARD_INTERVAL;
-                let refresh_lan = self.next_lan_check <= now;
-                if refresh_lan {
-                    self.next_lan_check = now + gateway::LAN_REFRESH_INTERVAL;
-                }
-                self.guard_gateway(rules, refresh_lan).await;
-            }
+        if let Some((rules, refresh_lan)) = self.guard_due(now) {
+            self.guard_gateway(rules, refresh_lan).await;
         }
         self.restart_process().await;
         if self.selecting() && self.next_select <= now {
@@ -755,32 +750,40 @@ impl Daemon {
         self.publish();
     }
 
+    /// Когда пора проверять правила и нужно ли заодно пересчитать локальную сеть.
+    /// Вынесено из `tick`, чтобы проверять расписание и интервал без подпроцессов.
+    fn guard_due(&mut self, now: Instant) -> Option<(Rules, bool)> {
+        if self.gateway.is_none() || self.next_guard > now {
+            return None;
+        }
+        if self.guard_task.is_some() {
+            // Предыдущая проверка ещё не закончилась: подпроцессы не накладываем.
+            self.next_guard = now + GUARD_RETRY;
+            return None;
+        }
+        let rules = self.gateway.clone()?;
+        self.next_guard = now + gateway::GUARD_INTERVAL;
+        let refresh_lan = self.next_lan_check <= now;
+        if refresh_lan {
+            self.next_lan_check = now + self.lan_refresh_interval;
+        }
+        Some((rules, refresh_lan))
+    }
+
     /// Проверяет правила в blocking-задаче. Latch возвращается из задачи, поэтому
     /// повторное предупреждение не появится из-за самого факта проверки; при таймауте
     /// задача остаётся на учёте и её результат будет применён при следующем tick,
     /// а `guard_busy` больше не может залипнуть. Раз в
-    /// [`gateway::LAN_REFRESH_INTERVAL`] пересчитывает автоопределённую локальную сеть:
-    /// при смене подсети правила заменяются, а не только проверяются.
+    /// [`Self::lan_refresh_interval`] (по умолчанию [`gateway::LAN_REFRESH_INTERVAL`])
+    /// пересчитывает автоопределённую локальную сеть: при смене подсети правила
+    /// заменяются, а не только проверяются.
     async fn guard_gateway(&mut self, rules: Rules, refresh_lan: bool) {
         if self.guard_task.is_some() {
             return;
         }
-        let timeout = NETFILTER_TIMEOUT;
-        let deadline = tokio::time::Instant::now() + timeout;
-        let Ok(permit) =
-            tokio::time::timeout_at(deadline, self.netfilter.gate.clone().lock_owned()).await
-        else {
-            error!(
-                "проверка правил перехвата: не дождалась предыдущей операции netfilter за {} с",
-                timeout.as_secs()
-            );
-            self.next_guard = tokio::time::Instant::now() + GUARD_RETRY;
-            return;
-        };
-        let job_deadline = Netfilter::job_deadline(deadline);
         let latch = self.guard_problem.clone();
         let config = self.config.clone();
-        let mut handle = tokio::task::spawn_blocking(move || {
+        self.guard_job(NETFILTER_TIMEOUT, move |permit, job_deadline| {
             let _permit = permit;
             let mut latch = latch;
             let mut rules = rules;
@@ -794,7 +797,35 @@ impl Daemon {
             }
             gateway::guard(&rules, &mut latch, job_deadline);
             (latch, rules, detection)
-        });
+        })
+        .await;
+    }
+
+    /// Запускает проверку правил в blocking-задаче под очередью netfilter и
+    /// удерживает её не дольше `timeout`. Задача вынесена параметром, чтобы тесты
+    /// проверяли таймаут, занятую очередь и повторный запуск без `nft`/`ip`.
+    async fn guard_job<F>(&mut self, timeout: Duration, job: F)
+    where
+        F: FnOnce(tokio::sync::OwnedMutexGuard<()>, std::time::Instant) -> GuardResult
+            + Send
+            + 'static,
+    {
+        if self.guard_task.is_some() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let Ok(permit) =
+            tokio::time::timeout_at(deadline, self.netfilter.gate.clone().lock_owned()).await
+        else {
+            error!(
+                "проверка правил перехвата: не дождалась предыдущей операции netfilter за {} с",
+                timeout.as_secs()
+            );
+            self.next_guard = tokio::time::Instant::now() + GUARD_RETRY;
+            return;
+        };
+        let job_deadline = Netfilter::job_deadline(deadline);
+        let mut handle = tokio::task::spawn_blocking(move || job(permit, job_deadline));
         match tokio::time::timeout_at(deadline, &mut handle).await {
             Ok(Ok(result)) => self.apply_guard_result(result),
             Ok(Err(error)) => {
@@ -2675,6 +2706,144 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(done, "очередь не освободилась после завершения задачи");
+        });
+    }
+
+    #[test]
+    fn guard_schedule_uses_the_configured_lan_refresh_interval() {
+        let temp = TempDir::new("guard-schedule");
+        let mut daemon = daemon(&["a"], &temp);
+        let rules = Rules::default();
+        daemon.gateway = Some(rules.clone());
+        let now = Instant::now();
+        daemon.next_guard = now + Duration::from_secs(10);
+        daemon.next_lan_check = now + Duration::from_secs(200);
+
+        assert_eq!(daemon.guard_due(now), None);
+        assert_eq!(daemon.next_guard, now + Duration::from_secs(10));
+
+        let due = now + Duration::from_secs(10);
+        assert_eq!(daemon.guard_due(due), Some((rules.clone(), false)));
+        assert_eq!(daemon.next_guard, due + gateway::GUARD_INTERVAL);
+        assert_eq!(daemon.next_lan_check, now + Duration::from_secs(200));
+
+        daemon.lan_refresh_interval = Duration::from_secs(7);
+        daemon.next_guard = now;
+        daemon.next_lan_check = now;
+        let after = now + Duration::from_secs(1);
+        assert_eq!(daemon.guard_due(after), Some((rules, true)));
+        assert_eq!(
+            daemon.next_lan_check,
+            after + Duration::from_secs(7),
+            "интервал пересчёта локальной сети должен браться из поля"
+        );
+        assert_eq!(daemon.next_guard, after + gateway::GUARD_INTERVAL);
+    }
+
+    #[test]
+    fn guard_schedule_postpones_a_check_while_the_previous_task_is_running() {
+        let temp = TempDir::new("guard-busy");
+        let mut daemon = daemon(&["a"], &temp);
+        run(async {
+            daemon.gateway = Some(Rules::default());
+            daemon.guard_task = Some(tokio::spawn(async {
+                std::future::pending::<GuardResult>().await
+            }));
+            let now = Instant::now();
+            daemon.next_guard = now;
+            daemon.next_lan_check = now;
+            assert_eq!(daemon.guard_due(now), None);
+            assert_eq!(daemon.next_guard, now + GUARD_RETRY);
+            assert_eq!(daemon.next_lan_check, now);
+            if let Some(handle) = daemon.guard_task.take() {
+                handle.abort();
+            }
+        });
+    }
+
+    #[test]
+    fn guard_job_times_out_keeps_the_task_and_allows_a_retry() {
+        let temp = TempDir::new("guard-job-timeout");
+        let mut daemon = daemon(&["a"], &temp);
+        let (release, waiting) = mpsc::channel::<()>();
+        let late_rules = Rules {
+            kill_switch: true,
+            ..Rules::default()
+        };
+        let job_rules = late_rules.clone();
+        run(async {
+            let started = Arc::new(AtomicBool::new(false));
+            let job_started = Arc::clone(&started);
+            daemon
+                .guard_job(Duration::from_millis(80), move |permit, _deadline| {
+                    let _permit = permit;
+                    job_started.store(true, Ordering::SeqCst);
+                    let _ = waiting.recv_timeout(Duration::from_secs(5));
+                    (Latch::default(), job_rules, None)
+                })
+                .await;
+            for _ in 0..200 {
+                if started.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(started.load(Ordering::SeqCst));
+            assert!(daemon.guard_task.is_some());
+
+            // Пока tracking-задача жива, повторный запуск не создаёт вторую.
+            let reran = Arc::new(AtomicBool::new(false));
+            let second = Arc::clone(&reran);
+            daemon
+                .guard_job(Duration::from_millis(50), move |_permit, _deadline| {
+                    second.store(true, Ordering::SeqCst);
+                    (Latch::default(), Rules::default(), None)
+                })
+                .await;
+            assert!(!reran.load(Ordering::SeqCst));
+
+            let _ = release.send(());
+            for _ in 0..200 {
+                daemon.drain_guard().await;
+                if daemon.guard_task.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(daemon.guard_task.is_none());
+            assert_eq!(daemon.gateway, Some(late_rules.clone()));
+
+            // После завершения задачи следующий guard снова запускается.
+            let next_rules = Rules {
+                kill_switch: false,
+                ..Rules::default()
+            };
+            let job_rules = next_rules.clone();
+            daemon
+                .guard_job(Duration::from_secs(1), move |permit, _deadline| {
+                    let _permit = permit;
+                    (Latch::default(), job_rules, None)
+                })
+                .await;
+            assert_eq!(daemon.gateway, Some(next_rules));
+            assert!(daemon.guard_task.is_none());
+        });
+    }
+
+    #[test]
+    fn guard_job_reports_a_busy_netfilter_queue_without_running_the_job() {
+        let temp = TempDir::new("guard-job-busy");
+        let mut daemon = daemon(&["a"], &temp);
+        run(async {
+            let _held = daemon.netfilter.gate.clone().lock_owned().await;
+            let before = tokio::time::Instant::now();
+            daemon
+                .guard_job(Duration::from_millis(50), |_permit, _deadline| {
+                    panic!("задача не должна запускаться при занятой очереди")
+                })
+                .await;
+            assert!(daemon.guard_task.is_none());
+            assert!(daemon.next_guard >= before + Duration::from_millis(40));
         });
     }
 

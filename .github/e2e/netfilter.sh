@@ -115,6 +115,20 @@ assert_clean() {
   done
 }
 
+echo "== SO_MARK: TCP и UDP возвращают заданную метку через getsockopt"
+in_client python3 - <<'PY' || fail "SO_MARK не виден через getsockopt для TCP/UDP"
+import socket
+
+SO_MARK = 36
+for kind, name in ((socket.SOCK_STREAM, "TCP"), (socket.SOCK_DGRAM, "UDP")):
+    with socket.socket(socket.AF_INET, kind) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, SO_MARK, 0x1234)
+        mark = sock.getsockopt(socket.SOL_SOCKET, SO_MARK)
+        if mark != 0x1234:
+            raise SystemExit(f"{name}: SO_MARK={mark:#x}, ожидалась 0x1234")
+print("  TCP и UDP: SO_MARK=0x1234")
+PY
+
 echo "== синтаксис эталонных правил (nft -c)"
 for file in "$golden"/*.nft; do
   in_client nft -c -f "$file" || fail "nft не принял $(basename "$file")"

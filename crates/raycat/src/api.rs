@@ -476,9 +476,9 @@ pub(crate) struct SocketFile {
     /// Открытый `O_PATH` дескриптор держит inode занятым, пока guard жив. Без него
     /// ядро может сразу переиспользовать номер inode для сокета нового демона, и
     /// сравнение dev/ino ошибочно признает чужой сокет своим. На некоторых ядрах и
-    /// в qemu-user `open(O_PATH)` на Unix-сокете возвращает `ENXIO`; тогда остаётся
-    /// сравнение dev/ino без удержания inode.
-    _pinned: Option<File>,
+    /// в qemu-user `open(O_PATH)` на Unix-сокете возвращает `ENXIO`; тогда Drop
+    /// работает fail-closed и сокет не удаляет (stale-сокет уберёт следующий старт).
+    pinned: Option<File>,
     dev: u64,
     ino: u64,
 }
@@ -486,13 +486,19 @@ pub(crate) struct SocketFile {
 impl SocketFile {
     pub(crate) fn new(path: &Path) -> Result<Self> {
         // O_PATH на Unix-сокете поддерживается не везде: qemu-user и некоторые
-        // контейнерные ядра отвечают ENXIO. Удержание inode — дополнительная защита,
-        // без него остаётся проверка dev/ino.
+        // контейнерные ядра отвечают ENXIO. Без удержания inode безопасно сокет не
+        // удалить, поэтому такой guard оставляет его до следующего `bind`.
         let pinned = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .ok();
+        Self::from_pinned(path, pinned)
+    }
+
+    /// Создаёт guard с уже открытым (или недоступным) `O_PATH`; вынесено для теста
+    /// fallback-ветки, когда ядро не поддерживает `O_PATH` на сокете.
+    fn from_pinned(path: &Path, pinned: Option<File>) -> Result<Self> {
         let meta = match &pinned {
             Some(file) => file
                 .metadata()
@@ -505,7 +511,7 @@ impl SocketFile {
         }
         Ok(Self {
             path: path.to_path_buf(),
-            _pinned: pinned,
+            pinned,
             dev: meta.dev(),
             ino: meta.ino(),
         })
@@ -514,10 +520,15 @@ impl SocketFile {
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
+        // Без удержанного O_PATH номер inode мог достаться новому сокету: fail-closed,
+        // оставляем файл. Следующий старт демона удалит stale-сокет в `remove_stale`.
+        if self.pinned.is_none() {
+            return;
+        }
         let Ok(meta) = fs::symlink_metadata(&self.path) else {
             return;
         };
-        // `_pinned` ещё открыт: его inode не мог достаться новому файлу, поэтому
+        // `pinned` ещё открыт: его inode не мог достаться новому файлу, поэтому
         // совпадение dev/ino действительно означает наш сокет.
         if meta.dev() == self.dev && meta.ino() == self.ino {
             let _ = fs::remove_file(&self.path);
@@ -986,10 +997,7 @@ mod tests {
         assert!(!shared.publish_nodes(sample_nodes()));
     }
 
-    // Поле `_pinned` намеренно с подчёркиванием: оно живёт ради дескриптора, а
-    // читает его только этот тест.
     #[test]
-    #[allow(clippy::used_underscore_binding)]
     fn the_socket_guard_removes_only_its_own_socket() {
         use std::os::unix::net::UnixListener;
 
@@ -997,8 +1005,19 @@ mod tests {
         let path = temp.path().join("raycat.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let guard = SocketFile::new(&path).unwrap();
+        let pins_inode = guard.pinned.is_some();
         drop(guard);
-        assert!(!path.exists());
+        if !pins_inode {
+            eprintln!("O_PATH на сокете недоступен: проверяю fail-closed поведение");
+            assert!(
+                path.exists(),
+                "без удержания inode сокет удалять нельзя: номер inode мог переиспользоваться"
+            );
+            drop(listener);
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        assert!(!path.exists(), "свой сокет с удержанным inode удаляется");
         drop(listener);
 
         let first = UnixListener::bind(&path).unwrap();
@@ -1006,15 +1025,31 @@ mod tests {
         drop(first);
         fs::remove_file(&path).unwrap();
         let second = UnixListener::bind(&path).unwrap();
-        // Поле с подчёркиванием намеренно: оно удерживает inode, а не читается в
-        // обычном коде; тест проверяет, что защита от переиспользования включена.
-        #[allow(clippy::used_underscore_binding)]
-        let pins_inode = guard._pinned.is_some();
         drop(guard);
-        if pins_inode {
-            assert!(path.exists(), "чужой сокет не должен удаляться");
-        }
+        assert!(path.exists(), "чужой сокет не должен удаляться");
         drop(second);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn the_socket_guard_without_op_path_leaves_a_stale_socket_to_the_next_start() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = TempDir::new("socket-guard-fallback");
+        let path = temp.path().join("raycat.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let guard = SocketFile::from_pinned(&path, None).unwrap();
+        assert!(guard.pinned.is_none(), "проверяется fallback без O_PATH");
+        drop(listener);
+        drop(guard);
+        assert!(
+            path.exists(),
+            "без удержания inode Drop не удаляет сокет (fail-closed)"
+        );
+
+        // Следующий старт демона убирает stale-сокет через remove_stale.
+        let replacement = bind(&path).unwrap();
+        drop(replacement);
         let _ = fs::remove_file(&path);
     }
 

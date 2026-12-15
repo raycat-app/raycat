@@ -550,7 +550,270 @@ fn subscription_status(sub: &Sub, now: u64) -> SubscriptionStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    use raycat_config::{Config, Env};
+    use raycat_proto::SpeedtestRequest;
+    use raycat_select::Warning;
+
     use super::*;
+    use crate::api::Shared;
+    use crate::daemon::ConfigFile;
+    use crate::speedtest;
+    use crate::store::Store;
+    use crate::testing::TempDir;
+
+    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn daemon(names: &[&str], temp: &TempDir) -> Daemon {
+        let mut text = String::new();
+        for name in names {
+            let _ = write!(
+                text,
+                "[[subscription]]\nname = \"{name}\"\nurl = \"https://{name}.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n"
+            );
+        }
+        let config = Config::from_toml_str(&text, &Env::new()).unwrap();
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let (shared, _commands) = Shared::new(super::super::initial_status(&config));
+        Daemon::new(
+            config,
+            ConfigFile::none(),
+            store,
+            "0d0af05ee8fd4dc29275718f2ce4dff1",
+            PathBuf::from("/run/raycat/xray-api.sock"),
+            speedtest::test_inbound(),
+            shared,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn command_settings_and_reload_are_answered_through_the_channel() {
+        let temp = TempDir::new("control-settings");
+        let mut daemon = daemon(&["a"], &temp);
+        run(async {
+            let (reply, mut answer) = oneshot::channel();
+            daemon.command(Command::Settings { reply }).await;
+            let view = answer.try_recv().unwrap().unwrap();
+            assert!(view.items.iter().any(|item| item.key == "ru_direct"));
+            assert!(
+                view.items
+                    .iter()
+                    .any(|item| item.key == "xhttp_connections")
+            );
+
+            let (reply, mut answer) = oneshot::channel();
+            daemon.command(Command::Reload { reply }).await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            assert!(matches!(
+                refusal,
+                Refusal::NotFound(_) | Refusal::Invalid(_)
+            ));
+
+            let request = raycat_proto::SettingsPatch {
+                changes: Vec::new(),
+                dry_run: true,
+            };
+            let (reply, mut answer) = oneshot::channel();
+            daemon
+                .command(Command::Patch {
+                    patch: request,
+                    reply,
+                })
+                .await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            assert!(matches!(refusal, Refusal::NotFound(_)));
+        });
+    }
+
+    #[test]
+    fn command_pin_update_and_speedtest_validate_their_input() {
+        let temp = TempDir::new("control-commands");
+        let mut daemon = daemon(&["a"], &temp);
+        run(async {
+            let (reply, mut answer) = oneshot::channel();
+            daemon
+                .command(Command::Pin {
+                    node: Some("без-косой".to_owned()),
+                    reply,
+                })
+                .await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            assert!(matches!(refusal, Refusal::Invalid(_)));
+
+            let (reply, mut answer) = oneshot::channel();
+            daemon.command(Command::Pin { node: None, reply }).await;
+            assert_eq!(answer.try_recv().unwrap().unwrap().node, None);
+
+            let (reply, mut answer) = oneshot::channel();
+            daemon
+                .command(Command::Update {
+                    subscription: Some("nope".to_owned()),
+                    reply,
+                })
+                .await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            assert!(matches!(refusal, Refusal::NotFound(ref text) if text.contains("nope")));
+            assert!(daemon.pending_updates.is_empty());
+
+            let (reply, mut answer) = oneshot::channel();
+            daemon
+                .command(Command::Update {
+                    subscription: None,
+                    reply,
+                })
+                .await;
+            assert_eq!(daemon.pending_updates.len(), 1);
+            let result = UpdateResult {
+                subscription: "a".to_owned(),
+                ok: true,
+                message: "узлов: 1".to_owned(),
+                nodes: Some(1),
+            };
+            daemon.complete_updates("a", &result);
+            let updates = answer.try_recv().unwrap().unwrap();
+            assert_eq!(updates.results, vec![result]);
+            assert!(daemon.pending_updates.is_empty());
+
+            let (reply, mut answer) = oneshot::channel();
+            let request = SpeedtestRequest {
+                node: None,
+                size: 1_000_000,
+                streams: Some(1),
+                url: None,
+            };
+            daemon.command(Command::Speedtest { request, reply }).await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            assert!(matches!(refusal, Refusal::Unavailable(_)));
+
+            let (ack, mut restored) = oneshot::channel();
+            daemon
+                .command(Command::SpeedtestRestore { pin: None, ack })
+                .await;
+            assert!(restored.try_recv().is_ok());
+        });
+    }
+
+    #[test]
+    fn check_api_hang_restarts_only_a_selected_xray_over_the_api_limit() {
+        let temp = TempDir::new("control-hang");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.xray_current = true;
+        daemon.process.set_test_pid(Some(4242));
+
+        // Процесс уже отмечен запущенным, но время старта ещё не записано.
+        daemon.check_api_hang();
+        assert_eq!(daemon.restart, Restart::Idle);
+
+        daemon.xray_started = Some(Instant::now());
+        daemon.check_api_hang();
+        assert_eq!(daemon.restart, Restart::Idle);
+
+        daemon.config.selection.check_interval = Duration::from_secs(30);
+        daemon.xray_started = Some(Instant::now() - Duration::from_secs(120));
+        daemon.check_api_hang();
+        assert_eq!(daemon.restart, Restart::Now);
+        assert_eq!(daemon.xray_crashes, 1);
+
+        // Пока перезапуск уже запланирован, счётчик не растёт повторно.
+        daemon.check_api_hang();
+        assert_eq!(daemon.xray_crashes, 1);
+
+        // Свежий ответ API снимает подозрение.
+        daemon.restart = Restart::Idle;
+        daemon.last_api_ok = Some(Instant::now() - Duration::from_secs(10));
+        daemon.check_api_hang();
+        assert_eq!(daemon.restart, Restart::Idle);
+
+        // Запущенный процесс без текущего конфига не выбирает узлы.
+        daemon.xray_current = false;
+        daemon.last_api_ok = None;
+        daemon.check_api_hang();
+        assert_eq!(daemon.restart, Restart::Idle);
+    }
+
+    async fn fake_api(temp: &TempDir) -> XrayApi {
+        let socket = temp.path().join("xray-api.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(stream);
+            }
+        });
+        XrayApi::connect(socket, Duration::from_secs(1))
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn apply_decision_emits_events_and_records_warnings_without_network_calls() {
+        let temp = TempDir::new("control-decision");
+        let mut daemon = daemon(&["a"], &temp);
+        let mut events = daemon.shared.subscribe();
+        let api = run(fake_api(&temp));
+
+        let warning = format!(
+            "выбор узла: {}",
+            Warning::PinNotFound {
+                subscription: "a".to_owned(),
+                node: "Nope".to_owned(),
+            }
+        );
+        let decision = Decision {
+            selected: None,
+            selected_id: None,
+            previous: Some("a/Old".to_owned()),
+            previous_id: Some("a/Old".to_owned()),
+            changed: true,
+            reason: Reason::NoCandidates,
+            warnings: vec![Warning::PinNotFound {
+                subscription: "a".to_owned(),
+                node: "Nope".to_owned(),
+            }],
+        };
+        run(daemon.apply_decision(&api, decision));
+        assert_eq!(daemon.last_reason.as_deref(), Some("нет узлов для выбора"));
+        let mut latch = daemon.selection_problem.clone();
+        assert_eq!(latch.level(&warning), Level::Debug);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::NodeChanged { from, to, reason }
+                if from.as_deref() == Some("a/Old") && to.is_none() && reason == "нет узлов для выбора"
+        ));
+
+        // Уже закреплённый в xray тег не требует RPC; для Pinned событие говорит
+        // «закреплён вручную», хотя причина в API длиннее.
+        daemon.pinned_in_xray = Some("node-001-main".to_owned());
+        let decision = Decision {
+            selected: Some("node-001-main".to_owned()),
+            selected_id: Some("a/One".to_owned()),
+            previous: Some("a/Old".to_owned()),
+            previous_id: Some("a/Old".to_owned()),
+            changed: true,
+            reason: Reason::Pinned {
+                node: "One".to_owned(),
+            },
+            warnings: Vec::new(),
+        };
+        run(daemon.apply_decision(&api, decision));
+        assert_eq!(
+            daemon.last_reason.as_deref(),
+            Some("закреплён вручную: «One»")
+        );
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::NodeChanged { reason, .. } if reason == "закреплён вручную"
+        ));
+    }
 
     #[test]
     fn the_tunnel_state_follows_xray_and_the_selected_node() {

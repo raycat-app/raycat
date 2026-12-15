@@ -144,6 +144,7 @@ in_list() {
 # Подстановка процесса, а не конвейер: ранний выход grep не должен ронять pipefail.
 log_has() { grep -q -- "$2" <(docker logs "$1" 2>&1); }
 rule_priority=5100
+route_table=7263
 rule_present() {
   grep -q "^$rule_priority:.*fwmark 0x52540000 .*lookup 7263" <("$@" ip -4 rule show)
 }
@@ -276,6 +277,15 @@ if [ "$mode" != main ]; then
   fi
   wait_for "forward-цепочка вернулась" 50 forward_present
   expect_via_node "$site" "${nodes_inet[@]}"
+
+  echo "== удалённая таблица nftables возвращается guard"
+  gateway_run nft delete table inet raycat
+  if gateway_run nft list table inet raycat >/dev/null 2>&1; then
+    fail "таблица nftables не удалилась"
+  fi
+  wait_for "таблица nftables вернулась" 50 gateway_run nft list table inet raycat
+  log_has "$gateway" "правила перехвата восстановлены" || fail "в журнале нет строки о восстановлении таблицы"
+  expect_via_node "$site" "${nodes_inet[@]}"
 fi
 if [ "$mode" = guard ]; then
   echo "e2e шлюза (восстановление правил): успех"
@@ -400,6 +410,20 @@ echo "== штатная остановка снимает правила, ава
 "${compose[@]}" --profile lifecycle up --detach holder gw2 >/dev/null
 wait_for "правила в пространстве holder" 60 docker exec "$holder" nft list table inet raycat
 wait_for "xray в gw2" 60 docker exec "$gw2" pidof xray
+
+echo "== netfilter cleanup при работающем демоне отказывает из-за lock и не ломает правила"
+cleanup_busy="$scratch/cleanup-busy.out"
+if docker exec "$holder" raycat netfilter cleanup >"$cleanup_busy" 2>&1; then
+  fail "netfilter cleanup прошёл при работающем gw2"
+fi
+grep -q 'другой экземпляр\|блокировку' "$cleanup_busy" ||
+  fail "непонятная ошибка блокировки cleanup: $(cat "$cleanup_busy")"
+docker exec "$holder" nft list table inet raycat >/dev/null ||
+  fail "cleanup при занятом lock удалил таблицу nftables"
+rule_present docker exec "$holder" ||
+  fail "cleanup при занятом lock удалил правило маршрутизации"
+echo "  при работающем gw2 cleanup отказан, правила целы"
+
 echo "== второй экземпляр в том же netns с другим state dir отказывается"
 "${compose[@]}" --profile lifecycle up --detach gw4 >/dev/null
 code=
@@ -425,6 +449,8 @@ if rule_present docker exec "$holder"; then
   fail "правило маршрутизации осталось после штатной остановки"
 fi
 echo "  после docker stop правил нет"
+docker exec "$holder" raycat netfilter cleanup >/dev/null ||
+  fail "netfilter cleanup не идемпотентен на уже снятых правилах"
 docker start "$gw2" >/dev/null
 wait_for "правила после повторного запуска" 60 docker exec "$holder" nft list table inet raycat
 docker kill --signal KILL "$gw2" >/dev/null
@@ -432,6 +458,39 @@ sleep 1
 docker exec "$holder" nft list table inet raycat >/dev/null || fail "после аварийного выхода правила исчезли"
 rule_present docker exec "$holder" || fail "после аварийного выхода исчезло правило маршрутизации"
 echo "  после аварийного выхода правила остались (kill switch)"
+
+echo "== netfilter cleanup снимает правила после аварии, не трогает чужую таблицу и маршрут"
+docker exec "$holder" ip -4 route add 198.18.0.0/24 dev lo table "$route_table"
+docker exec "$holder" nft add table ip raycat-e2e-foreign
+cleanup_out=$(docker exec "$holder" raycat netfilter cleanup 2>&1) ||
+  fail "netfilter cleanup после kill не снял правила: $cleanup_out"
+grep -q 'Правила перехвата сняты' <<<"$cleanup_out" || fail "неожиданный вывод cleanup: $cleanup_out"
+if docker exec "$holder" nft list table inet raycat >/dev/null 2>&1; then
+  fail "netfilter cleanup оставил таблицу inet raycat"
+fi
+if rule_present docker exec "$holder"; then
+  fail "netfilter cleanup оставил правило маршрутизации"
+fi
+docker exec "$holder" nft list table ip raycat-e2e-foreign >/dev/null ||
+  fail "netfilter cleanup удалил чужую таблицу nftables"
+docker exec "$holder" ip -4 route show table "$route_table" | grep -q '198\.18\.0\.0/24' ||
+  fail "netfilter cleanup удалил чужой маршрут в таблице $route_table"
+docker exec "$holder" nft delete table ip raycat-e2e-foreign
+docker exec "$holder" ip -4 route del 198.18.0.0/24 dev lo table "$route_table"
+echo "  cleanup снял свои правила, чужую таблицу и маршрут не тронул"
+
+echo "== netfilter cleanup не трогает чужую таблицу с именем raycat"
+docker exec "$holder" nft add table inet raycat
+docker exec "$holder" nft add chain inet raycat foreign '{ type filter hook input priority 0; }'
+foreign_same="$scratch/cleanup-foreign.out"
+if docker exec "$holder" raycat netfilter cleanup >"$foreign_same" 2>&1; then
+  fail "netfilter cleanup удалил чужую таблицу inet raycat"
+fi
+grep -q 'не raycat\|не трогаю' "$foreign_same" ||
+  fail "нет объяснения отказа для чужой таблицы raycat: $(cat "$foreign_same")"
+docker exec "$holder" nft list chain inet raycat foreign >/dev/null ||
+  fail "чужая таблица inet raycat изменена"
+docker exec "$holder" nft delete table inet raycat
 
 echo "== раздельная маршрутизация: адрес из direct идёт мимо узла, заблокированный домен не открывается"
 "${compose[@]}" --profile lifecycle up --detach holder2 gw3 >/dev/null

@@ -54,6 +54,9 @@ pub(crate) struct Process {
     /// Unix-сокет API: переживает падение xray, поэтому перед запуском он удаляется.
     api_socket: PathBuf,
     running: Option<Running>,
+    /// Подмена PID в тестах демона: проверка зависшего API без запуска xray.
+    #[cfg(test)]
+    test_pid: Option<u32>,
 }
 
 impl Process {
@@ -69,12 +72,23 @@ impl Process {
             memory_limit,
             api_socket,
             running: None,
+            #[cfg(test)]
+            test_pid: None,
         }
     }
 
     /// Номер процесса, пока xray работает.
     pub(crate) fn pid(&self) -> Option<u32> {
+        #[cfg(test)]
+        if let Some(pid) = self.test_pid {
+            return Some(pid);
+        }
         self.running.as_ref().and_then(|running| running.child.id())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_pid(&mut self, pid: Option<u32>) {
+        self.test_pid = pid;
     }
 
     /// `xray run -c <файл>`; должен вызываться внутри рантайма tokio. Перед запуском
