@@ -64,7 +64,8 @@ pub(crate) fn parse(body: &[u8]) -> Body {
         && let Some(decoded) = decode_whole(&text)
     {
         let (more_headers, more_routing) = leading_meta(&decoded);
-        headers.extend(more_headers);
+        let room = MAX_BODY_HEADERS.saturating_sub(headers.len());
+        headers.extend(more_headers.into_iter().take(room));
         routing = routing.or(more_routing);
         text = decoded;
     }
@@ -263,6 +264,8 @@ fn parse_links(text: &str) -> Content {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 
@@ -363,6 +366,38 @@ mod tests {
                 ("routing", "happ://routing/off"),
             ]
         );
+    }
+
+    #[test]
+    fn body_headers_are_capped_at_the_limit() {
+        let headers = |count: usize| -> String {
+            let mut out = String::new();
+            for index in 0..count {
+                let _ = writeln!(out, "#h{index}: {index}");
+            }
+            out
+        };
+        let at_limit = format!("{}{}", headers(MAX_BODY_HEADERS), links());
+        let body = parse(at_limit.as_bytes());
+        assert_eq!(body.headers.len(), MAX_BODY_HEADERS);
+        assert_eq!(names(&body).len(), 3);
+
+        let over_limit = format!("{}{}", headers(MAX_BODY_HEADERS + 1), links());
+        let body = parse(over_limit.as_bytes());
+        assert_eq!(body.headers.len(), MAX_BODY_HEADERS);
+        assert_eq!(body.headers.last().unwrap().0, "h127");
+        assert_eq!(names(&body).len(), 3);
+
+        // Заголовки снаружи и внутри base64 делят один предел.
+        let inner = format!(
+            "#profile-title: Внутри\n{}{}",
+            headers(MAX_BODY_HEADERS),
+            links()
+        );
+        let outer = format!("{}{}", headers(MAX_BODY_HEADERS), STANDARD.encode(inner));
+        let body = parse(outer.as_bytes());
+        assert_eq!(body.headers.len(), MAX_BODY_HEADERS);
+        assert!(body.headers.iter().all(|(name, _)| name != "profile-title"));
     }
 
     #[test]
@@ -518,6 +553,16 @@ mod tests {
 
     fn structured(rng: &mut Rng) -> String {
         let mut text = String::new();
+        if rng.below(8) == 0 {
+            let count = match rng.below(3) {
+                0 => MAX_BODY_HEADERS - 1,
+                1 => MAX_BODY_HEADERS,
+                _ => MAX_BODY_HEADERS + 1,
+            };
+            for index in 0..count {
+                let _ = writeln!(text, "#h{index}: {index}");
+            }
+        }
         for _ in 0..rng.below(8) {
             text.push_str(LINES[rng.below(LINES.len())]);
             text.push('\n');

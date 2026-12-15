@@ -151,6 +151,11 @@ jobs:
           dash -n .github/e2e/installer/container.sh
           mapfile -t bash_scripts < <(find .github -type f -name '*.sh' ! -path '.github/e2e/installer/container.sh' | LC_ALL=C sort)
           bash -n "${bash_scripts[@]}"
+      - name: "Скрипты: синтаксис Python"
+        if: ${{ !cancelled() }}
+        run: |
+          mapfile -t python_scripts < <(find .github -type f -name '*.py' | LC_ALL=C sort)
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile "${python_scripts[@]}"
       - name: Скрипты выпуска
         if: ${{ !cancelled() }}
         run: bash .github/release/test.sh
@@ -257,6 +262,47 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --all-features --locked
 
+  # Покрытие входит в PR-гейт и запуск main: отдельный job нужен для инструментации LLVM
+  # и своего кэша. Общий порог и per-file baseline для ключевых production-файлов проверяет
+  # .github/build/coverage.sh; раз в неделю то же самое гоняет coverage.yml.
+  coverage:
+    name: Покрытие строк
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
+          save-if: ${{ env.CACHE_SAVE }}
+          cache-on-failure: true
+          add-rust-environment-hash-key: false
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-llvm-cov
+      - name: Инструменты LLVM
+        run: rustup component add llvm-tools-preview
+      - name: Покрытие
+        env:
+          COVERAGE_JSON: ${{ runner.temp }}/coverage-summary.json
+          COVERAGE_REPORT: ${{ runner.temp }}/coverage-report.md
+        run: bash .github/build/coverage.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: |
+            ${{ runner.temp }}/coverage-summary.json
+            ${{ runner.temp }}/coverage-report.md
+          retention-days: 7
+          if-no-files-found: error
+
   msrv:
     name: Минимальная версия Rust
     needs: changes
@@ -285,6 +331,8 @@ jobs:
           add-rust-environment-hash-key: false
       - name: Проверка сборки
         run: cargo check --workspace --all-targets --all-features --locked
+      - name: Сборка тестов
+        run: cargo test --locked --no-run --workspace --all-features
 
   deny:
     name: Лицензии и уязвимости зависимостей
@@ -543,7 +591,7 @@ jobs:
           save-if: ${{ env.CACHE_SAVE }}
           cache-on-failure: true
           add-rust-environment-hash-key: false
-      - run: cargo test --locked --target aarch64-unknown-linux-musl
+      - run: cargo test --locked --all-features --target aarch64-unknown-linux-musl
 
   test-armv7:
     name: Тесты на armv7 (qemu)
@@ -565,7 +613,7 @@ jobs:
           save-if: ${{ env.CACHE_SAVE }}
           cache-on-failure: true
           add-rust-environment-hash-key: false
-      - run: cargo test --locked --target armv7-unknown-linux-musleabihf
+      - run: cargo test --locked --all-features --target armv7-unknown-linux-musleabihf
 
   image-amd64:
     name: Образ Docker (amd64)
@@ -947,6 +995,7 @@ jobs:
       - schema
       - dependency-review
       - test
+      - coverage
       - msrv
       - deny
       - workflows
@@ -1003,6 +1052,8 @@ jobs:
   # Публикует dev-выпуск тех же артефактов, что прошли этот запуск. С веток (ручной запуск CI)
   # идёт сухой прогон без публикации. Ручной запуск на main публикует по-настоящему: так можно
   # повторить выпуск вручную, а push от GITHUB_TOKEN CI не запускает.
+  # dev берёт RELEASE_APP_KEY из repository secret и не требует environment release:
+  # защищённое окружение с одобрением используется только stable-выпуском.
   release:
     name: Выпуск dev
     needs: [changes, result]

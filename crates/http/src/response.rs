@@ -414,6 +414,7 @@ fn inflate(decoder: impl Read, max: usize) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::io::{Cursor, Write};
 
     use flate2::Compression;
@@ -435,6 +436,23 @@ mod tests {
     fn compress(mut encoder: impl Write, data: &[u8]) {
         encoder.write_all(data).unwrap();
         encoder.flush().unwrap();
+    }
+
+    /// Ответ ровно из `total` байт заголовков (включая пустую строку в конце).
+    fn response_with_head_bytes(total: usize) -> Vec<u8> {
+        let mut raw = b"HTTP/1.1 200 OK\r\n".to_vec();
+        let mut remaining = total - raw.len() - 2;
+        while remaining > 0 {
+            let line_len = remaining.min(MAX_LINE_BYTES);
+            assert!(line_len >= 5, "недостаточно места для строки заголовка");
+            raw.extend_from_slice(b"X: ");
+            raw.extend_from_slice("a".repeat(line_len - 5).as_bytes());
+            raw.extend_from_slice(b"\r\n");
+            remaining -= line_len;
+        }
+        raw.extend_from_slice(b"\r\n");
+        assert_eq!(raw.len(), total);
+        raw
     }
 
     #[test]
@@ -485,11 +503,134 @@ mod tests {
     }
 
     #[test]
+    fn line_and_head_limits_are_exact() {
+        let status_prefix = "HTTP/1.1 200 ";
+        for extra in [0usize, 1] {
+            let reason_len = MAX_LINE_BYTES - status_prefix.len() - 2 + extra;
+            let raw = format!("{status_prefix}{}\r\n\r\n", "a".repeat(reason_len));
+            if extra == 0 {
+                let response = parse(raw.as_bytes());
+                assert_eq!(response.status, 200);
+                assert_eq!(response.reason.len(), reason_len);
+            } else {
+                let error = parse_err(raw.as_bytes(), 100);
+                assert!(error.contains("строка ответа"), "{error}");
+            }
+        }
+
+        let header_prefix = "X: ";
+        for extra in [0usize, 1] {
+            let value_len = MAX_LINE_BYTES - header_prefix.len() - 2 + extra;
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\n{header_prefix}{}\r\n\r\n",
+                "a".repeat(value_len)
+            );
+            if extra == 0 {
+                let response = parse(raw.as_bytes());
+                assert_eq!(response.header("x").unwrap().len(), value_len);
+            } else {
+                let error = parse_err(raw.as_bytes(), 100);
+                assert!(error.contains("строка ответа"), "{error}");
+            }
+        }
+
+        for total in [MAX_HEAD_BYTES - 1, MAX_HEAD_BYTES] {
+            let response = parse(&response_with_head_bytes(total));
+            assert!(response.headers.len() > 1);
+            assert_eq!(
+                response.header("x").unwrap().len(),
+                MAX_LINE_BYTES - "X: ".len() - 2
+            );
+        }
+        let error = parse_err(&response_with_head_bytes(MAX_HEAD_BYTES + 1), 100);
+        assert!(error.contains("заголовки ответа"), "{error}");
+    }
+
+    #[test]
+    fn trailer_and_chunk_boundaries_are_exact() {
+        let chunked =
+            |rest: &str| format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{rest}");
+        let mut trailers = String::new();
+        for index in 0..MAX_TRAILERS {
+            let _ = write!(trailers, "X-{index}: 1\r\n");
+        }
+        assert_eq!(
+            parse(chunked(&format!("0\r\n{trailers}\r\n")).as_bytes()).body,
+            Vec::<u8>::new()
+        );
+        let mut too_many = String::new();
+        for index in 0..=MAX_TRAILERS {
+            let _ = write!(too_many, "X-{index}: 1\r\n");
+        }
+        let error = parse_err(chunked(&format!("0\r\n{too_many}\r\n")).as_bytes(), 100);
+        assert!(error.contains("трейлера"), "{error}");
+
+        let sixteen = "0000000000000001";
+        assert_eq!(sixteen.len(), 16);
+        assert_eq!(
+            parse(chunked(&format!("{sixteen}\r\na\r\n0\r\n\r\n")).as_bytes()).body,
+            b"a"
+        );
+        let seventeen = "00000000000000001";
+        assert_eq!(seventeen.len(), 17);
+        let error = parse_err(
+            chunked(&format!("{seventeen}\r\na\r\n0\r\n\r\n")).as_bytes(),
+            100,
+        );
+        assert!(error.contains("размер чанка"), "{error}");
+    }
+
+    #[test]
+    fn body_limit_boundaries_are_exact() {
+        let max = 10;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {max}\r\n\r\n{}",
+            "x".repeat(max)
+        );
+        let response = read_response(&mut Cursor::new(raw.into_bytes()), "GET", max).unwrap();
+        assert_eq!(response.body.len(), max);
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            max + 1,
+            "x".repeat(max + 1)
+        );
+        assert!(parse_err(raw.as_bytes(), max).contains("лимита"));
+
+        let raw = format!("HTTP/1.0 200 OK\r\n\r\n{}", "x".repeat(max));
+        let response = read_response(&mut Cursor::new(raw.into_bytes()), "GET", max).unwrap();
+        assert_eq!(response.body.len(), max);
+        let raw = format!("HTTP/1.0 200 OK\r\n\r\n{}", "x".repeat(max + 1));
+        assert!(parse_err(raw.as_bytes(), max).contains("лимита"));
+
+        let chunked = |len: usize| {
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{len:x}\r\n{}\r\n0\r\n\r\n",
+                "x".repeat(len)
+            )
+        };
+        let raw = chunked(max);
+        let response = read_response(&mut Cursor::new(raw.into_bytes()), "GET", max).unwrap();
+        assert_eq!(response.body.len(), max);
+        let error = parse_err(chunked(max + 1).as_bytes(), max);
+        assert!(error.contains("лимита"), "{error}");
+    }
+
+    #[test]
     fn skips_interim_responses() {
         let r = parse(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         assert_eq!((r.status, &r.body[..]), (200, &b"ok"[..]));
         let flood = "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_INTERIM_RESPONSES + 1);
         assert!(parse_err(flood.as_bytes(), 100).contains("промежуточных"));
+        let at_limit = format!(
+            "{}HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_INTERIM_RESPONSES)
+        );
+        assert_eq!(parse(at_limit.as_bytes()).status, 200);
+        let over_limit = format!(
+            "{}HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_INTERIM_RESPONSES + 1)
+        );
+        assert!(parse_err(over_limit.as_bytes(), 100).contains("промежуточных"));
     }
 
     #[test]
@@ -610,6 +751,18 @@ mod tests {
             body = gz;
         }
         assert_eq!(decode(body, "gzip, gzip, gzip", 1024).unwrap(), b"data");
+
+        let mut at_limit = b"data".to_vec();
+        for _ in 0..MAX_ENCODINGS {
+            let mut gz = Vec::new();
+            compress(GzEncoder::new(&mut gz, Compression::default()), &at_limit);
+            at_limit = gz;
+        }
+        let encodings = ["gzip"; MAX_ENCODINGS].join(", ");
+        assert_eq!(decode(at_limit.clone(), &encodings, 1024).unwrap(), b"data");
+        let over_limit = ["gzip"; MAX_ENCODINGS + 1].join(", ");
+        let error = format!("{:#}", decode(at_limit, &over_limit, 1024).unwrap_err());
+        assert!(error.contains("Content-Encoding"), "{error}");
 
         let mut too_many = b"data".to_vec();
         for _ in 0..5 {
@@ -756,6 +909,14 @@ mod tests {
     ];
 
     fn sample(rng: &mut Rng) -> Vec<u8> {
+        if rng.below(32) == 0 {
+            let total = match rng.below(3) {
+                0 => MAX_HEAD_BYTES - 1,
+                1 => MAX_HEAD_BYTES,
+                _ => MAX_HEAD_BYTES + 1,
+            };
+            return response_with_head_bytes(total);
+        }
         if rng.below(4) == 0 {
             return rng.bytes(1024);
         }

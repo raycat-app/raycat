@@ -14,7 +14,7 @@ on:
         required: true
     secrets:
       RELEASE_APP_KEY:
-        description: Закрытый ключ приложения из environment release, которое ставит теги выпусков
+        description: Закрытый ключ приложения из repository secret (environment release с одобрением — только у stable)
         required: false
 
 permissions: {}
@@ -257,8 +257,9 @@ jobs:
     needs: [version, files, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # RELEASE_APP_KEY берётся из environment secret release, а не из repository secret.
-    environment: release
+    # dev-выпуск не использует защищённый environment: RELEASE_APP_KEY приходит из
+    # repository secret, а environment release с одобрением оставлен только у stable.
+    # Иначе автоматический запуск из ci.yml на push main пропускает publish.
     permissions:
       contents: write
       id-token: write
