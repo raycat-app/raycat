@@ -95,7 +95,9 @@ in_list() {
 
 # Подстановка процесса, а не конвейер: ранний выход grep не должен ронять pipefail.
 log_has() { grep -q -- "$2" <(docker logs "$1" 2>&1); }
-rule_present() { grep -q 7263 <(router_run ip -4 rule show); }
+rule_present() {
+  grep -q '^5100:.*fwmark 0x52540000 .*lookup 7263' <(router_run ip -4 rule show)
+}
 tables_present() { router_run nft list table inet raycat; }
 
 # Ответ сайта — адрес, с которого к нему пришли.
@@ -340,7 +342,7 @@ alive "демон убит" wan lan wan-new
 refused_all
 docker start "$daemon" >/dev/null
 wait_for "трафик через узел после аварии" 90 via_node "$canary"
-[ "$(router_run ip -4 rule show | grep -c 7263)" = 1 ] || fail "после перезапуска не одно правило маршрутизации"
+[ "$(router_run ip -4 rule show | grep -c '^5100:.*lookup 7263')" = 1 ] || fail "после перезапуска не одно правило маршрутизации"
 alive "демон перезапущен после аварии" wan lan wan-new
 
 echo "e2e шлюза для локальной сети: успех"

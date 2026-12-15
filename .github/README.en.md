@@ -205,7 +205,7 @@ lan = true
 lan_interface = "eth1"     # the interface facing the local network
 ```
 
-Without `lan_interface`, raycat picks a private interface that has no default route: a WAN interface with `default` is never a candidate. If there are several private interfaces (for example, LAN and Docker), this is an error and `lan_interface` is required; if the only interface carries the default route, raycat warns. Always set `lan_interface` explicitly on a multi-homed host.
+Without `lan_interface`, raycat picks the only private interface. If there are several private interfaces (for example, LAN and Docker, even when one of them carries the default route), this is an error and `lan_interface` is required; if the only interface carries the default route, raycat warns. Always set `lan_interface` explicitly on a multi-homed host.
 
 On the device or in your router's DHCP, set the server's address as the gateway and DNS server. Enabling `ip_forward` is not required, and SSH and other host services keep working. `raycat check` shows the intercepted interface and subnets. If the interface address or subnet changes, the daemon recalculates them at most every 5 minutes and replaces the rules.
 
@@ -240,7 +240,7 @@ These override values from the settings file, which is convenient in Docker.
 
 **`raycat status` reports that the daemon is not running.** Check `sudo systemctl status raycat` and `journalctl -u raycat -n 100`. Client commands are run with `sudo`.
 
-**Interception rules remain after a crash.** The daemon removes them itself, the service's `ExecStopPost` retries on stop, and the installer does so on uninstall. If the process was killed (`kill -9`, OOM, power loss), run:
+**Interception rules remain after a crash.** The daemon removes them itself on a normal stop, and the installer does so on uninstall. If the process was killed (`kill -9`, OOM, power loss), run:
 
 ```sh
 sudo systemctl stop raycat
@@ -249,7 +249,7 @@ sudo raycat netfilter cleanup
 
 `netfilter cleanup` is idempotent, needs neither xray nor subscriptions, and takes the routing table and marks from `/etc/raycat/config.toml` when it is readable; otherwise it uses the defaults. Without this, the rules may keep the kill switch active after a reboot.
 
-**A second instance does not start.** Only one process owns the interception rules: the daemon holds `/var/lib/raycat/netfilter.lock` (in Docker, on the state volume) for its whole lifetime. Stop the extra instance: `sudo systemctl stop raycat` or `docker stop …`.
+**A second instance does not start.** Only one process owns the interception rules: the daemon holds a `flock` on the network namespace inode (`/proc/self/ns/net`) for its whole lifetime, so a second instance in the same netns sees it even with a different state directory. Stop the extra instance: `sudo systemctl stop raycat` or `docker stop …`.
 
 **The gateway does not start in Docker.** It requires `cap_add: [NET_ADMIN]` and `dns: [1.1.1.1]`, as in the example.
 

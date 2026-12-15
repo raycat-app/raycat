@@ -71,7 +71,7 @@ pub fn ruleset(rules: &Rules) -> Result<String> {
     push(0, format!("add table {FAMILY} {TABLE}"));
     push(0, format!("delete table {FAMILY} {TABLE}"));
     push(0, format!("table {FAMILY} {TABLE} {{"));
-    output_chain(&mut push, &parts);
+    output_chain(&mut push, &parts, rules.intercept_ipv6);
     push(0, String::new());
     prerouting_chain(&mut push, &parts, rules.intercept_ipv6);
     push(0, String::new());
@@ -134,7 +134,7 @@ impl LanParts {
 
 type Push<'a> = &'a mut dyn FnMut(usize, String);
 
-fn output_chain(push: Push, parts: &Parts) {
+fn output_chain(push: Push, parts: &Parts, ipv6: bool) {
     let Parts {
         own,
         mark,
@@ -162,6 +162,16 @@ fn output_chain(push: Push, parts: &Parts) {
         2,
         format!("{v4_only}meta l4proto {{ tcp, udp }} th dport 53 meta mark set {mark} return"),
     );
+    if !ipv6 {
+        push(
+            2,
+            "# IPv6 не перехватывается: DNS к ULA и link-local наружу не выпускаем".to_owned(),
+        );
+        push(
+            2,
+            "meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop".to_owned(),
+        );
+    }
     push(
         2,
         "# приватные сети, multicast и broadcast идут напрямую".to_owned(),
@@ -248,6 +258,11 @@ fn lan_intercept(push: Push, parts: &Parts, lan: &LanParts) {
             lan.interface
         ),
     );
+    push(
+        2,
+        "# ответы устройств (проброс портов) идут мимо перехвата".to_owned(),
+    );
+    push(2, format!("{from} ct direction reply return"));
     for proto in ["tcp", "udp"] {
         push(
             2,
@@ -519,6 +534,28 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_dns_is_not_released_when_ipv6_is_not_intercepted() {
+        let lines = lines_of(&Rules::default());
+        let dns = position(
+            &lines,
+            "meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop",
+        );
+        let bypass = position(&lines, "ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } return");
+        assert!(dns < bypass, "DNS по IPv6 должен блокироваться до bypass");
+
+        let lines = lines_of(&Rules {
+            intercept_ipv6: true,
+            ..Rules::default()
+        });
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == "meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 drop"),
+            "при перехвате IPv6 DNS не блокируется, а идёт в xray"
+        );
+    }
+
+    #[test]
     fn kill_switch_allows_only_safe_paths_and_rejects_last() {
         let rules = Rules {
             kill_switch: true,
@@ -612,6 +649,12 @@ mod tests {
     #[test]
     fn lan_devices_are_intercepted_before_routing_with_the_same_mark() {
         let lines = lines_of(&lan_rules(true));
+        let reply = lines
+            .iter()
+            .position(|line| {
+                line.starts_with("iifname \"eth1\"") && line.ends_with("ct direction reply return")
+            })
+            .unwrap_or_else(|| panic!("нет возврата ответов устройств"));
         let dns = position(&lines, "th dport 53 meta mark set 0x52540000 tproxy");
         let host = position(
             &lines,
@@ -625,7 +668,7 @@ mod tests {
             &lines,
             "meta l4proto tcp meta mark set 0x52540000 tproxy ip to :12345 accept",
         );
-        assert!(dns < host && host < direct && direct < all);
+        assert!(reply < dns && dns < host && host < direct && direct < all);
         let intercepting = lines
             .iter()
             .filter(|line| line.contains("tproxy") && line.starts_with("iifname \"eth1\""))

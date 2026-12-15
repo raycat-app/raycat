@@ -133,7 +133,10 @@ in_list() {
 
 # Подстановка процесса, а не конвейер: ранний выход grep не должен ронять pipefail.
 log_has() { grep -q -- "$2" <(docker logs "$1" 2>&1); }
-rule_present() { grep -q 7263 <("$@" ip -4 rule show); }
+rule_priority=5100
+rule_present() {
+  grep -q "^$rule_priority:.*fwmark 0x52540000 .*lookup 7263" <("$@" ip -4 rule show)
+}
 # Пересылка закрыта: в forward есть завершающий drop.
 forward_present() {
   gateway_run nft list chain inet raycat forward 2>/dev/null |
@@ -244,7 +247,7 @@ echo "  IPv6-адрес $v6 есть, TCP и ICMP отклоняются"
 
 if [ "$mode" != main ]; then
   echo "== правила возвращаются, если их сбросили"
-  gateway_run ip -4 rule del fwmark 0x52540000 lookup 7263 priority 7263
+  gateway_run ip -4 rule del fwmark 0x52540000 lookup 7263 priority "$rule_priority"
   if rule_present docker exec "$gateway"; then
     fail "правило маршрутизации не удалилось"
   fi
