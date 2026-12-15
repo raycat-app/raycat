@@ -99,6 +99,9 @@ fn base_command() -> Command {
                 "Проверить настройки, собрать конфиг xray из кэша подписок и прогнать xray run -test",
                 "raycat check [ПАРАМЕТРЫ]",
             )
+            .after_help(
+                "Примеры:\n  sudo raycat check\n  sudo raycat check --config ./config.toml",
+            )
             .arg(config_option()),
         )
         .subcommand(config_command())
@@ -107,6 +110,9 @@ fn base_command() -> Command {
                 "fetch",
                 "Разово запросить подписку без применения: заголовки, сведения провайдера, узлы, проблемы",
                 "raycat fetch [ПАРАМЕТРЫ] <ПОДПИСКА>",
+            )
+            .after_help(
+                "Примеры:\n  sudo raycat fetch основная\n  sudo raycat fetch backup --config ./config.toml",
             )
             .arg(config_option())
             .arg(
@@ -177,7 +183,7 @@ fn init_command() -> Command {
         "raycat init [ПАРАМЕТРЫ]",
     )
     .after_help(
-        "Примеры:\n  sudo raycat init\n  sudo raycat init --force\n  printf '%s\\n' \"$URL\" | sudo raycat init --subscription-file - --mode gateway",
+        "Примеры:\n  sudo raycat init\n  sudo raycat init --force\n  printf '%s\\n' \"$URL\" | sudo raycat init --subscription-file - --force --mode gateway --app happ --platform windows",
     )
     .arg(config_option())
     .arg(
@@ -433,9 +439,9 @@ fn netfilter_command() -> Command {
             "raycat netfilter cleanup [ПАРАМЕТРЫ]",
         )
         .after_help(
-            "Команда идемпотентна: если правил нет, это не ошибка. Когда есть файл настроек, \
-             берутся его метки и таблица; иначе — значения по умолчанию. Перед запуском \
-             остановите службу: sudo systemctl stop raycat.",
+            "Команда идемпотентна: если правил нет, это не ошибка. Метка перехвата, таблица \
+             маршрутизации и таблица nftables фиксированы; файл настроек читается только для \
+             проверки. Перед запуском остановите службу: sudo systemctl stop raycat.",
         )
         .arg(config_option()),
     )

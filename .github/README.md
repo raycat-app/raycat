@@ -36,6 +36,8 @@ raycat получает VPN-подписку у провайдера и подд
 
 ### Docker
 
+Образы публикуются только для amd64 и arm64; для 32-битного Raspberry Pi (armv7) используйте установщик или архивы.
+
 Через VPN направляются только контейнеры, подключённые к raycat. Остальные контейнеры и сам сервер работают без изменений.
 
 `raycat/config.toml`:
@@ -98,18 +100,19 @@ docker compose exec raycat raycat tui
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh
-printf '%s\n' "$URL" | sudo raycat init --subscription-file - --force
+sudo raycat init --force      # ссылка вводится скрыто; мастер спросит приложение, платформу и режим
 sudo systemctl start raycat
 sudo raycat tui
 ```
 
 > [!TIP]
-> Не передавайте ссылку подписки флагом `--subscription`: она остаётся в `/proc/<pid>/cmdline` и истории оболочки. `--subscription-file -` читает её из stdin, а `--subscription-file ПУТЬ` — из файла с правами `0600`.
+> В `sudo raycat init --force` ссылка подписки вводится скрыто и не остаётся в истории. Не передавайте её флагом `--subscription`: она видна в `/proc/<pid>/cmdline` и истории оболочки. Для автоматизации без терминала: `printf '%s\n' "$URL" | sudo raycat init --subscription-file - --force --mode gateway --app happ --platform windows`; без TTY неуказанные флаги получают значения по умолчанию (happ/windows/proxy), а `init` печатает выбранные значения и подсказку. `--subscription-file ПУТЬ` читает ссылку из файла с правами `0600`.
 
 Установщик проверяет происхождение архива через `gh attestation verify` и workflow
-`release-stable.yml` (для `--channel dev` — `release-dev.yml`). Нужен `gh`: без него установка
-останавливается до изменений. Отключить проверку явно: `--no-attestation`, задать свой
-workflow: `--signer-workflow владелец/репозиторий/.github/workflows/файл.yml`.
+`release-stable.yml` (для `--channel dev` — `release-dev.yml`). Нужен `gh` с выполненным
+`gh auth login`: без него установка останавливается до изменений. Отключить проверку явно:
+`--no-attestation`, задать свой workflow:
+`--signer-workflow владелец/репозиторий/.github/workflows/файл.yml`.
 
 <p align="right"><a href="#raycat">наверх</a></p>
 
@@ -155,7 +158,7 @@ workflow: `--signer-workflow владелец/репозиторий/.github/wor
 <tr><td>Исключить узел из автовыбора</td><td>вкладка <kbd>2</kbd> «Узлы», <kbd>x</kbd></td><td>маска <code>deny</code> в настройках подписки</td></tr>
 <tr><td>Изменить маски подписки</td><td>вкладка <kbd>3</kbd> «Подписки», <kbd>m</kbd></td><td><code>allow</code>, <code>deny</code> и <code>priority</code> в файле настроек</td></tr>
 <tr><td>Изменить настройки</td><td>вкладка <kbd>5</kbd></td><td>файл настроек и <code>raycat reload</code></td></tr>
-<tr><td>Проверить файл настроек</td><td>—</td><td><code>raycat check</code></td></tr>
+<tr><td>Проверить файл настроек</td><td>—</td><td><code>sudo raycat check</code></td></tr>
 <tr><td>Снять правила после аварии</td><td>—</td><td><code>sudo systemctl stop raycat; sudo raycat netfilter cleanup</code></td></tr>
 </table>
 
@@ -210,7 +213,7 @@ lan_interface = "eth1"     # интерфейс, в который смотри�
 
 Без `lan_interface` raycat выбирает единственный частный интерфейс. Если частных интерфейсов несколько (например, LAN и Docker, даже когда один из них несёт маршрут по умолчанию), это ошибка с требованием указать `lan_interface`; если единственный интерфейс несёт маршрут по умолчанию, raycat предупреждает. На многопортовом хосте всегда задавайте `lan_interface` явно.
 
-На устройстве или в DHCP маршрутизатора укажите адрес сервера в качестве шлюза и DNS-сервера. Включать `ip_forward` не требуется, SSH и другие службы хоста продолжают работать. `raycat check` показывает перехватываемый интерфейс и подсети. Если адрес интерфейса или подсеть сменятся, демон пересчитает их не чаще раза в 5 минут и заменит правила.
+На устройстве или в DHCP маршрутизатора укажите адрес сервера в качестве шлюза и DNS-сервера. Включать `ip_forward` не требуется, SSH и другие службы хоста продолжают работать. `sudo raycat check` показывает перехватываемый интерфейс и подсети. Если адрес интерфейса или подсеть сменятся, демон пересчитает их не чаще раза в 5 минут и заменит правила.
 
 </details>
 
@@ -226,11 +229,13 @@ lan_interface = "eth1"     # интерфейс, в который смотри�
 <tr><td><code>RAYCAT_SUBSCRIPTION</code>, <code>RAYCAT_SUBSCRIPTION_FILE</code></td><td>ссылка первой подписки или файл с ней</td></tr>
 <tr><td><code>RAYCAT_APP</code>, <code>RAYCAT_PLATFORM</code></td><td>приложение и платформа первой подписки</td></tr>
 <tr><td><code>RAYCAT_MODE</code>, <code>RAYCAT_KILL_SWITCH</code>, <code>RAYCAT_LAN</code>, <code>RAYCAT_LISTEN</code></td><td>режим работы</td></tr>
-<tr><td><code>RAYCAT_PROXY_AUTH</code>, <code>RAYCAT_PROXY_AUTH_FILE</code></td><td>логин и пароль прокси</td></tr>
+<tr><td><code>RAYCAT_PROXY_AUTH</code>, <code>RAYCAT_PROXY_AUTH_FILE</code></td><td>логин и пароль прокси: <code>логин:пароль</code>, логин 1–128, пароль 8–128 символов</td></tr>
 <tr><td><code>RAYCAT_SEED</code>, <code>RAYCAT_LOG</code></td><td>устройство и уровень журнала</td></tr>
-<tr><td><code>RAYCAT_DNS</code></td><td>DNS-серверы для служебных запросов вместо <code>resolv.conf</code>; без него при отсутствии пригодного сервера используется <code>1.1.1.1</code>/<code>8.8.8.8</code> с предупреждением</td></tr>
+<tr><td><code>RAYCAT_DNS</code></td><td>DNS-серверы для служебных HTTP-запросов raycat (подписки, проверка узлов) вместо <code>/etc/resolv.conf</code>, формат <code>ip[,ip]</code>; без него при отсутствии пригодного сервера используется <code>1.1.1.1</code>/<code>8.8.8.8</code> с предупреждением. На <code>[dns].resolvers</code> для xray/fakedns не влияет</td></tr>
 <tr><td><code>RAYCAT_CONFIG</code>, <code>RAYCAT_STATE_DIR</code>, <code>RAYCAT_SOCKET</code></td><td>пути</td></tr>
 </table>
+
+<code>[dns].resolvers</code> задаёт DNS только для xray и fakedns; служебные HTTP-запросы raycat берут серверы из <code>RAYCAT_DNS</code> или <code>/etc/resolv.conf</code>.
 
 </details>
 
@@ -239,7 +244,7 @@ lan_interface = "eth1"     # интерфейс, в который смотри�
 
 <br>
 
-**Провайдер не выдаёт узлы.** Выполните `raycat fetch <подписка>`: команда покажет ответ провайдера. Ошибки 403 и 404 обычно означают, что требуется другое приложение или платформа. Также возможны исчерпанный лимит устройств или истёкший срок подписки.
+**Провайдер не выдаёт узлы.** Выполните `sudo raycat fetch <подписка>`: команда покажет ответ провайдера. Ошибки 403 и 404 обычно означают, что требуется другое приложение или платформа. Также возможны исчерпанный лимит устройств или истёкший срок подписки.
 
 **`raycat status` сообщает, что демон не запущен.** Проверьте `sudo systemctl status raycat` и `journalctl -u raycat -n 100`. Клиентские команды выполняются через `sudo`.
 
@@ -250,15 +255,15 @@ sudo systemctl stop raycat
 sudo raycat netfilter cleanup
 ```
 
-`netfilter cleanup` идемпотентна, не требует xray и подписок и берёт метки и номер таблицы из `/etc/raycat/config.toml`, если файл читается; иначе — значения по умолчанию. Без этого правила могут держать kill switch и после перезагрузки.
+`netfilter cleanup` идемпотентна и не требует xray и подписок: имя таблицы nftables, метка перехвата и таблица маршрутизации фиксированы, а `/etc/raycat/config.toml` читается только для проверки (если файл не читается, выводится предупреждение и используются значения по умолчанию).
 
-**Второй экземпляр не запускается.** Правилами перехвата владеет один процесс: демон всё время работы держит блокировку `flock` на inode сетевого пространства имён (`/proc/self/ns/net`), поэтому второй экземпляр в том же netns видит её даже с другим каталогом состояния. Остановите лишний экземпляр: `sudo systemctl stop raycat` или `docker stop …`.
+**Второй экземпляр не запускается.** Правилами перехвата владеет один процесс в одном сетевом пространстве имён: демон всё время работы держит `flock` на inode `/proc/self/ns/net`. Файла блокировки нет, а область действия — один netns. В Docker у каждого контейнера свой netns, поэтому блокировки независимы; общий netns бывает только при `network_mode: host`, `network_mode: service:<сервис>` или `network_mode: container:<контейнер>` (например, `service:raycat`). Остановите лишний экземпляр в том же netns: `sudo systemctl stop raycat` или `docker stop …`.
 
 **Шлюз в Docker не запускается.** Требуются `cap_add: [NET_ADMIN]` и `dns: [1.1.1.1]`, как в примере.
 
 **Настройки из интерфейса не сохраняются в Docker.** Монтируйте каталог, а не отдельный файл, как в примере.
 
-**Низкая скорость на Raspberry Pi 3 и 4.** Эти процессоры не поддерживают аппаратное ускорение AES. Установщик выбирает подходящую сборку автоматически; в Docker используйте тег с суффиксом `-noaes`, например `:latest-noaes`.
+**Низкая скорость на Raspberry Pi 3 и 4.** Эти процессоры не поддерживают аппаратное ускорение AES. Установщик выбирает подходящую сборку автоматически, включая `-noaes` для arm64 и armv7; 32-битный Pi (armv7) ставьте установщиком или из архива. Docker-образы есть только для amd64 и arm64, а тег `-noaes` — только для arm64: на 64-битном Pi используйте, например, `:latest-noaes`.
 
 </details>
 
@@ -269,10 +274,12 @@ sudo raycat netfilter cleanup
 
 Выпуски выходят по двум каналам. `dev` собирается из каждого изменения, `stable` выпускается автоматически после выдержки сборки на канале dev. Обновления Xray-core и исправления уязвимостей выпускаются без выдержки. Для обновления установки на сервере повторите команду установки, настройки сохраняются. Перед перезапуском установщик проверяет, что новый raycat читает настройки. Если настройки не приняты или служба не поднялась, бинарники и юнит возвращаются к прежней версии, служба запускается снова, а установка завершается с кодом ошибки. При первой установке прежней версии нет, поэтому установщик только сообщает об ошибке. Удаление: `curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh -s -- --uninstall` (или скачайте `install.sh` и выполните `sudo sh install.sh --uninstall`).
 
-Архивы и образы подписаны аттестациями GitHub:
+Архивы и образы подписаны аттестациями GitHub. Для проверки архивов войдите в GitHub CLI (`gh auth login`), а для образа из ghcr.io — в реестр (`docker login ghcr.io`):
 
 ```sh
+gh auth login
 gh attestation verify raycat-X.Y.Z-x86_64-linux-musl.tar.gz --repo raycat-app/raycat
+docker login ghcr.io
 gh attestation verify oci://ghcr.io/raycat-app/raycat:latest --repo raycat-app/raycat
 ```
 

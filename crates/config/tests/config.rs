@@ -312,6 +312,16 @@ fn xhttp_connections_must_be_a_number() {
 }
 
 #[test]
+fn xray_path_must_be_absolute() {
+    let list = problems(&format!("{OK_SUB}\n[xray]\npath = \"bin/xray\"\n"));
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert!(has(&list, "xray.path"), "{list:?}");
+    assert!(list[0].contains("абсолютный"), "{list:?}");
+    let config = parse(&format!("{OK_SUB}\n[xray]\npath = \"/opt/xray/xray\"\n"));
+    assert_eq!(config.xray.path, PathBuf::from("/opt/xray/xray"));
+}
+
+#[test]
 fn gateway_defaults_keep_the_kill_switch_on() {
     let config = parse(&format!("{OK_SUB}\n[mode]\ntype = \"gateway\"\n"));
     assert_eq!(
@@ -642,6 +652,8 @@ fn other_section_errors() {
             "dns.resolvers",
         ),
         ("[xray]\npath = \"\"", "xray.path"),
+        ("[xray]\npath = \"xray\"", "xray.path"),
+        ("[xray]\npath = \"./bin/xray\"", "xray.path"),
         ("[xray]\nmemory_limit = \"8MiB\"", "xray.memory_limit"),
         ("[xray]\nmemory_limit = \"17GiB\"", "xray.memory_limit"),
         ("[xray]\nmemory_limit = \"lots\"", "xray.memory_limit"),

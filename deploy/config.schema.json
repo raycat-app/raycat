@@ -10,7 +10,7 @@
       "$ref": "#/$defs/RawDevice"
     },
     "dns": {
-      "description": "DNS-серверы, которыми пользуется raycat.",
+      "description": "DNS-серверы для xray и fakedns. Служебные HTTP-запросы raycat (подписки, проверка узлов) их не используют: для них есть переменная окружения `RAYCAT_DNS`.",
       "$ref": "#/$defs/RawDns"
     },
     "log": {
@@ -30,11 +30,12 @@
       "$ref": "#/$defs/RawSelection"
     },
     "subscription": {
-      "description": "Подписки (`[[subscription]]`): первая основная, остальные резервные.",
+      "description": "Подписки (`[[subscription]]`): первая основная, остальные резервные. Нужна хотя бы одна, если подписка не задана переменными окружения.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/RawSubscription"
-      }
+      },
+      "minItems": 1
     },
     "xray": {
       "description": "Исполняемый файл и параметры xray.",
@@ -42,6 +43,9 @@
     }
   },
   "additionalProperties": false,
+  "required": [
+    "subscription"
+  ],
   "$defs": {
     "RawDevice": {
       "type": "object",
@@ -99,17 +103,20 @@
       "additionalProperties": false
     },
     "RawDns": {
+      "description": "DNS-серверы для самого xray и fakedns; служебные HTTP-запросы raycat используют `RAYCAT_DNS` или `/etc/resolv.conf`.",
       "type": "object",
       "properties": {
         "resolvers": {
-          "description": "IP-адреса DNS-серверов: от 1 до 8. По умолчанию `1.1.1.1` и `8.8.8.8`.",
+          "description": "IP-адреса DNS-серверов для xray и fakedns: от 1 до 8. По умолчанию `1.1.1.1` и `8.8.8.8`. Не влияет на служебные HTTP-запросы raycat (`RAYCAT_DNS`).",
           "type": [
             "array",
             "null"
           ],
           "items": {
             "type": "string"
-          }
+          },
+          "maxItems": 8,
+          "minItems": 1
         }
       },
       "additionalProperties": false
@@ -137,7 +144,7 @@
       "type": "object",
       "properties": {
         "auth": {
-          "description": "Вход в прокси: `off` или `логин:пароль`, логин и пароль до 128 символов каждый. Обязателен, если прокси слушает не петлевой адрес, например `0.0.0.0`; `off` снимает это требование. Нельзя вместе с `auth_file`. Это секрет.",
+          "description": "Вход в прокси: `off` или `логин:пароль`: логин от 1 до 128 символов, пароль от 8 до 128 символов. Обязателен, если прокси слушает не петлевой адрес, например `0.0.0.0`; `off` снимает это требование. Нельзя вместе с `auth_file`. Это секрет.",
           "type": [
             "string",
             "null"
@@ -264,7 +271,40 @@
           "maxItems": 4096
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "domains": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "domains"
+          ]
+        },
+        {
+          "properties": {
+            "ips": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "ips"
+          ]
+        }
+      ],
+      "dependentRequired": {
+        "domains": [
+          "action"
+        ],
+        "ips": [
+          "action"
+        ]
+      },
+      "required": [
+        "action"
+      ]
     },
     "RawSelection": {
       "type": "object",
@@ -409,7 +449,33 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "dependentRequired": {
+        "url": [
+          "app",
+          "platform"
+        ],
+        "url_file": [
+          "app",
+          "platform"
+        ]
+      },
+      "oneOf": [
+        {
+          "required": [
+            "url"
+          ]
+        },
+        {
+          "required": [
+            "url_file"
+          ]
+        }
+      ],
+      "required": [
+        "app",
+        "platform"
+      ]
     },
     "RawXray": {
       "type": "object",
@@ -422,11 +488,12 @@
           ]
         },
         "path": {
-          "description": "Путь к исполняемому файлу xray. По умолчанию `/usr/libexec/raycat/xray`.",
+          "description": "Абсолютный путь к исполняемому файлу xray, например `/usr/libexec/raycat/xray`. По умолчанию `/usr/libexec/raycat/xray`. При запуске от root файл должен принадлежать root, быть исполняемым (обычно 0755), без права записи для группы и всех, а каталоги в пути — без записи для всех.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "pattern": "^/"
         },
         "tcp_congestion": {
           "description": "Алгоритм управления перегрузкой TCP: `auto` (BBR, если хост это позволяет), `off` или имя алгоритма ядра, например `bbr` или `cubic`. До 15 символов: латиница, цифры, «-» и «_». По умолчанию `auto`.",
