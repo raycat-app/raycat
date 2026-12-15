@@ -19,8 +19,9 @@ pub(super) const HISTORY: usize = 8;
 const MIN_SECRET: usize = 4;
 
 /// Ключи JSON, чьи строковые значения — адреса, идентификаторы и ключи узла.
-const SECRET_KEYS: [&str; 7] = [
+const SECRET_KEYS: [&str; 8] = [
     "address",
+    "auth",
     "id",
     "password",
     "publicKey",
@@ -315,6 +316,31 @@ mod tests {
         ] {
             assert!(info.secrets.iter().any(|known| known == secret));
         }
+    }
+
+    #[test]
+    fn hysteria_auth_is_masked_in_errors() {
+        let outbound = json!({
+            "protocol": "hysteria",
+            "settings": {"version": 2, "address": "203.0.113.7", "port": 443},
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "hysteriaSettings": {"version": 2, "auth": "auth:secret-pass"}
+            }
+        });
+        let info = details(&node(outbound));
+        assert!(
+            info.secrets
+                .iter()
+                .any(|secret| secret == "auth:secret-pass"),
+            "auth не попал в секреты: {:?}",
+            info.secrets
+        );
+        let text = "dial hysteria: authentication failed for auth:secret-pass";
+        let masked = mask(text, &info.secrets);
+        assert!(!masked.contains("auth:secret-pass"), "{masked}");
+        assert!(!masked.contains("203.0.113.7"), "{masked}");
     }
 
     #[test]

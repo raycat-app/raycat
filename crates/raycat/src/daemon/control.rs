@@ -66,18 +66,20 @@ impl Daemon {
                 let target = selection::parse_pin(text).ok_or_else(|| {
                     Refusal::Invalid("узел задаётся как «подписка/имя узла»".to_owned())
                 })?;
+                let target_id = selection::pin_id(&target);
                 let known = self
                     .selector
                     .snapshot(selection::now())
                     .nodes
                     .iter()
                     .any(|node| {
-                        node.subscription == target.subscription && node.name == target.node
+                        node.id == target_id
+                            || (node.subscription == target.subscription
+                                && node.name == target.node)
                     });
                 if !known {
                     return Err(Refusal::NotFound(format!(
-                        "узла «{}» нет среди узлов подписок",
-                        selection::pin_id(&target)
+                        "узла «{target_id}» нет среди узлов подписок"
                     )));
                 }
                 Some(target)

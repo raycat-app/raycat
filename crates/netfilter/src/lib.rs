@@ -36,8 +36,11 @@ pub use cidr::{Cidr, CidrError};
 pub use dns::{
     dns_leak, dns_leak_message, dns_leak_message_in, docker_dns_via_host, docker_dns_via_host_in,
 };
-pub use install::{install, is_installed, remove, replace};
-pub use lan::{has_default_route, resolve_lan};
+pub use install::{
+    install, install_until, is_installed, is_installed_until, remove, remove_until, replace,
+    replace_until,
+};
+pub use lan::{has_default_route, resolve_lan, resolve_lan_until};
 pub use lock::NetfilterLock;
 pub use rules::{
     DEFAULT_BLACKHOLE_PRIORITY, DEFAULT_BYPASS, DEFAULT_INTERCEPT_MARK, DEFAULT_OWN_MARK,

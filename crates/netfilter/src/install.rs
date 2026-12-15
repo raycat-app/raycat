@@ -1,6 +1,8 @@
+use std::time::Instant;
+
 use anyhow::{Result, bail};
 
-use crate::exec::{Executor, Output, System};
+use crate::exec::{Executor, OPERATION_TIMEOUT, Output, System, Until};
 use crate::rules::{DEFAULT_BLACKHOLE_PRIORITY, Rules};
 use crate::ruleset::{FAMILY, TABLE, removal, ruleset};
 
@@ -36,13 +38,25 @@ impl Family {
 /// маршрут по умолчанию мимо xray. Повторный вызов безопасен и не плодит правил.
 /// Нужны `CAP_NET_ADMIN` и бинарники `ip` и `nft` в `PATH`.
 pub fn install(rules: &Rules) -> Result<()> {
-    install_with(&System, rules)
+    install_until(rules, Instant::now() + OPERATION_TIMEOUT)
+}
+
+/// [`install`] с общим дедлайном операции: все команды делят один срок.
+pub fn install_until(rules: &Rules, deadline: Instant) -> Result<()> {
+    let exec = Until::new(&System, deadline);
+    install_with(&exec, rules)
 }
 
 /// Снимает всё, что поставил [`install`] с теми же `rules`. Каждый шаг выполняется,
 /// даже если предыдущий не удался; отсутствие правил ошибкой не считается.
 pub fn remove(rules: &Rules) -> Result<()> {
-    remove_with(&System, rules)
+    remove_until(rules, Instant::now() + OPERATION_TIMEOUT)
+}
+
+/// [`remove`] с общим дедлайном операции.
+pub fn remove_until(rules: &Rules, deadline: Instant) -> Result<()> {
+    let exec = Until::new(&System, deadline);
+    remove_with(&exec, rules)
 }
 
 /// Всё ли, что поставил [`install`], на месте и работает: в таблице nftables есть
@@ -51,7 +65,13 @@ pub fn remove(rules: &Rules) -> Result<()> {
 /// `ip route get` с меткой должен привести в таблицу перехвата. Любая ошибка
 /// команд означает «нет».
 pub fn is_installed(rules: &Rules) -> bool {
-    installed_with(&System, rules)
+    is_installed_until(rules, Instant::now() + OPERATION_TIMEOUT)
+}
+
+/// [`is_installed`] с общим дедлайном операции.
+pub fn is_installed_until(rules: &Rules, deadline: Instant) -> bool {
+    let exec = Until::new(&System, deadline);
+    installed_with(&exec, rules)
 }
 
 /// Заменяет перехват `old` на `new` без окна, в котором трафик идёт мимо. Сначала
@@ -61,7 +81,13 @@ pub fn is_installed(rules: &Rules) -> bool {
 /// Неудачное снятие старых маршрутов замену не отменяет: его текст возвращается в
 /// списке предупреждений.
 pub fn replace(old: &Rules, new: &Rules) -> Result<Vec<String>> {
-    replace_with(&System, old, new)
+    replace_until(old, new, Instant::now() + OPERATION_TIMEOUT)
+}
+
+/// [`replace`] с общим дедлайном операции.
+pub fn replace_until(old: &Rules, new: &Rules, deadline: Instant) -> Result<Vec<String>> {
+    let exec = Until::new(&System, deadline);
+    replace_with(&exec, old, new)
 }
 
 fn replace_with(exec: &dyn Executor, old: &Rules, new: &Rules) -> Result<Vec<String>> {
@@ -1540,5 +1566,43 @@ mod tests {
             .to_string();
         assert!(error.contains("Operation not permitted"), "{error}");
         assert!(fake.calls().iter().any(|call| call.contains("route flush")));
+    }
+    #[test]
+    fn one_operation_deadline_covers_every_command() {
+        struct Recording(std::cell::RefCell<Vec<Instant>>);
+
+        impl Executor for Recording {
+            fn run(&self, _: &str, _: &[&str], _: Option<&str>) -> Result<Output> {
+                panic!("операция должна идти через общий дедлайн");
+            }
+
+            fn run_until(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: Option<&str>,
+                deadline: Instant,
+            ) -> Result<Output> {
+                self.0.borrow_mut().push(deadline);
+                Ok(Output {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let recording = Recording(std::cell::RefCell::new(Vec::new()));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        install_with(&Until::new(&recording, deadline), &Rules::default()).unwrap();
+        let seen = recording.0.borrow();
+        assert!(
+            seen.len() >= 3,
+            "ожидалась последовательность команд: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|at| *at == deadline),
+            "у команд разный дедлайн: {seen:?}"
+        );
     }
 }

@@ -1,11 +1,12 @@
 use std::fs::File;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 
 use crate::cidr::{Cidr, normalize};
-use crate::exec::{Executor, System};
+use crate::exec::{Executor, OPERATION_TIMEOUT, System, Until};
 use crate::rules::{Lan, interface_name_problem, lan_subnet_problem};
 
 const ROUTES: &str = "/proc/net/route";
@@ -26,8 +27,18 @@ const PRIVATE: [Cidr; 4] = [
 /// системе: интерфейс — среди частных адресов без маршрута по умолчанию, подсети —
 /// по адресам интерфейса.
 pub fn resolve_lan(interface: Option<&str>, subnets: &[Cidr]) -> Result<Lan> {
+    resolve_lan_until(interface, subnets, Instant::now() + OPERATION_TIMEOUT)
+}
+
+/// [`resolve_lan`] с общим дедлайном операции: `ip` не переживёт срок.
+pub fn resolve_lan_until(
+    interface: Option<&str>,
+    subnets: &[Cidr],
+    deadline: Instant,
+) -> Result<Lan> {
+    let exec = Until::new(&System, deadline);
     resolve_with(
-        &System,
+        &exec,
         interface,
         subnets,
         &read_proc(ROUTES),

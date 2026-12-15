@@ -173,8 +173,14 @@ fn read_link_file(path: &Path) -> Result<String> {
         }
         return String::from_utf8(bytes).context("стандартный ввод не в UTF-8");
     }
-    let bytes =
-        fs::read(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    // Читаем не больше предела + 1 байт: файл может быть огромным или /dev/zero,
+    // и fs::read целиком съел бы память до проверки длины.
+    let file =
+        fs::File::open(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LINK_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
     if bytes.len() > MAX_LINK_FILE_BYTES {
         bail!("файл {} длиннее 4 КиБ", path.display());
     }
