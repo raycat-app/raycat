@@ -12,10 +12,6 @@ on:
         description: Только собрать и проверить, ничего не публиковать
         type: boolean
         required: true
-    secrets:
-      RELEASE_APP_KEY:
-        description: Закрытый ключ приложения raycat-release из environment secret release-dev
-        required: false
 
 permissions: {}
 
