@@ -13,3 +13,6 @@
 target/
 *.rs.bk
 .env
+
+__pycache__/
+*.pyc
