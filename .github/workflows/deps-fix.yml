@@ -14,8 +14,8 @@ name: Исправление зависимостей
 # Когда cargo deny на main снова проходит, открытые issue бота закрываются.
 # Разбор отчёта, выдержка версий и тесты — в .github/deps.
 #
-# Ветку и PR бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
-# secrets.RELEASE_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
+# Ветку и PR бот делает токеном приложения (vars.BOTS_APP_CLIENT_ID,
+# secrets.BOTS_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
 # Токен создаётся после обновления и живёт до конца задачи; слияния нет.
 
 on:
@@ -178,8 +178,8 @@ jobs:
         if: ${{ steps.open.outputs.open == '0' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          client-id: ${{ vars.BOTS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOTS_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
       - name: Коммит, ветка и pull request

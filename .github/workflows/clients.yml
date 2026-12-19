@@ -66,4 +66,4 @@ jobs:
       platform: ${{ matrix.platform }}
       release: ${{ matrix.release }}
     secrets:
-      RELEASE_APP_KEY: ${{ secrets.RELEASE_APP_KEY }}
+      BOTS_APP_KEY: ${{ secrets.BOTS_APP_KEY }}
