@@ -10,9 +10,11 @@
 # настроек.
 #
 # По умолчанию проверяется происхождение архива: gh attestation verify с закреплённым
-# workflow выпуска (release-stable.yml, для --channel dev — release-dev.yml), веткой main,
-# коммитом тега релиза и только github-hosted раннерами. Если gh нет или он не авторизован,
-# установка останавливается до изменений; отключить проверку явно: --no-attestation.
+# workflow выпуска (release-stable.yml, для --channel dev — release-dev.yml), веткой main
+# и только github-hosted раннерами. Для dev-выпуска дополнительно закрепляется коммит тега
+# релиза; stable workflow собирает на main из чужой dev-сборки, поэтому его тег указывает на
+# коммит dev, а не на коммит workflow. Если gh нет или он не авторизован, установка
+# останавливается до изменений; отключить проверку явно: --no-attestation.
 # В тестах с RAYCAT_INSTALL_FROM проверка не нужна.
 #
 # Переменные для тестов (в обычной работе не нужны):
@@ -356,27 +358,43 @@ verify_attestation() {
   if ! gh auth status >/dev/null 2>&1; then
     die "gh не авторизован для этого пользователя: выполните gh auth login или повторите с --no-attestation. Система не изменена."
   fi
+  is_dev=0
+  case $asset_version in
+    *-dev.*) is_dev=1 ;;
+  esac
   if [ -z "$signer" ]; then
-    case $asset_version in
-      *-dev.*) signer=$REPO/.github/workflows/release-dev.yml ;;
-      *) signer=$REPO/.github/workflows/release-stable.yml ;;
-    esac
+    if [ "$is_dev" = 1 ]; then
+      signer=$REPO/.github/workflows/release-dev.yml
+    else
+      signer=$REPO/.github/workflows/release-stable.yml
+    fi
   fi
-  source_digest=$(gh api "repos/$REPO/commits/v$asset_version" --jq .sha 2>/dev/null || true)
-  if ! printf '%s\n' "$source_digest" | grep -Eq '^[0-9a-f]{40}$'; then
-    die "не удалось определить коммит релиза v$asset_version для проверки происхождения $archive. Система не изменена (отключить проверку: --no-attestation)."
+  if [ "$is_dev" = 1 ]; then
+    source_digest=$(gh api "repos/$REPO/commits/v$asset_version" --jq .sha 2>/dev/null || true)
+    if ! printf '%s\n' "$source_digest" | grep -Eq '^[0-9a-f]{40}$'; then
+      die "не удалось определить коммит релиза v$asset_version для проверки происхождения $archive. Система не изменена (отключить проверку: --no-attestation)."
+    fi
+    signer_digest=$source_digest
+    if ! gh attestation verify "$tmp/$archive" \
+      --repo "$REPO" \
+      --signer-workflow "$signer" \
+      --source-ref refs/heads/main \
+      --source-digest "$source_digest" \
+      --signer-digest "$signer_digest" \
+      --deny-self-hosted-runners >/dev/null 2>&1; then
+      die "gh не подтвердил происхождение $archive из $signer (коммит $source_digest). Система не изменена (отключить проверку: --no-attestation)."
+    fi
+    say "Происхождение архива подтверждено (gh attestation verify, $signer, $source_digest)."
+    return 0
   fi
-  signer_digest=$source_digest
   if ! gh attestation verify "$tmp/$archive" \
     --repo "$REPO" \
     --signer-workflow "$signer" \
     --source-ref refs/heads/main \
-    --source-digest "$source_digest" \
-    --signer-digest "$signer_digest" \
     --deny-self-hosted-runners >/dev/null 2>&1; then
-    die "gh не подтвердил происхождение $archive из $signer (коммит $source_digest). Система не изменена (отключить проверку: --no-attestation)."
+    die "gh не подтвердил происхождение $archive из $signer. Система не изменена (отключить проверку: --no-attestation)."
   fi
-  say "Происхождение архива подтверждено (gh attestation verify, $signer, $source_digest)."
+  say "Происхождение архива подтверждено (gh attestation verify, $signer)."
 }
 
 # shellcheck disable=SC2016

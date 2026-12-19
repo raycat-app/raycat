@@ -2,7 +2,10 @@
 # Проверка скачанных ресурсов выпуска (dev или stable): набор файлов, SHA256SUMS и аттестации.
 # SBOM необязателен: в выпусках до его добавления его нет, а если он есть — только полным набором.
 # Аттестация проверяется у того workflow, который выпускает эту версию, с закреплением
-# ветки, коммита исходников, коммита workflow и только github-hosted раннеров.
+# ветки и только github-hosted раннеров. Для dev-выпуска дополнительно закрепляются коммит
+# исходников и коммит workflow (он совпадает с тегом). Stable-выпуск workflow собирает на
+# main из чужой dev-сборки, поэтому тег stable указывает на коммит dev, а не на коммит
+# workflow, и пины коммитов к stable не применяются.
 #   REPO=<владелец/репозиторий> SOURCE_DIGEST=<коммит> [SOURCE_REF=refs/heads/main]
 #   [SIGNER_DIGEST=<коммит>] [SKIP_ATTESTATION=1] verify-dev.sh <каталог> <версия>
 set -euo pipefail
@@ -53,9 +56,18 @@ $listed"
 
 if [ -z "${SKIP_ATTESTATION:-}" ]; then
   repo=${REPO:?не задан REPO}
-  source_digest=${SOURCE_DIGEST:?не задан SOURCE_DIGEST}
   source_ref=${SOURCE_REF:-refs/heads/main}
-  signer_digest=${SIGNER_DIGEST:-$source_digest}
+  verify_args=(
+    --repo "$repo"
+    --signer-workflow "$repo/.github/workflows/$signer"
+    --source-ref "$source_ref"
+    --deny-self-hosted-runners
+  )
+  if [ "$signer" = release-dev.yml ]; then
+    source_digest=${SOURCE_DIGEST:?не задан SOURCE_DIGEST}
+    signer_digest=${SIGNER_DIGEST:-$source_digest}
+    verify_args+=(--source-digest "$source_digest" --signer-digest "$signer_digest")
+  fi
   files=()
   for suffix in "${ARCHIVE_SUFFIXES[@]}"; do
     files+=("$assets/raycat-${version}-${suffix}.tar.gz")
@@ -64,12 +76,6 @@ if [ -z "${SKIP_ATTESTATION:-}" ]; then
     files+=("$assets/$sbom")
   done
   for file in "${files[@]}"; do
-    gh attestation verify "$file" \
-      --repo "$repo" \
-      --signer-workflow "$repo/.github/workflows/$signer" \
-      --source-ref "$source_ref" \
-      --source-digest "$source_digest" \
-      --signer-digest "$signer_digest" \
-      --deny-self-hosted-runners
+    gh attestation verify "$file" "${verify_args[@]}"
   done
 fi
