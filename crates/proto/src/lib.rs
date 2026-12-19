@@ -171,12 +171,14 @@ pub struct Nodes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PinRequest {
     /// «подписка/имя узла».
     pub node: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateRequest {
     /// Имя подписки; без него обновляются все.
     pub subscription: Option<String>,
@@ -205,6 +207,7 @@ pub struct Pinned {
 /// Запрос `POST /v1/speedtest`. Замеры идут через служебный вход xray на петле; на время
 /// теста демон закрепляет узел и потом возвращает прежнее закрепление.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpeedtestRequest {
     /// `id` узла из `GET /v1/nodes`; без него тест идёт через текущий выбранный узел.
     pub node: Option<String>,
@@ -274,6 +277,7 @@ pub enum SettingValue {
 
 /// Одно изменение для `PATCH /v1/settings`: таблица или подписка, ключ и значение.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingChange {
     /// Таблица верхнего уровня: `routing`, `selection`, `xray`, `log`, `mode`.
     pub table: Option<String>,
@@ -285,6 +289,7 @@ pub struct SettingChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsPatch {
     pub changes: Vec<SettingChange>,
     /// Только проверить: файл не пишется и конфиг не применяется. Ответ `Reloaded` говорит,
