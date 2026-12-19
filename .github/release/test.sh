@@ -579,6 +579,33 @@ fi
 
 fake_bin="$work/fake-bin"
 mkdir -p "$fake_bin"
+cat >"$fake_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = buildx ] && [ "$2" = imagetools ] && [ "$3" = inspect ] && [ "$4" = --raw ]; then
+  case "$5" in
+    *:present)
+      printf '{"schemaVersion":2}'
+      exit 0
+      ;;
+    *)
+      echo 'ERROR: not found' >&2
+      exit 1
+      ;;
+  esac
+fi
+echo "fake docker: неожиданная команда $*" >&2
+exit 1
+EOF
+chmod +x "$fake_bin/docker"
+expected_digest="sha256:$(printf '%s' '{"schemaVersion":2}' | sha256sum | cut -d' ' -f1)"
+check "digest_of: digest существующего тега" "$expected_digest" \
+  "$(PATH="$fake_bin:$PATH" digest_of example.test/raycat:present)"
+if missing_digest=$(PATH="$fake_bin:$PATH" digest_of example.test/raycat:missing 2>/dev/null); then
+  check "digest_of: отсутствующий тег — ошибка" error ok
+else
+  check "digest_of: отсутствующий тег — ошибка" error error
+fi
+check "digest_of: при ошибке ничего не печатает" "" "$missing_digest"
 cat >"$fake_bin/crane" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$CRANE_LOG"

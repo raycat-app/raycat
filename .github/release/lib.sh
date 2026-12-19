@@ -32,9 +32,13 @@ fingerprint() {
   )
 }
 
-# digest_of <образ>: digest манифеста по тегу или ссылке.
+# digest_of <образ>: digest манифеста по тегу или ссылке; ошибка, если образ не прочитан.
 digest_of() {
-  echo "sha256:$(docker buildx imagetools inspect --raw "$1" | sha256sum | cut -d' ' -f1)"
+  local digest
+  if ! digest=$(set -o pipefail; docker buildx imagetools inspect --raw "$1" | sha256sum | cut -d' ' -f1); then
+    return 1
+  fi
+  printf 'sha256:%s\n' "$digest"
 }
 
 # write_sha256sums <каталог>: SHA256SUMS для архивов raycat-*.tar.gz и *.spdx.json.
