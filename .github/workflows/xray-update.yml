@@ -13,8 +13,8 @@ name: Обновление xray
 # Ручной запуск: version — конкретная версия без v (пусто — последняя), dry_run — только
 # собрать .github/versions.toml в артефакт xray-update, без ветки и PR.
 #
-# Ветку и PR бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID,
-# secrets.RELEASE_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
+# Ветку и PR бот делает токеном приложения (vars.BOTS_APP_CLIENT_ID,
+# secrets.BOTS_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
 # Токен создаётся прямо перед коммитом и не держится на время ожидания.
 
 on:
@@ -149,8 +149,8 @@ jobs:
         if: ${{ steps.target.outputs.version != '' && !inputs.dry_run }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          client-id: ${{ vars.BOTS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOTS_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
       - name: Коммит и ветка бота
