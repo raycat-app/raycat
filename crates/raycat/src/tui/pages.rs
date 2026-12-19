@@ -9,7 +9,7 @@ use super::app::{
     App, Focus, Hit, InputMode, LEVELS, NODE_SPLIT, Setting, SettingsState, Shown, SortBy, Speed,
     Tab, Target,
 };
-use super::canvas::{Canvas, GAP, Seg, fit, wrap};
+use super::canvas::{Canvas, GAP, PANEL_GAP, Seg, fit, wrap};
 use super::view::{
     BAR_CELLS, brief_phrase, delay_tone, is_expired, speed_label, speed_part, sub_phrase,
     subscription_title, traffic_seg, tunnel_hint, xray_segs,
@@ -17,7 +17,7 @@ use super::view::{
 use crate::names::{NameStyle, country_code, display_name, node_reason, node_reason_short};
 use crate::render;
 use crate::term::{Tone, display_width, pad, truncate};
-use crate::util::{format_moment, is_utc};
+use crate::util::{format_bytes, format_moment, is_utc};
 
 /// Рамка занимает две строки (верх и низ) и два столбца сбоку — по одной ячейке отступа.
 const FRAME: usize = 2;
@@ -92,31 +92,57 @@ const KILLSWITCH_OFF: &str = "Killswitch выключен: при обрыве �
 const SETTINGS_SPLIT: usize = 90;
 /// Строки под списком на узкой ширине: пояснение, действие, файл и примечание.
 const NARROW_ROWS: usize = 4;
-/// Ширина подписи в панели подробностей.
-const LABEL: usize = 17;
+/// Сколько внутренних строк нужно подсказке первого запуска.
+const SETUP_ROWS: usize = 7;
+/// Доля ширины списка подписок на широком экране: подробностям нужно больше места
+/// для длинных сроков и ссылок.
+const SUB_LIST_PERCENT: usize = 52;
+/// Ширина колонки подписи в панели подробностей. Значение начинается с этой колонки:
+/// `pair` и `detail_lines` оставляют `GAP` под разделитель, `detail` пишет значение прямо.
+const LABEL: usize = 18;
 const FIELD_HINT: &str = "Enter — сохранить · Esc — отмена · например 90s, 5m или 3";
 
 pub(super) type Chip = (String, Tone, Option<Target>);
 
+/// Делит ширину на левую панель и правую через столбец-зазор.
+fn split_panels(width: usize, left_percent: usize) -> (usize, usize, usize) {
+    let left = width * left_percent / 100;
+    let right_x = left.saturating_add(PANEL_GAP).min(width);
+    (left, right_x, width.saturating_sub(right_x))
+}
+
 /// Первый запуск: реальный следующий шаг, а не обещание добавить подписку из TUI.
-/// Текст переносится по ширине панели.
-fn setup_lines(app: &App, width: usize) -> Vec<String> {
+/// Заголовок, команда и запасной путь идут отдельными строками, чтобы инструкцию
+/// можно было прочитать и скопировать по частям.
+fn setup_lines(app: &App, width: usize) -> Vec<(String, Tone)> {
     let path = if app.settings_path.is_empty() {
         "/etc/raycat/config.toml"
     } else {
         app.settings_path.as_str()
     };
-    let text = format!(
-        "Подписок нет. Добавьте её: printf '%s\\n' \"$URL\" | sudo raycat init --subscription-file - или блок [[subscription]] в {path}, затем raycat reload"
+    let indent = " ".repeat(GAP);
+    let mut lines = vec![("Подписок нет. Добавьте первую:".to_owned(), Tone::Bold)];
+    let command = "printf '%s\\n' \"$URL\" | sudo raycat init --subscription-file -";
+    for part in wrap(command, width.saturating_sub(GAP).max(1), 2) {
+        lines.push((format!("{indent}{part}"), Tone::Plain));
+    }
+    let alt = format!("или блок [[subscription]] в {path}:");
+    lines.extend(
+        wrap(&alt, width.max(1), 3)
+            .into_iter()
+            .map(|part| (part, Tone::Dim)),
     );
-    wrap(&text, width.max(1), 8)
+    for part in wrap("raycat reload", width.saturating_sub(GAP).max(1), 1) {
+        lines.push((format!("{indent}{part}"), Tone::Plain));
+    }
+    lines
 }
 
 /// Рисует подсказку первого запуска от строки `row`; возвращает число занятых строк.
-fn draw_setup(inner: &mut Canvas<'_>, row: usize, app: &App, tone: Tone) -> usize {
+fn draw_setup(inner: &mut Canvas<'_>, row: usize, app: &App) -> usize {
     let lines = setup_lines(app, inner.width);
     let count = lines.len();
-    for (index, text) in lines.into_iter().enumerate() {
+    for (index, (text, tone)) in lines.into_iter().enumerate() {
         inner.line(row + index, 0, vec![Seg::new(text, tone, 0)]);
     }
     count
@@ -157,7 +183,7 @@ pub(super) fn overview(
         .as_ref()
         .map_or(0, |status| status.subscriptions.len());
     // Пустой панели подписок нужно место на подсказку первого запуска.
-    let sub_rows = FRAME + if count == 0 { 5 } else { count };
+    let sub_rows = FRAME + if count == 0 { SETUP_ROWS } else { count };
     let wide = canvas.width >= SPLIT_MIN;
     // На широком экране «Туннель» и «Подписки» рядом и одной высоты.
     let row = if wide {
@@ -165,24 +191,44 @@ pub(super) fn overview(
     } else {
         TUNNEL_ROWS
     };
+    let items = overview_buttons(app);
+    let buttons = usize::from(!items.is_empty());
+    // Зазоры между карточками включаются, только когда все блоки помещаются целиком:
+    // на маленьком экране важнее сохранить сами карточки.
+    let cards = if wide { 1 } else { 2 };
+    let blocks = cards + buttons + 1;
+    let base = row + (if wide { 0 } else { sub_rows }) + buttons + FRAME + 1;
+    let airy = end.saturating_sub(y) >= base + blocks - 1;
+    let gap = if airy { PANEL_GAP } else { 0 };
     if y + row <= end {
         if wide {
-            let left = canvas.width / 2;
+            let left = canvas.width.saturating_sub(PANEL_GAP) / 2;
+            let right_x = left + PANEL_GAP;
+            let right = canvas.width.saturating_sub(right_x);
             tunnel_panel(canvas, app, 0, y, left, row);
-            overview_subs(canvas, app, left, y, canvas.width - left, row, zone);
+            overview_subs(canvas, app, right_x, y, right, row, zone);
         } else {
             tunnel_panel(canvas, app, 0, y, canvas.width, row);
         }
         y += row;
+        if wide && y < end {
+            y += gap;
+        }
     }
-    if !wide && y + sub_rows <= end {
+    if !wide && y + gap + sub_rows <= end {
+        y += gap;
         overview_subs(canvas, app, 0, y, canvas.width, sub_rows, zone);
         y += sub_rows;
+        if y < end {
+            y += gap;
+        }
     }
-    let items = overview_buttons(app);
     if !items.is_empty() && y < end {
         chips(canvas, app, y, items);
         y += 1;
+        if y < end {
+            y += gap;
+        }
     }
     if y + FRAME < end {
         events(canvas, app, y, end - y, zone);
@@ -233,16 +279,26 @@ fn tunnel_panel(
             0,
             vec![Seg::new("Узел не выбран: подписок нет", Tone::Yellow, 0)],
         );
-        draw_setup(&mut inner, 1, app, Tone::Plain);
+        inner.line(
+            1,
+            0,
+            vec![Seg::new(
+                "Добавьте подписку: шаги в панели «Подписки»",
+                Tone::Dim,
+                0,
+            )],
+        );
         return;
     }
-    if let Some(node) = &status.node {
-        node_row(&mut inner, app, node, &status.xray);
-    } else {
+    let Some(node) = &status.node else {
         inner.line(0, 0, vec![Seg::new("узел не выбран", Tone::Yellow, 0)]);
-    }
+        let hint = tunnel_hint(app).unwrap_or("выберите живой узел или обновите подписки");
+        tunnel_hint_lines(&mut inner, 1, hint);
+        return;
+    };
+    node_row(&mut inner, app, node, &status.xray);
     if let Some(hint) = tunnel_hint(app) {
-        inner.line(1, 0, vec![Seg::new(hint, Tone::Dim, 0)]);
+        tunnel_hint_lines(&mut inner, 1, hint);
     } else {
         let now = app.speed();
         speed_row(&mut inner, DOWN_ROW, "↓", now.map(|speed| speed.down));
@@ -250,6 +306,15 @@ fn tunnel_panel(
         if now.is_some() {
             speed_graph(&mut inner, app);
         }
+    }
+}
+
+/// Пояснение в панели туннеля переносится по словам, пока хватает места: на широкой
+/// панели оно занимает одну строку, на узкой — две, а не обрывается на середине.
+fn tunnel_hint_lines(inner: &mut Canvas<'_>, start: usize, hint: &str) {
+    let rows = inner.height.saturating_sub(start);
+    for (index, line) in wrap(hint, inner.width, rows).into_iter().enumerate() {
+        inner.line(start + index, 0, vec![Seg::new(line, Tone::Dim, 0)]);
     }
 }
 
@@ -432,7 +497,7 @@ fn overview_subs(
         return;
     }
     if subs.is_empty() {
-        draw_setup(&mut inner, 0, app, Tone::Plain);
+        draw_setup(&mut inner, 0, app);
         return;
     }
     let rows = inner.height;
@@ -461,6 +526,8 @@ struct BriefColumns {
     bar: usize,
     /// Срок есть, только если он помещается между полоской и состоянием.
     expiry: Option<usize>,
+    /// Ширина колонки состояния: общая для всех строк, выравнивание по левому краю.
+    phrase: usize,
 }
 
 /// Колонки для панели с внутренней шириной `width`, где состояние занимает `phrase_width`.
@@ -476,6 +543,7 @@ fn brief_columns(width: usize, phrase_width: usize) -> BriefColumns {
             name,
             bar,
             expiry: Some(expiry),
+            phrase: phrase_width,
         };
     }
     let name = width
@@ -485,6 +553,7 @@ fn brief_columns(width: usize, phrase_width: usize) -> BriefColumns {
         name,
         bar: name + GAP,
         expiry: None,
+        phrase: phrase_width,
     }
 }
 
@@ -520,9 +589,10 @@ fn sub_brief_row(
         let (text, expiry_tone) = render::expiry_short(expire, now, zone);
         inner.put(at, row, &text, SUB_EXPIRY_WIDTH, expiry_tone);
     }
-    let width = display_width(phrase);
-    let at = inner.width.saturating_sub(width);
-    inner.put(at, row, phrase, width, tone);
+    // Состояние выровнено по левому краю своей колонки: слова разной длины не
+    // «прыгают» вправо, а колонка остаётся общей для всех строк.
+    let at = inner.width.saturating_sub(columns.phrase);
+    inner.put(at, row, phrase, columns.phrase, tone);
 }
 
 /// Последние события в рамке на всё оставшееся место: сколько строк помещается, столько и видно.
@@ -533,7 +603,17 @@ fn events(canvas: &mut Canvas<'_>, app: &App, y: usize, height: usize, zone: &Ti
         vec![Seg::new("Последние события", Tone::Bold, 0)],
     );
     if app.log.is_empty() {
-        inner.line(0, 0, vec![Seg::new("пока пусто", Tone::Dim, 0)]);
+        inner.line(0, 0, vec![Seg::new("Событий пока нет", Tone::Plain, 0)]);
+        if inner.height > 1 {
+            let lines = wrap(
+                "здесь появятся подключения, обновления и переключения узлов",
+                inner.width,
+                (inner.height - 1).min(2),
+            );
+            for (index, line) in lines.into_iter().enumerate() {
+                inner.line(1 + index, 0, vec![Seg::new(line, Tone::Dim, 0)]);
+            }
+        }
         return;
     }
     let capacity = height.saturating_sub(FRAME);
@@ -557,17 +637,25 @@ pub(super) fn nodes(canvas: &mut Canvas<'_>, app: &mut App, top: usize, end: usi
     if wide {
         // Подробности выбранного узла всегда справа: Enter (или Tab) переключает фокус,
         // а не скрытый флаг. Скорость показана там, поэтому в таблице колонки скорости нет.
-        let table = canvas.width * NODE_TABLE_PERCENT / 100;
-        let table_focus = app.focus == Focus::Table || app.current().is_none();
+        // Без выбранного узла правая колонка не нужна: таблица занимает всю ширину.
+        let has_details = app.current().is_some();
+        let table = if has_details {
+            let (left, _, _) = split_panels(canvas.width, NODE_TABLE_PERCENT);
+            left
+        } else {
+            canvas.width
+        };
+        let table_focus = app.focus == Focus::Table || !has_details;
         nodes_table(canvas, app, top, end, table, false, table_focus);
-        if app.current().is_some() {
+        if has_details {
+            let details_x = (table + PANEL_GAP).min(canvas.width);
             let details_focus = app.focus == Focus::Details;
             node_details(
                 canvas,
                 app,
-                table,
+                details_x,
                 top,
-                canvas.width - table,
+                canvas.width.saturating_sub(details_x),
                 room,
                 details_focus,
             );
@@ -684,7 +772,7 @@ fn nodes_table(
     // Внутри рамки: фильтры, заголовки колонок, затем строки.
     let rows = room.saturating_sub(FRAME + 2);
     app.set_rows(rows);
-    let title = nodes_title(app);
+    let title = nodes_title(app, focused);
     let speed = if show_speed {
         app.speed()
             .map_or_else(String::new, |speed| speed_label(speed.down, speed.up))
@@ -732,7 +820,7 @@ fn nodes_table(
                         0,
                     )],
                 );
-                draw_setup(&mut inner, 2, app, Tone::Plain);
+                draw_setup(&mut inner, 2, app);
             } else if app.filters.is_active(Tab::Nodes) {
                 inner.line(
                     1,
@@ -771,7 +859,7 @@ fn nodes_table(
     app.hits.extend(found);
 }
 
-fn nodes_title(app: &App) -> Vec<Seg> {
+fn nodes_title(app: &App, focused: bool) -> Vec<Seg> {
     let total = app.nodes.len();
     let excluded = app.nodes.iter().filter(|node| node.excluded).count();
     let usable = app
@@ -779,8 +867,9 @@ fn nodes_title(app: &App) -> Vec<Seg> {
         .iter()
         .filter(|&&index| app.nodes.get(index).is_some_and(|node| !node.excluded))
         .count();
+    let tone = if focused { Tone::Header } else { Tone::Bold };
     let mut segs = vec![
-        Seg::new("Узлы", Tone::Header, 0),
+        Seg::new("Узлы", tone, 0),
         Seg::new(format!("{usable} из {total}"), Tone::Dim, 0),
     ];
     if excluded > 0 {
@@ -806,6 +895,7 @@ fn node_window(canvas: &mut Canvas<'_>, app: &mut App, y0: usize, room: usize) {
     let x = (canvas.width - width) / 2;
     let y = y0 + (room - height) / 2;
     canvas.clear_rect(x, y, width, height);
+    canvas.scrim(x, y, width, height);
     // Таблица под окном не принимает нажатий, кнопки окна остаются.
     app.hits.clear();
     node_details(canvas, app, x, y, width, height, true);
@@ -834,12 +924,13 @@ fn node_details(
     } else {
         canvas.chrome()
     };
+    let title_tone = if focused { Tone::Header } else { Tone::Bold };
     let mut inner = canvas.boxed(
         x,
         y,
         width,
         height,
-        vec![Seg::new("Узел · подробности", Tone::Bold, 0)],
+        vec![Seg::new("Узел · подробности", title_tone, 0)],
         border,
     );
     scroll_rows(&mut inner, lines, &mut app.details_offset);
@@ -884,7 +975,12 @@ fn value_parts(value: &str, width: usize) -> Vec<String> {
 /// Строки панели подробностей узла: имя, кнопки, пары «подпись — значение», причина и
 /// ошибка только когда она есть, проверки по одной на строку и тег внизу серым.
 fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec<Vec<Seg>> {
-    let (status_text, status_tone) = render::node_status_mark(node.status);
+    // В таблице исключённый узел подписан «исключён»: подробности не должны спорить с ней.
+    let (status_text, status_tone) = if node.excluded {
+        ("исключён", Tone::Dim)
+    } else {
+        render::node_status_mark(node.status)
+    };
     let choice = match (node.selected, node.pinned) {
         (false, _) => "нет",
         (true, true) => "закреплён",
@@ -894,7 +990,6 @@ fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec
     let protocol = node.protocol.as_deref().unwrap_or("—");
     let transport = node.transport.as_deref().unwrap_or("—");
     let security = security_text(node.security.as_deref());
-    let traffic = render::node_traffic(node);
     let latency = render::latency_text(node.latency_ms);
     let mut lines: Vec<Vec<Seg>> = vec![
         vec![Seg::new(display_name(&node.name, app.names), Tone::Bold, 0)],
@@ -918,7 +1013,20 @@ fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec
     lines.extend(pair("Протокол", protocol, Tone::Plain, width));
     lines.extend(pair("Транспорт", transport, Tone::Plain, width));
     lines.extend(pair("Безопасность", security, Tone::Plain, width));
-    lines.extend(pair("Трафик", &traffic, Tone::Dim, width));
+    // Два объёма в одной строке не помещаются в узкую панель и рвут единицу измерения;
+    // в подробностях у каждого направления своя строка.
+    match (node.uplink_bytes, node.downlink_bytes) {
+        (Some(up), Some(down)) => {
+            lines.extend(pair("Трафик ↑", &format_bytes(up), Tone::Plain, width));
+            lines.extend(pair("Трафик ↓", &format_bytes(down), Tone::Plain, width));
+        }
+        _ => lines.extend(pair(
+            "Трафик",
+            &render::node_traffic(node),
+            Tone::Plain,
+            width,
+        )),
+    }
     if let Some(speed) = speed {
         let down = speed_part(speed.down);
         let up = speed_part(speed.up);
@@ -928,14 +1036,17 @@ fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec
     if let Some(reason) = node.last_error.as_deref().and_then(node_reason) {
         lines.extend(pair("Причина", reason, Tone::Red, width));
     }
+    lines.push(Vec::new());
     lines.push(vec![Seg::new("Последние проверки:", Tone::Dim, 0)]);
     lines.extend(check_rows(node, app.now));
     if let Some(error) = node.last_error.as_deref() {
+        lines.push(Vec::new());
         lines.push(vec![Seg::new("Ошибка полностью:", Tone::Dim, 0)]);
         for line in wrap(error, width, usize::MAX) {
             lines.push(vec![Seg::new(line, Tone::Dim, 0)]);
         }
     }
+    lines.push(Vec::new());
     lines.push(vec![Seg::new(
         format!("Тег outbound: {}", node.tag),
         Tone::Dim,
@@ -1253,23 +1364,35 @@ pub(super) fn subscriptions(
         .status
         .as_ref()
         .map_or(0, |status| status.subscriptions.len());
+    let selected = app.sub_cursor;
+    if count == 0 {
+        // Без подписок подробностям нечего показывать: список занимает весь экран.
+        let found = sub_list(
+            canvas,
+            app,
+            (0, top, canvas.width, room),
+            selected,
+            !app.details,
+            zone,
+        );
+        app.hits.extend(found);
+        return;
+    }
     let wide = canvas.width >= SPLIT_MIN;
     let list_rows = if wide {
         room
     } else {
         // Пустому списку нужно место на подсказку первого запуска.
-        let rows = count.max(if count == 0 { 5 } else { 1 });
-        (rows + FRAME).min(room)
+        (count.max(1) + FRAME).min(room)
     };
     let inner_rows = list_rows.saturating_sub(FRAME);
     app.keep_sub_visible(inner_rows);
-    let selected = app.sub_cursor;
     if wide {
-        let left = canvas.width * 55 / 100;
+        let (left, details_x, details_width) = split_panels(canvas.width, SUB_LIST_PERCENT);
         let focused = !app.details;
         let found = sub_list(canvas, app, (0, top, left, room), selected, focused, zone);
         app.hits.extend(found);
-        let details = (left, top, canvas.width - left, room);
+        let details = (details_x, top, details_width, room);
         sub_details(canvas, app, details, selected, app.details, zone);
     } else {
         let found = sub_list(
@@ -1284,7 +1407,13 @@ pub(super) fn subscriptions(
         if app.details {
             sub_window(canvas, app, top, room, selected, zone);
         } else {
-            let panel_top = top + list_rows;
+            let available = end.saturating_sub(top + list_rows);
+            let gap = if available >= PANEL_GAP + FRAME + 3 {
+                PANEL_GAP
+            } else {
+                0
+            };
+            let panel_top = top + list_rows + gap;
             if end > panel_top + FRAME {
                 let details = (0, panel_top, canvas.width, end - panel_top);
                 sub_details(canvas, app, details, selected, false, zone);
@@ -1307,6 +1436,7 @@ fn sub_window(
     let x = (canvas.width - width) / 2;
     let y = y0 + (room - height) / 2;
     canvas.clear_rect(x, y, width, height);
+    canvas.scrim(x, y, width, height);
     app.hits.clear();
     sub_details(canvas, app, (x, y, width, height), selected, true, zone);
 }
@@ -1331,7 +1461,7 @@ fn sub_list(
     } else {
         canvas.chrome()
     };
-    let title = subscription_title(selected, subs.len());
+    let title = subscription_title(selected, subs.len(), focused);
     let inner_rows = height.saturating_sub(FRAME);
     let offset = app.sub_offset.min(subs.len().saturating_sub(inner_rows));
     if selected >= offset && selected < offset + inner_rows && !subs.is_empty() {
@@ -1355,7 +1485,7 @@ fn sub_list(
         return Vec::new();
     }
     if subs.is_empty() {
-        draw_setup(&mut inner, 0, app, Tone::Plain);
+        draw_setup(&mut inner, 0, app);
         return Vec::new();
     }
     let inner_width = inner.width;
@@ -1468,17 +1598,6 @@ fn sub_detail_lines(
         || "по ответу провайдера".to_owned(),
         |secs| format!("каждые {}", render::span(secs)),
     );
-    let updated = match sub.updated_at {
-        Some(then) => format!(
-            "{}, следующая {}",
-            render::ago(now, then),
-            sub.next_update.map_or_else(
-                || "не запланирована".to_owned(),
-                |next| render::ahead(now, next)
-            )
-        ),
-        None => "ещё не получена".to_owned(),
-    };
     let (phrase, phrase_tone) = sub_phrase(sub, now, zone);
     let emulation = format!("{} · {}", sub.app, sub.platform);
     let cut = sub.cut.to_string();
@@ -1499,12 +1618,7 @@ fn sub_detail_lines(
         Tone::Plain,
         inner_width,
     ));
-    lines.extend(detail_lines(
-        "Обновлена",
-        &updated,
-        Tone::Plain,
-        inner_width,
-    ));
+    lines.extend(updated_lines(sub, now, inner_width));
     lines.extend(detail_lines(
         "Узлов живых",
         &alive_text,
@@ -1520,11 +1634,13 @@ fn sub_detail_lines(
     lines.extend(detail_lines("Ссылка", &sub.url, Tone::Dim, inner_width));
     lines.extend(detail_lines("Состояние", &phrase, phrase_tone, inner_width));
     if let Some(announce) = &sub.announce {
+        lines.push(Vec::new());
         lines.extend(announce_lines(
             &display_name(announce, app.names),
             inner_width,
         ));
     }
+    lines.push(Vec::new());
     match &sub.last_error {
         Some(error) if full_error => {
             lines.push(vec![Seg::new("Ошибка полностью:", Tone::Red, 0)]);
@@ -1540,6 +1656,23 @@ fn sub_detail_lines(
         None => lines.push(vec![Seg::new("Ошибок нет", Tone::Dim, 0)]),
     }
     lines
+}
+
+/// Строки последней и следующей загрузки подписки. Две даты в одной строке не
+/// помещаются в узкую панель и переносятся посреди фразы, поэтому у каждой своя строка.
+fn updated_lines(sub: &SubscriptionStatus, now: u64, width: usize) -> Vec<Vec<Seg>> {
+    match sub.updated_at {
+        Some(then) => {
+            let mut lines = detail_lines("Обновлена", &render::ago(now, then), Tone::Plain, width);
+            let next = sub.next_update.map_or_else(
+                || "не запланирована".to_owned(),
+                |next| render::ahead(now, next),
+            );
+            lines.extend(detail_lines("Следующая", &next, Tone::Plain, width));
+            lines
+        }
+        None => detail_lines("Обновлена", "ещё не получена", Tone::Plain, width),
+    }
 }
 
 /// Подробности выбранной подписки: пары «подпись — значение», затем объявление провайдера
@@ -1560,7 +1693,8 @@ fn sub_details(
     else {
         return;
     };
-    let title = vec![Seg::new(format!("Подписка «{}»", sub.name), Tone::Bold, 0)];
+    let title_tone = if active { Tone::Header } else { Tone::Bold };
+    let title = vec![Seg::new(format!("Подписка «{}»", sub.name), title_tone, 0)];
     let lines = sub_detail_lines(app, sub, zone, width.saturating_sub(4), app.details);
     let border = if active {
         canvas.active_frame()
@@ -1579,14 +1713,17 @@ fn sub_details(
 /// себя с тем же отступом.
 fn detail_lines(label: &str, value: &str, tone: Tone, width: usize) -> Vec<Vec<Seg>> {
     let room = width.saturating_sub(LABEL).max(1);
+    // `inner.line` сам вставляет `GAP` между подписью и значением, поэтому подпись
+    // занимает `LABEL - GAP`: значение начинается ровно в колонке `LABEL`.
+    let lead_width = LABEL - GAP;
     value_parts(value, room)
         .into_iter()
         .enumerate()
         .map(|(index, part)| {
             let lead = if index == 0 {
-                pad(label, LABEL)
+                pad(label, lead_width)
             } else {
-                " ".repeat(LABEL)
+                " ".repeat(lead_width)
             };
             vec![Seg::new(lead, Tone::Dim, 0), Seg::new(part, tone, 0)]
         })
@@ -1634,12 +1771,21 @@ pub(super) fn journal(
     }
     let mut inner = canvas.framed(top, room, title);
     if lines.is_empty() {
-        let text = if app.filters.warnings {
-            "предупреждений нет"
+        if app.filters.warnings {
+            inner.line(0, 0, vec![Seg::new("предупреждений нет", Tone::Dim, 0)]);
         } else {
-            "пока пусто"
-        };
-        inner.line(0, 0, vec![Seg::new(text, Tone::Dim, 0)]);
+            inner.line(0, 0, vec![Seg::new("Записей пока нет", Tone::Plain, 0)]);
+            if inner.height > 1 {
+                let hint = wrap(
+                    "здесь появятся события демона и изменения настроек",
+                    inner.width,
+                    (inner.height - 1).min(2),
+                );
+                for (index, line) in hint.into_iter().enumerate() {
+                    inner.line(1 + index, 0, vec![Seg::new(line, Tone::Dim, 0)]);
+                }
+            }
+        }
         return;
     }
     let end_index = lines.len() - back;
@@ -1760,23 +1906,26 @@ fn action_hint(setting: Setting) -> &'static str {
 /// На узком экране подробности идут строками под списком.
 pub(super) fn settings(canvas: &mut Canvas<'_>, app: &mut App, top: usize, end: usize) {
     let wide = canvas.width >= SETTINGS_SPLIT;
+    let height = end.saturating_sub(top);
+    // На узком экране между списком и пояснением нужен зазор, но на минимальной высоте
+    // важнее оставить списку хотя бы пару строк.
+    let gap = if !wide && height >= FRAME + 3 + NARROW_ROWS + PANEL_GAP {
+        PANEL_GAP
+    } else {
+        0
+    };
     let text_rows = if wide { 0 } else { NARROW_ROWS };
-    if end < top + 3 + text_rows {
+    if height < 3 + text_rows + gap {
         return;
     }
-    let height = end - top;
-    let list_height = height - text_rows;
-    let list_width = if wide {
-        canvas.width * 55 / 100
-    } else {
-        canvas.width
-    };
-    settings_list(canvas, app, top, list_width, list_height);
+    let list_height = height - text_rows - gap;
     if wide {
-        let details_width = canvas.width - list_width;
-        settings_details(canvas, app, top, list_width, details_width, height);
+        let (list_width, details_x, details_width) = split_panels(canvas.width, 55);
+        settings_list(canvas, app, top, list_width, list_height);
+        settings_details(canvas, app, top, details_x, details_width, height);
     } else {
-        settings_text(canvas, app, top + list_height);
+        settings_list(canvas, app, top, canvas.width, list_height);
+        settings_text(canvas, app, top + list_height + gap);
     }
 }
 
@@ -1819,7 +1968,7 @@ fn settings_list(canvas: &mut Canvas<'_>, app: &mut App, top: usize, width: usiz
     for (row, entry) in visible.iter().take(inner_rows).enumerate() {
         match *entry {
             Row::Blank => {}
-            Row::Head(heading) => inner.line(row, 0, vec![Seg::new(heading, Tone::Dim, 0)]),
+            Row::Head(heading) => inner.line(row, 0, vec![Seg::new(heading, Tone::Bold, 0)]),
             Row::Item(setting) => {
                 let selected = setting.row() == cursor;
                 let shown = app.shown(setting);
@@ -1944,7 +2093,9 @@ fn settings_details(
             row += 1;
         }
     }
-    if let Some(footer) = inner.height.checked_sub(2) {
+    if let Some(footer) = inner.height.checked_sub(2)
+        && footer >= row
+    {
         let (file, note) = settings_source(app, setting);
         inner.line(footer, 0, vec![Seg::new(file, Tone::Dim, 0)]);
         inner.line(footer + 1, 0, vec![Seg::new(note, Tone::Dim, 0)]);

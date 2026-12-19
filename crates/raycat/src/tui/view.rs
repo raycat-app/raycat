@@ -13,7 +13,7 @@ use super::app::{
 use super::canvas::{Canvas, GAP, Palette, Seg, fit, wrap};
 use super::pages;
 use crate::render;
-use crate::term::{Tone, display_width, pad};
+use crate::term::{Tone, display_width};
 use crate::util::{format_bytes, format_date, local_zone};
 
 /// Полная строка вкладок занимает ровно 56 ячеек; на меньшей ширине последняя
@@ -741,18 +741,20 @@ fn popup(
     app.hits.clear();
     let width = popup_width(canvas);
     let button_rows = if buttons.is_empty() { 0 } else { 2 };
-    let height = (lines.len() + button_rows + 2).min(canvas.height);
+    let height = (lines.len() + button_rows + 3).min(canvas.height);
     let x = (canvas.width - width) / 2;
     let y = (canvas.height - height) / 2;
     canvas.clear_rect(x, y, width, height);
+    canvas.scrim(x, y, width, height);
     let border = canvas.active_frame();
     let title = vec![Seg::new(heading, Tone::Header, 0)];
     let mut inner = canvas.boxed(x, y, width, height, title, border);
+    // Сверху пустая строка: текст не прилипает к рамке окна.
     for (row, (text, tone)) in lines.iter().enumerate() {
-        inner.line(row, 0, vec![Seg::new(text.as_str(), *tone, 0)]);
+        inner.line(row + 1, 0, vec![Seg::new(text.as_str(), *tone, 0)]);
     }
     let style = inner.accent();
-    let row = lines.len() + 1;
+    let row = lines.len() + 2;
     let mut at = 0;
     for (label, target) in buttons {
         let text_width = display_width(label);
@@ -763,21 +765,24 @@ fn popup(
     }
 }
 
+enum HelpLine {
+    Entry { keys: Option<String>, text: String },
+    Note(String),
+}
+
 fn help_popup(canvas: &mut Canvas<'_>, app: &mut App) {
     let text_width = popup_text(canvas).saturating_sub(KEY_COLUMN);
-    let mut body: Vec<(String, Tone)> = Vec::new();
+    let mut body: Vec<HelpLine> = Vec::new();
     for (keys, text) in HELP {
         for (index, part) in wrap(text, text_width, usize::MAX).into_iter().enumerate() {
-            let lead = if index == 0 {
-                pad(keys, KEY_COLUMN)
-            } else {
-                " ".repeat(KEY_COLUMN)
-            };
-            body.push((format!("{lead}{part}"), Tone::Plain));
+            body.push(HelpLine::Entry {
+                keys: (index == 0).then(|| keys.to_owned()),
+                text: part,
+            });
         }
     }
-    body.push((String::new(), Tone::Plain));
-    body.push(("► выбран   * закреплён вручную".to_owned(), Tone::Dim));
+    body.push(HelpLine::Note(String::new()));
+    body.push(HelpLine::Note("► выбран   * закреплён вручную".to_owned()));
     let width = popup_width(canvas);
     let needed = body.len().saturating_add(3);
     let height = needed
@@ -788,6 +793,7 @@ fn help_popup(canvas: &mut Canvas<'_>, app: &mut App) {
     let y = (canvas.height - height) / 2;
     app.hits.clear();
     canvas.clear_rect(x, y, width, height);
+    canvas.scrim(x, y, width, height);
     let title = vec![Seg::new("raycat tui: клавиши", Tone::Header, 0)];
     let border = canvas.active_frame();
     let mut inner = canvas.boxed(x, y, width, height, title, border);
@@ -795,8 +801,24 @@ fn help_popup(canvas: &mut Canvas<'_>, app: &mut App) {
     let rows = inner.height.saturating_sub(1).max(1);
     app.help_page = rows;
     app.help_offset = app.help_offset.min(body.len().saturating_sub(rows));
-    for (row, (text, tone)) in body.iter().skip(app.help_offset).take(rows).enumerate() {
-        inner.line(row, 0, vec![Seg::new(text.as_str(), *tone, 0)]);
+    let key_style = inner.key_style();
+    let inner_width = inner.width;
+    for (row, line) in body.iter().skip(app.help_offset).take(rows).enumerate() {
+        match line {
+            HelpLine::Entry { keys, text } => {
+                if let Some(keys) = keys {
+                    inner.put_style(0, row, keys, display_width(keys), key_style);
+                }
+                inner.put(
+                    KEY_COLUMN,
+                    row,
+                    text,
+                    inner_width.saturating_sub(KEY_COLUMN),
+                    Tone::Plain,
+                );
+            }
+            HelpLine::Note(text) => inner.put(0, row, text, inner_width, Tone::Dim),
+        }
     }
     let remaining = body
         .len()
@@ -897,15 +919,17 @@ fn sub_popup(canvas: &mut Canvas<'_>, app: &mut App) {
     popup(canvas, app, &heading, &lines, &buttons);
 }
 
-/// Заголовок подписок в таблице и подсказках; нужен и вкладкам.
-pub(super) fn subscription_title(selected: usize, count: usize) -> Vec<Seg> {
+/// Заголовок подписок в таблице и подсказках; нужен и вкладкам. У активной панели
+/// заголовок акцентный, у неактивной — обычный жирный, как у остальных панелей.
+pub(super) fn subscription_title(selected: usize, count: usize, focused: bool) -> Vec<Seg> {
     let position = if count == 0 {
         "0".to_owned()
     } else {
         format!("{}/{}", selected.saturating_add(1).min(count), count)
     };
+    let tone = if focused { Tone::Header } else { Tone::Bold };
     vec![
-        Seg::new("Подписки", Tone::Bold, 0),
+        Seg::new("Подписки", tone, 0),
         Seg::new(position, Tone::Dim, 2),
     ]
 }
@@ -929,7 +953,7 @@ mod tests {
     use super::super::app::{
         Confirm, Edit, Effect, InputMode, LineEdit, Msg, Setting, Snapshot, Tab,
     };
-    use super::super::canvas::Colors;
+    use super::super::canvas::{Colors, PANEL_GAP};
     use super::*;
 
     const NOW: u64 = 1_790_596_800;
@@ -2463,8 +2487,11 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 2)].style().fg, Some(Color::Indexed(239)));
         let table = 160 * 70 / 100;
+        let details = table + PANEL_GAP;
+        // Между панелями есть незакрашенный столбец-зазор, а рамка подробностей активна.
+        assert_eq!(buffer[(u16::try_from(table).unwrap(), 2)].symbol(), " ");
         assert_eq!(
-            buffer[(u16::try_from(table).unwrap(), 2)].style().fg,
+            buffer[(u16::try_from(details).unwrap(), 2)].style().fg,
             Some(Color::Indexed(111))
         );
     }
@@ -2701,5 +2728,92 @@ mod tests {
         assert!(has_line(&wide, "без цвета"), "{wide:?}");
         assert!(!has_line(&wide, "В файле"), "{wide:?}");
         assert!(!has_line(&wide, "вид TUI"), "{wide:?}");
+    }
+
+    #[test]
+    fn overview_panels_have_a_blank_gutter_between_them() {
+        let mut app = sample_app();
+        let lines = screen(&mut app, 100, 30);
+        let top: Vec<char> = lines[2].chars().collect();
+        // Левая панель заканчивается на 49-м столбце, зазор пустой, правая начинается
+        // со следующего.
+        assert_eq!(top[48], '╮', "{:?}", lines[2]);
+        assert_eq!(top[49], ' ', "{:?}", lines[2]);
+        assert_eq!(top[50], '╭', "{:?}", lines[2]);
+    }
+
+    #[test]
+    fn overview_subscription_states_start_in_one_column() {
+        let mut status = sample_status();
+        let mut broken = status.subscriptions[0].clone();
+        broken.name = "backup".to_owned();
+        broken.last_error = Some("провайдер не ответил".to_owned());
+        status.subscriptions.push(broken);
+        let mut app = app_with(status, sample_nodes());
+        let lines = screen(&mut app, 120, 30);
+        let column = |name: &str, state: &str| {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(name) && line.contains(state))
+                .unwrap_or_else(|| panic!("{name} {state}: {lines:?}"));
+            let at = line.find(state).unwrap();
+            display_width(&line[..at])
+        };
+        assert_eq!(column("main", "работает"), column("backup", "ошибка"));
+    }
+
+    #[test]
+    fn an_excluded_node_is_excluded_in_its_details_too() {
+        let mut nodes = sample_nodes();
+        nodes[0].excluded = true;
+        let mut app = app_with(sample_status(), nodes);
+        on_nodes(&mut app);
+        press(&mut app, KeyCode::Enter);
+        let lines = screen(&mut app, 100, 30);
+        let status = lines
+            .iter()
+            .find(|line| {
+                line.contains("Статус")
+                    && (line.contains("исключён")
+                        || line.contains("жив")
+                        || line.contains("не отвечает"))
+            })
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(status.contains("исключён"), "{status:?}");
+        assert!(!status.contains("жив"), "{status:?}");
+    }
+
+    #[test]
+    fn empty_events_and_journal_explain_where_content_will_appear() {
+        let mut app = App::new(NOW);
+        app.apply(snapshot_at(sample_status(), sample_nodes(), Instant::now()));
+        let overview = screen(&mut app, 100, 30);
+        assert!(has_line(&overview, "Событий пока нет"), "{overview:?}");
+        assert!(
+            has_line(&overview, "здесь появятся подключения"),
+            "{overview:?}"
+        );
+
+        press(&mut app, KeyCode::Char('4'));
+        let journal = screen(&mut app, 100, 30);
+        assert!(has_line(&journal, "Записей пока нет"), "{journal:?}");
+        assert!(
+            has_line(&journal, "здесь появятся события демона"),
+            "{journal:?}"
+        );
+        press(&mut app, KeyCode::Char('w'));
+        let warnings = screen(&mut app, 100, 30);
+        assert!(has_line(&warnings, "предупреждений нет"), "{warnings:?}");
+    }
+
+    #[test]
+    fn settings_details_never_paint_the_footer_over_short_content() {
+        let mut app = sample_app();
+        on_settings(&mut app);
+        let lines = screen(&mut app, 120, 12);
+        assert!(has_line(&lines, "Сейчас"), "{lines:?}");
+        assert!(has_line(&lines, "По умолчанию"), "{lines:?}");
+        assert!(has_line(&lines, "В файле"), "{lines:?}");
+        assert!(!has_line(&lines, "Остальное в файле"), "{lines:?}");
     }
 }
