@@ -43,6 +43,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
 /// Тест скорости: два замера по минуте и ожидание узла в xray.
 const SPEEDTEST_TIMEOUT: Duration = Duration::from_secs(300);
 const EVENT_BACKLOG: usize = 256;
+/// Больше такого тела запроса API не принимает: разбор отказывает до `serde_json`.
+const REQUEST_LIMIT: usize = 64 * 1024;
 
 /// Почему демон отказал в команде.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +316,12 @@ async fn nodes(State(shared): State<Arc<Shared>>) -> Json<Nodes> {
 }
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    if body.len() > REQUEST_LIMIT {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "тело запроса больше 64 КиБ",
+        ));
+    }
     serde_json::from_slice(body).map_err(|error| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -407,25 +415,16 @@ async fn run_speedtest(
     }
 }
 
-/// Больше такого тела `PATCH /v1/settings` не принимается.
-const PATCH_LIMIT: usize = 64 * 1024;
-
 /// `POST /v1/reload`: перечитать файл настроек. Битый файл — ошибка, демон держит старый конфиг.
 async fn reload(State(shared): State<Arc<Shared>>) -> Result<Json<Reloaded>, ApiError> {
     ask(&shared, |reply| Command::Reload { reply }).await
 }
 
-/// Частичное изменение через `PATCH /v1/settings`; размер тела ограничен `PATCH_LIMIT`.
+/// Частичное изменение через `PATCH /v1/settings`; размер тела ограничен `REQUEST_LIMIT`.
 async fn patch_settings(
     State(shared): State<Arc<Shared>>,
     body: Bytes,
 ) -> Result<Json<Reloaded>, ApiError> {
-    if body.len() > PATCH_LIMIT {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "тело запроса больше 64 КиБ",
-        ));
-    }
     let patch: SettingsPatch = parse(&body)?;
     ask(&shared, |reply| Command::Patch { patch, reply }).await
 }
@@ -1237,6 +1236,32 @@ mod tests {
         let (code, text) = json(&fixture.socket, "PATCH", "/v1/settings", &body).await;
         assert_eq!(code, 413, "{text}");
         assert!(text.to_string().contains("64 КиБ"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn bodies_over_64_kib_are_refused_for_other_endpoints() {
+        let fixture = fixture();
+        let body = format!("{{\"node\":\"{}\"}}", "x".repeat(70 * 1024));
+        let (code, text) = json(&fixture.socket, "POST", "/v1/pin", &body).await;
+        assert_eq!(code, 413, "{text}");
+        assert!(text.to_string().contains("64 КиБ"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn unknown_request_fields_are_refused() {
+        let fixture = fixture();
+        let (code, body) = json(
+            &fixture.socket,
+            "POST",
+            "/v1/pin",
+            r#"{"node":"main/NL-1","extra":true}"#,
+        )
+        .await;
+        assert_eq!(code, 400, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("не разобрано"),
+            "{body}"
+        );
     }
 
     #[test]
