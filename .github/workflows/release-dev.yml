@@ -14,7 +14,7 @@ on:
         required: true
     secrets:
       RELEASE_APP_KEY:
-        description: Закрытый ключ приложения из repository secret (environment release с одобрением — только у stable)
+        description: Закрытый ключ приложения raycat-release из environment secret release-dev
         required: false
 
 permissions: {}
@@ -257,9 +257,9 @@ jobs:
     needs: [version, files, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # dev-выпуск не использует защищённый environment: RELEASE_APP_KEY приходит из
-    # repository secret, а environment release с одобрением оставлен только у stable.
-    # Иначе автоматический запуск из ci.yml на push main пропускает publish.
+    # Автоматический dev-выпуск: ключ raycat-release берётся из environment secret
+    # release-dev (без ревьюера); защищённое environment release с одобрением — только stable.
+    environment: release-dev
     permissions:
       contents: write
       id-token: write

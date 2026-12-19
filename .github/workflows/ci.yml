@@ -1052,8 +1052,8 @@ jobs:
   # Публикует dev-выпуск тех же артефактов, что прошли этот запуск. С веток (ручной запуск CI)
   # идёт сухой прогон без публикации. Ручной запуск на main публикует по-настоящему: так можно
   # повторить выпуск вручную, а push от GITHUB_TOKEN CI не запускает.
-  # dev берёт RELEASE_APP_KEY из repository secret и не требует environment release:
-  # защищённое окружение с одобрением используется только stable-выпуском.
+  # dev использует environment secret release-dev (автоматически, без ревьюера):
+  # защищённое окружение release с одобрением используется только stable-выпуском.
   release:
     name: Выпуск dev
     needs: [changes, result]
@@ -1069,5 +1069,3 @@ jobs:
     uses: ./.github/workflows/release-dev.yml # zizmor: ignore[self-repository] actionlint не знает синтаксиса $/
     with:
       dry_run: ${{ github.ref != 'refs/heads/main' }}
-    secrets:
-      RELEASE_APP_KEY: ${{ secrets.RELEASE_APP_KEY }}

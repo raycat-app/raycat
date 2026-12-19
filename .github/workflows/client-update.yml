@@ -6,7 +6,7 @@ name: Обновление профиля клиента
 # версию), а после успешного обновления закрываются открытые issue этого клиента любой
 # версии. Вызывается из clients.yml.
 #
-# Ветку и PR бот делает токеном приложения (vars.RELEASE_APP_CLIENT_ID, secrets.RELEASE_APP_KEY):
+# Ветку и PR бот делает токеном приложения (vars.BOTS_APP_CLIENT_ID, secrets.BOTS_APP_KEY):
 # его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR. Токен создаётся
 # после сборки и проверок, поэтому не живёт во время долгих шагов, и передаётся только
 # шагам записи.
@@ -27,8 +27,8 @@ on:
         type: string
         required: true
     secrets:
-      RELEASE_APP_KEY:
-        description: Закрытый ключ приложения, которым бот открывает PR
+      BOTS_APP_KEY:
+        description: Закрытый ключ приложения ботов, которым бот открывает PR
         required: true
 
 permissions: {}
@@ -112,8 +112,8 @@ jobs:
         if: ${{ steps.changes.outputs.changed == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          client-id: ${{ vars.BOTS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOTS_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
       - name: Коммит и ветка бота
