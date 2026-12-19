@@ -446,14 +446,35 @@ else
   check "проверка dev-выпуска: без source-digest ошибка" error error
 fi
 
-# Установщик: происхождение архива закреплено на workflow, ветке, коммите релиза и github-hosted.
+# Stable-выпуск workflow собирает на main из dev-сборки, поэтому тег указывает на коммит dev,
+# а не на коммит workflow: проверяются workflow и ветка, но не digest тега.
+cp -R "$work/dev-att" "$work/stable-att"
+for f in "$work/stable-att"/*0.2.0-dev.7*; do
+  mv "$f" "${f/0.2.0-dev.7/0.2.0}"
+done
+bash "$dir/sums.sh" "$work/stable-att"
+: >"$work/attest.log"
+if PATH="$work/gh-att-bin:$PATH" GH_ATTEST_LOG="$work/attest.log" REPO=raycat-app/raycat \
+  SOURCE_DIGEST="$sha_a" SIGNER_DIGEST="$sha_b" bash "$dir/verify-dev.sh" "$work/stable-att" 0.2.0 >/dev/null; then
+  check "проверка stable-выпуска: аттестация без пина коммита" ok ok
+else
+  check "проверка stable-выпуска: аттестация без пина коммита" ok error
+fi
+stable_attest_log=$(cat "$work/attest.log")
+check "проверка stable-выпуска: проверяются архивы и SBOM" 8 "$(wc -l <"$work/attest.log" | tr -d ' ')"
+check "проверка stable-выпуска: source-ref" yes "$(contains "$stable_attest_log" "--source-ref refs/heads/main")"
+check "проверка stable-выпуска: без source-digest" no "$(contains "$stable_attest_log" "--source-digest")"
+check "проверка stable-выпуска: без signer-digest" no "$(contains "$stable_attest_log" "--signer-digest")"
+check "проверка stable-выпуска: workflow stable" yes "$(contains "$stable_attest_log" "--signer-workflow raycat-app/raycat/.github/workflows/release-stable.yml")"
+
+# Установщик: происхождение архива закреплено на workflow, ветке и github-hosted; для dev ещё коммит тега.
 mkdir -p "$work/gh-install-bin" "$work/install-root"
 cat >"$work/gh-install-bin/gh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_INSTALL_LOG"
 case "$1 $2" in
   "auth status") exit 0 ;;
-  "api repos/raycat-app/raycat/commits/v0.2.0")
+  "api repos/raycat-app/raycat/commits/v"*)
     printf '%s\n' "$GH_INSTALL_SHA"
     exit 0
     ;;
@@ -466,15 +487,16 @@ esac
 EOF
 chmod +x "$work/gh-install-bin/gh"
 echo x >"$work/install-root/raycat-0.2.0-x86_64-linux-musl.tar.gz"
+echo x >"$work/install-root/raycat-0.2.0-dev.7-x86_64-linux-musl.tar.gz"
 sed '$d' deploy/install.sh >"$work/install-lib.sh"
 # shellcheck disable=SC2034
 install_verify() (
   # shellcheck disable=SC1091
   . "$work/install-lib.sh"
   tmp=$1
-  archive=raycat-0.2.0-x86_64-linux-musl.tar.gz
-  asset_version=0.2.0
   attest=${2-1}
+  asset_version=${3:-0.2.0}
+  archive=raycat-$asset_version-x86_64-linux-musl.tar.gz
   from=
   signer=
   verify_attestation
@@ -482,16 +504,27 @@ install_verify() (
 : >"$work/install-attest.log"
 if PATH="$work/gh-install-bin:$PATH" GH_INSTALL_LOG="$work/install-attest.log" GH_INSTALL_SHA="$sha_a" \
   install_verify "$work/install-root" >/dev/null; then
-  check "установщик: аттестация с закреплением" ok ok
+  check "установщик: stable-архив подтверждён без пина коммита" ok ok
 else
-  check "установщик: аттестация с закреплением" ok error
+  check "установщик: stable-архив подтверждён без пина коммита" ok error
 fi
 install_log=$(cat "$work/install-attest.log")
 check "установщик: source-ref" yes "$(contains "$install_log" "--source-ref refs/heads/main")"
-check "установщик: source-digest из тега релиза" yes "$(contains "$install_log" "--source-digest $sha_a")"
-check "установщик: signer-digest" yes "$(contains "$install_log" "--signer-digest $sha_a")"
+check "установщик: stable без source-digest" no "$(contains "$install_log" "--source-digest")"
+check "установщик: stable без signer-digest" no "$(contains "$install_log" "--signer-digest")"
 check "установщик: только github-hosted" yes "$(contains "$install_log" "--deny-self-hosted-runners")"
 check "установщик: signer-workflow" yes "$(contains "$install_log" "--signer-workflow raycat-app/raycat/.github/workflows/release-stable.yml")"
+: >"$work/install-attest.log"
+if PATH="$work/gh-install-bin:$PATH" GH_INSTALL_LOG="$work/install-attest.log" GH_INSTALL_SHA="$sha_a" \
+  install_verify "$work/install-root" 1 0.2.0-dev.7 >/dev/null; then
+  check "установщик: dev-архив подтверждён с пином коммита" ok ok
+else
+  check "установщик: dev-архив подтверждён с пином коммита" ok error
+fi
+dev_install_log=$(cat "$work/install-attest.log")
+check "установщик: dev source-digest из тега релиза" yes "$(contains "$dev_install_log" "--source-digest $sha_a")"
+check "установщик: dev signer-digest" yes "$(contains "$dev_install_log" "--signer-digest $sha_a")"
+check "установщик: dev signer-workflow" yes "$(contains "$dev_install_log" "--signer-workflow raycat-app/raycat/.github/workflows/release-dev.yml")"
 : >"$work/install-attest.log"
 if PATH="$work/gh-install-bin:$PATH" GH_INSTALL_LOG="$work/install-attest.log" GH_INSTALL_SHA="$sha_a" \
   install_verify "$work/install-root" "" >/dev/null; then
