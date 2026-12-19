@@ -14,6 +14,8 @@ use crate::term::{Tone, char_width, display_width, truncate};
 use crate::util::sanitize;
 
 pub(super) const GAP: usize = 2;
+/// Зазор между соседними панелями: рамки не должны слипаться в одну линию.
+pub(super) const PANEL_GAP: usize = 1;
 
 // Палитра из 256 цветов: truecolor через ssh и `docker exec` не определить. Один акцент,
 // три смысловых цвета одной светлоты и серые ступени. Цветных плашек с фоном нет: фон
@@ -621,6 +623,29 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Приглушает всё вне прямоугольника: окно поверх экрана должно читаться первым.
+    pub(super) fn scrim(&mut self, x: usize, y: usize, width: usize, height: usize) {
+        let right = x.saturating_add(width);
+        let bottom = y.saturating_add(height);
+        for row in 0..self.height {
+            for col in 0..self.width {
+                if col >= x && col < right && row >= y && row < bottom {
+                    continue;
+                }
+                let (Ok(dx), Ok(dy)) = (u16::try_from(col), u16::try_from(row)) else {
+                    continue;
+                };
+                let at = (
+                    self.area.x.saturating_add(dx),
+                    self.area.y.saturating_add(dy),
+                );
+                if let Some(cell) = self.buf.cell_mut(at) {
+                    cell.modifier.insert(Modifier::DIM);
+                }
+            }
+        }
+    }
+
     pub(super) fn put_style(&mut self, x: usize, y: usize, text: &str, max: usize, style: Style) {
         if y >= self.height || x >= self.width || max == 0 {
             return;
@@ -1212,6 +1237,21 @@ mod tests {
             assert!(!style.add_modifier.contains(Modifier::BOLD));
             assert_eq!(Palette::new(Colors::None).graph(down, outer), Style::new());
         }
+    }
+
+    #[test]
+    fn a_scrim_dims_only_the_cells_outside_the_window() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 3));
+        {
+            let mut canvas = Canvas::new(&mut buffer, Palette::new(Colors::None));
+            canvas.put(0, 0, "aa", 2, Tone::Plain);
+            canvas.scrim(2, 1, 2, 1);
+        }
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(!buffer[(2, 1)].modifier.contains(Modifier::DIM));
+        assert!(!buffer[(3, 1)].modifier.contains(Modifier::DIM));
+        assert!(buffer[(4, 1)].modifier.contains(Modifier::DIM));
+        assert!(buffer[(1, 2)].modifier.contains(Modifier::DIM));
     }
 
     #[test]
