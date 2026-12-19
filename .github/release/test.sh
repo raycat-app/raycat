@@ -448,7 +448,7 @@ fi
 
 # Stable-выпуск workflow собирает на main из dev-сборки, поэтому тег указывает на коммит dev,
 # а не на коммит workflow: проверяются workflow и ветка, но не digest тега.
-cp -r "$work/dev-att" "$work/stable-att"
+cp -R "$work/dev-att" "$work/stable-att"
 for f in "$work/stable-att"/*0.2.0-dev.7*; do
   mv "$f" "${f/0.2.0-dev.7/0.2.0}"
 done
