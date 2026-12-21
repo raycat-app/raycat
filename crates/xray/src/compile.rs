@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::nodes::compile_node;
 use crate::tuning::{self, Tuning};
 use crate::{
-    Action, Domain, DomainKind, ExitTarget, Mode, Node, Rule, Settings, SpeedtestInbound, Subnet,
+    Action, Credentials, Domain, DomainKind, ExitTarget, Mode, Node, Rule, Settings,
+    SpeedtestInbound, Subnet,
 };
 
 /// Сети, которые xray всегда пускает напрямую до остальных правил.
@@ -367,6 +368,11 @@ fn route(field: &str, value: Value, action: Action) -> Value {
 
 fn inbound_list(settings: &Settings) -> Vec<Value> {
     let by_domain = route_only(&settings.rules);
+    // Выходы не должны открывать обход пароля основного прокси для локальных процессов.
+    let auth = match &settings.mode {
+        Mode::Proxy { auth, .. } => auth.as_ref(),
+        Mode::Gateway { .. } => None,
+    };
     let mut list = inbounds(&settings.mode, by_domain);
     let sniffing = sniffing(by_domain);
     for (index, exit) in settings.exits.iter().enumerate() {
@@ -374,26 +380,46 @@ fn inbound_list(settings: &Settings) -> Vec<Value> {
             &format!("exit-{index}-in"),
             exit.listen,
             &sniffing,
+            auth,
         ));
     }
     list.extend(settings.speedtest.as_ref().map(speedtest_inbound));
     list
 }
 
-/// Отдельный mixed-вход выхода: только петля, без пароля, с тем же сниффингом.
-fn exit_inbound(tag: &str, listen: SocketAddr, sniffing: &Value) -> Value {
-    let mut settings = json!({"auth": "noauth", "udp": true});
-    if !listen.ip().is_unspecified() {
-        settings["ip"] = json!(listen.ip().to_string());
-    }
+/// Отдельный mixed-вход выхода: только петля, с тем же входом и сниффингом, что у
+/// основного прокси. Без пароля остаётся только если в режиме прокси пароля нет.
+fn exit_inbound(
+    tag: &str,
+    listen: SocketAddr,
+    sniffing: &Value,
+    auth: Option<&Credentials>,
+) -> Value {
     json!({
         "tag": tag,
         "protocol": "mixed",
         "listen": listen.ip().to_string(),
         "port": listen.port(),
-        "settings": settings,
+        "settings": mixed_settings(listen, auth),
         "sniffing": sniffing.clone(),
     })
+}
+
+/// Настройки mixed-входа: пароль и аккаунты, если заданы, и адрес для UDP ASSOCIATE.
+fn mixed_settings(listen: SocketAddr, auth: Option<&Credentials>) -> Value {
+    let mut settings = match auth {
+        Some(credentials) => json!({
+            "auth": "password",
+            "accounts": [{"user": credentials.user, "pass": credentials.password}],
+            "udp": true,
+        }),
+        None => json!({"auth": "noauth", "udp": true}),
+    };
+    // Адрес для UDP ASSOCIATE: по неопределённому адресу клиенту не подключиться.
+    if !listen.ip().is_unspecified() {
+        settings["ip"] = json!(listen.ip().to_string());
+    }
+    settings
 }
 
 fn sniffing(by_domain: bool) -> Value {
@@ -432,27 +458,13 @@ fn inbounds(mode: &Mode, by_domain: bool) -> Vec<Value> {
             "streamSettings": {"sockopt": {"tproxy": "tproxy"}},
             "sniffing": sniffing,
         })],
-        Mode::Proxy { listen, auth } => {
-            let mut settings = match auth {
-                Some(credentials) => json!({
-                    "auth": "password",
-                    "accounts": [{"user": credentials.user, "pass": credentials.password}],
-                    "udp": true,
-                }),
-                None => json!({"auth": "noauth", "udp": true}),
-            };
-            // Адрес для UDP ASSOCIATE: по неопределённому адресу клиенту не подключиться.
-            if !listen.ip().is_unspecified() {
-                settings["ip"] = json!(listen.ip().to_string());
-            }
-            vec![json!({
-                "tag": "proxy-in",
-                "protocol": "mixed",
-                "listen": listen.ip().to_string(),
-                "port": listen.port(),
-                "settings": settings,
-                "sniffing": sniffing,
-            })]
-        }
+        Mode::Proxy { listen, auth } => vec![json!({
+            "tag": "proxy-in",
+            "protocol": "mixed",
+            "listen": listen.ip().to_string(),
+            "port": listen.port(),
+            "settings": mixed_settings(*listen, auth.as_ref()),
+            "sniffing": sniffing,
+        })],
     }
 }

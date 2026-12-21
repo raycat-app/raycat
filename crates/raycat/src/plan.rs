@@ -7,10 +7,14 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use raycat_config::{Config, Mode, ProxyAuth, Subscription};
 use raycat_netfilter::{DEFAULT_OWN_MARK, Lan, Rules};
-use raycat_subscription::{Routing, RoutingProfile};
+use raycat_subscription::{Routing, RoutingProfile, redact_in};
 use raycat_xray::{Credentials, Node, Settings, SpeedtestInbound, TagTable, compile};
 
-use crate::util::fnv1a;
+use crate::util::{fnv1a, mask_links, sanitize};
+
+/// Порт блокировки netns из `raycat-netfilter` (см. `netfilter/src/lock.rs`):
+/// его нельзя отдавать служебному входу теста скорости в режиме шлюза.
+const NETFILTER_LOCK_PORT: u16 = 1023;
 
 /// Правила перехвата для режима шлюза; `None` в режиме прокси. Для шлюза локальной
 /// сети здесь определяются интерфейс и подсети, которых нет в настройках.
@@ -75,7 +79,10 @@ pub(crate) fn reserved_ports(config: &Config) -> Vec<u16> {
     let mut ports: Vec<u16> = config.exits.iter().map(|exit| exit.listen.port()).collect();
     match config.mode {
         Mode::Proxy { listen } => ports.push(listen.port()),
-        Mode::Gateway { .. } => ports.push(raycat_netfilter::DEFAULT_TPROXY_PORT),
+        Mode::Gateway { .. } => {
+            ports.push(raycat_netfilter::DEFAULT_TPROXY_PORT);
+            ports.push(NETFILTER_LOCK_PORT);
+        }
     }
     ports
 }
@@ -308,8 +315,26 @@ const EXAMPLE_CHARS: usize = 64;
 /// затем через VPN. Глобальный прокси из профиля правил не даёт.
 pub(crate) fn translate(profile: &RoutingProfile) -> (ProviderRouting, Vec<raycat_xray::Rule>) {
     let (mut report, rules) = translate_lists(profile);
-    report.digest = fnv1a(format!("{}\n{rules:?}", provider_note(&report)).as_bytes());
+    scrub_provider(&mut report, &[]);
+    report.digest = provider_digest(&report, &rules);
     (report, rules)
+}
+
+fn provider_digest(provider: &ProviderRouting, rules: &[raycat_xray::Rule]) -> u64 {
+    fnv1a(format!("{}\n{rules:?}", provider_note(provider)).as_bytes())
+}
+
+/// Прячет из строк провайдера ссылки и секретные части ссылок подписок: панель может
+/// повторить их в названии профиля или в записи списка.
+fn scrub_provider(provider: &mut ProviderRouting, urls: &[&str]) {
+    provider.name = scrub_text(&provider.name, urls);
+    for skipped in &mut provider.skipped {
+        skipped.entry = scrub_text(&skipped.entry, urls);
+    }
+}
+
+fn scrub_text(text: &str, urls: &[&str]) -> String {
+    sanitize(&redact_in(&mask_links(text), urls))
 }
 
 fn translate_lists(profile: &RoutingProfile) -> (ProviderRouting, Vec<raycat_xray::Rule>) {
@@ -502,7 +527,7 @@ pub(crate) fn provider_note(provider: &ProviderRouting) -> String {
         .skipped
         .iter()
         .take(NOTE_EXAMPLES)
-        .map(|skipped| short(&skipped.entry))
+        .map(|skipped| short(&scrub_text(&skipped.entry, &[])))
         .collect();
     let more = provider.skipped.len().saturating_sub(NOTE_EXAMPLES);
     let tail = if more > 0 {
@@ -528,10 +553,11 @@ pub(crate) fn provider_summary(provider: &ProviderRouting) -> String {
 }
 
 fn title(name: &str) -> String {
-    if name.trim().is_empty() {
+    let clean = scrub_text(name, &[]);
+    if clean.trim().is_empty() {
         "без названия".to_owned()
     } else {
-        short(name)
+        short(&clean)
     }
 }
 
@@ -580,7 +606,14 @@ pub(crate) fn compile_config(
     let (provider, provider_rules) =
         match provider_profile(config, inputs.iter().map(|input| input.2)) {
             Some(profile) => {
-                let (provider, rules) = translate(profile);
+                let (mut provider, rules) = translate(profile);
+                let urls: Vec<&str> = config
+                    .subscriptions
+                    .iter()
+                    .map(|subscription| subscription.url.expose())
+                    .collect();
+                scrub_provider(&mut provider, &urls);
+                provider.digest = provider_digest(&provider, &rules);
                 (Some(provider), rules)
             }
             None => (None, Vec::new()),
@@ -860,6 +893,7 @@ mod tests {
         );
         assert!(reserved_ports(&gateway).contains(&7891));
         assert!(reserved_ports(&gateway).contains(&12345));
+        assert!(reserved_ports(&gateway).contains(&1023));
 
         let subscription = with_exits(
             "type = \"proxy\"",
@@ -1267,6 +1301,51 @@ mod tests {
             provider_note(&provider),
             "маршрутизация провайдера «без названия»: применено правил 0, пропущено 7 (категории geosite/geoip, кроме ru и private, и ext: не поддерживаются: geosite:c0, geosite:c1, geosite:c2, geosite:c3, geosite:c4 и ещё 2)"
         );
+    }
+
+    #[test]
+    fn provider_strings_are_scrubbed_of_subscription_secrets() {
+        let text = "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/s/SECRET1234?token=TOKEN5678\"\napp = \"happ\"\nplatform = \"windows\"\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7891\"\n[routing]\nprovider = true\n";
+        let config = Config::from_toml_str(text, &Env::new()).unwrap();
+        let profile = RoutingProfile {
+            name: "Панель https://a.example.com/s/SECRET1234 T=TOKEN5678".to_owned(),
+            block_sites: list(&[
+                "bad https://a.example.com/s/SECRET1234?token=TOKEN5678",
+                "token TOKEN5678",
+            ]),
+            direct_sites: list(&["example.ru"]),
+            ..RoutingProfile::default()
+        };
+        let routing = Routing::Profile(Box::new(profile));
+        let nodes = nodes();
+        let plan = compile_config(
+            &config,
+            &[(&config.subscriptions[0], nodes.as_slice(), Some(&routing))],
+            Path::new(API_SOCKET),
+            crate::speedtest::test_inbound(),
+            None,
+        )
+        .unwrap();
+        let provider = plan.provider.as_ref().unwrap();
+        let note = provider_note(provider);
+        let summary = provider_summary(provider);
+        let entries: String = provider
+            .skipped
+            .iter()
+            .map(|skipped| skipped.entry.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        for text in [
+            provider.name.as_str(),
+            entries.as_str(),
+            note.as_str(),
+            summary.as_str(),
+        ] {
+            assert!(!text.contains("SECRET1234"), "{text}");
+            assert!(!text.contains("TOKEN5678"), "{text}");
+            assert!(!text.contains("https://"), "{text}");
+        }
+        assert_eq!(provider.applied, 1);
     }
 
     #[test]
