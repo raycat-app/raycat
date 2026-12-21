@@ -1336,7 +1336,8 @@ fn domain_text(domain: &DomainMatch) -> String {
     }
 }
 
-fn domain_name_problem(name: &str) -> Option<String> {
+/// Проверка имени домена из настроек или цели `route`: нижний регистр, ASCII-метки.
+pub fn domain_name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some(DOMAIN_HINT.to_owned());
     }

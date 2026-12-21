@@ -111,6 +111,11 @@ impl Cidr {
             && self.prefix <= other.prefix
             && bits(other.addr) & mask(self.prefix) == bits(self.addr)
     }
+
+    /// Входит ли адрес в эту сеть или равен одиночному адресу.
+    pub fn contains_ip(&self, addr: IpAddr) -> bool {
+        self.is_ipv4() == addr.is_ipv4() && bits(addr) & mask(self.prefix) == bits(self.addr)
+    }
 }
 
 impl fmt::Display for Cidr {
@@ -172,6 +177,21 @@ mod tests {
         assert_eq!(cidr("203.0.113.7").to_string(), "203.0.113.7/32");
         assert_eq!(cidr("::1").to_string(), "::1/128");
         assert_eq!(cidr("0.0.0.0/0").prefix(), 0);
+    }
+
+    #[test]
+    fn contains_ip_checks_the_prefix_and_family() {
+        let net = cidr("10.0.0.0/8");
+        assert!(net.contains_ip("10.0.0.1".parse().unwrap()));
+        assert!(net.contains_ip("10.255.255.255".parse().unwrap()));
+        assert!(!net.contains_ip("11.0.0.1".parse().unwrap()));
+        assert!(!net.contains_ip("::a00:1".parse().unwrap()));
+        let v6 = cidr("2001:db8::/32");
+        assert!(v6.contains_ip("2001:db8:1::5".parse().unwrap()));
+        assert!(!v6.contains_ip("2001:db9::1".parse().unwrap()));
+        let host = cidr("203.0.113.7");
+        assert!(host.contains_ip("203.0.113.7".parse().unwrap()));
+        assert!(!host.contains_ip("203.0.113.8".parse().unwrap()));
     }
 
     #[test]

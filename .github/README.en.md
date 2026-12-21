@@ -161,6 +161,8 @@ The main actions are available both in the interface and from the command line. 
 <tr><td>Change subscription masks</td><td>tab <kbd>3</kbd> "Subscriptions", <kbd>m</kbd></td><td><code>allow</code>, <code>deny</code> and <code>priority</code> in the settings file</td></tr>
 <tr><td>Change settings</td><td>tab <kbd>5</kbd></td><td>the settings file and <code>raycat reload</code></td></tr>
 <tr><td>Check the settings file</td><td>—</td><td><code>sudo raycat check</code></td></tr>
+<tr><td>Diagnose settings, state, daemon, xray and gateway</td><td>—</td><td><code>sudo raycat doctor</code></td></tr>
+<tr><td>Explain where a domain or IP is routed</td><td>—</td><td><code>sudo raycat route &lt;domain|IP&gt;</code></td></tr>
 <tr><td>Remove rules after a crash</td><td>—</td><td><code>sudo systemctl stop raycat; sudo raycat netfilter cleanup</code></td></tr>
 </table>
 
@@ -282,6 +284,10 @@ These override values from the settings file, which is convenient in Docker.
 **The provider returns no nodes.** Run `sudo raycat fetch <subscription>` to see the provider's response. Errors 403 and 404 usually mean a different app or platform is required. The device limit may also be exhausted, or the subscription may have expired.
 
 **`raycat status` reports that the daemon is not running.** Check `sudo systemctl status raycat` and `journalctl -u raycat -n 100`. Client commands are run with `sudo`.
+
+**Need to find out what is broken.** `sudo raycat doctor` checks settings and file permissions, the state directory and machine-id, daemon status, xray and its cached config, gateway interception rules, the Docker DNS leak in gateway mode, and performance. It creates and changes nothing, works even with a broken settings file, and never prints subscription links or keys. `raycat doctor --json` returns `ok`, `failures`, `warnings` and `checks`; each check has `group`, `name`, `title`, `status` (`ok`, `warn`, `fail`), `message` and an optional `hint`. Exit code 1 means failures; warnings alone keep exit code 0. Run with `sudo`, otherwise the root-owned service and cache may be unavailable.
+
+**Where will a domain or address go?** `sudo raycat route example.ru` explains offline, without the daemon, which rule matched: built-in private networks, custom `[[routing.rule]]` rules in order, the "Russia direct" preset, the provider routing profile from the subscription cache, an `[[exit]]` source match, or the default `auto` balancer. For an IP address, `ips` rules and private networks apply; for a domain only `domains` match with a label boundary (`*.example.ru` does not match `notexample.ru`). `--source IP` selects an exit by source address. `--json` prints `target`, `kind`, `source`, `action`, `via`, `layer`, `rule_index`, `matcher`, `reason`, `node`, `provider` and `order`; empty optional fields are omitted. Run with `sudo`: without it the service subscription cache is unreadable and provider rules are not visible.
 
 **Interception rules remain after a crash.** The daemon removes them itself on a normal stop, and the installer does so on uninstall. If the process was killed (`kill -9`, OOM, power loss), run:
 

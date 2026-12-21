@@ -8,6 +8,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 use crate::speedtest;
+use crate::util::{mask_links, sanitize};
 
 const HELP_TEMPLATE: &str = "{about}\n\nИспользование: {usage}\n\n{all-args}{after-help}";
 const OPTIONS: &str = "Параметры";
@@ -104,6 +105,8 @@ fn base_command() -> Command {
             )
             .arg(config_option()),
         )
+        .subcommand(doctor_command())
+        .subcommand(route_command())
         .subcommand(config_command())
         .subcommand(
             subcommand(
@@ -252,6 +255,48 @@ fn init_command() -> Command {
             .help("Шлюз для сервера и устройств локальной сети (то же, что --mode gateway с локальной сетью)")
             .help_heading(OPTIONS),
     )
+}
+
+fn doctor_command() -> Command {
+    subcommand(
+        "doctor",
+        "Проверить настройки, состояние, демона, xray и шлюз: что не работает и как исправить",
+        "raycat doctor [ПАРАМЕТРЫ]",
+    )
+    .after_help(
+        "Примеры:\n  sudo raycat doctor\n  sudo raycat doctor --json\n  raycat doctor --config ./config.toml",
+    )
+    .arg(config_option())
+    .arg(json_flag())
+}
+
+fn route_command() -> Command {
+    subcommand(
+        "route",
+        "Объяснить, куда попадёт домен или IP: напрямую, через VPN или заблокирован, без сети",
+        "raycat route [ПАРАМЕТРЫ] <ДОМЕН|IP>",
+    )
+    .after_help(
+        "Примеры:\n  sudo raycat route example.ru\n  sudo raycat route 203.0.113.7 --source 192.168.0.10\n  sudo raycat route example.ru --json",
+    )
+    .arg(
+        Arg::new("target")
+            .value_name("ДОМЕН|IP")
+            .required(true)
+            .value_parser(crate::route::parse_target)
+            .help("Домен или IP-адрес, маршрут которого нужно объяснить")
+            .help_heading(ARGUMENTS),
+    )
+    .arg(
+        Arg::new("source")
+            .long("source")
+            .value_name("IP")
+            .value_parser(crate::route::parse_source)
+            .help("IP-адрес источника для выбора выхода из [[exit]]")
+            .help_heading(OPTIONS),
+    )
+    .arg(config_option())
+    .arg(json_flag())
 }
 
 fn config_command() -> Command {
@@ -498,7 +543,7 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
         }
         ErrorKind::InvalidValue => {
             let arg = joined(error, ContextKind::InvalidArg);
-            let value = joined(error, ContextKind::InvalidValue);
+            let value = safe_value(&joined(error, ContextKind::InvalidValue));
             let valid = list(error, ContextKind::ValidValue);
             if value.is_empty() {
                 format!("не указано значение для «{arg}»")
@@ -509,6 +554,19 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
                     "недопустимое значение «{value}» для «{arg}»: допустимо {}",
                     join_alternatives(&valid)
                 )
+            }
+        }
+        ErrorKind::ValueValidation => {
+            let arg = joined(error, ContextKind::InvalidArg);
+            let value = safe_value(&joined(error, ContextKind::InvalidValue));
+            let reason = std::error::Error::source(error)
+                .map(ToString::to_string)
+                .map(|text| safe_value(&text))
+                .unwrap_or_default();
+            if reason.is_empty() {
+                format!("недопустимое значение «{value}» для «{arg}»")
+            } else {
+                format!("недопустимое значение «{value}» для «{arg}»: {reason}")
             }
         }
         ErrorKind::MissingRequiredArgument => {
@@ -529,6 +587,11 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
         _ => return None,
     };
     Some(format!("ошибка: {problem}\nСправка: {}", help_hint(args)))
+}
+
+/// Значение в сообщении об ошибке: ссылки маскируются, управляющие символы убираются.
+fn safe_value(text: &str) -> String {
+    mask_links(&sanitize(text))
 }
 
 fn with_similar(problem: String, similar: &[String]) -> String {
@@ -615,6 +678,104 @@ mod tests {
             sub.get_one::<String>("subscription").map(String::as_str),
             Some("основная")
         );
+    }
+
+    #[test]
+    fn doctor_and_route_parse_with_their_arguments() {
+        let matches = command()
+            .try_get_matches_from(["raycat", "doctor"])
+            .unwrap();
+        let (name, sub) = matches.subcommand().unwrap();
+        assert_eq!(name, "doctor");
+        assert!(!sub.get_flag("json"));
+        assert_eq!(config_path(sub), None);
+
+        let matches = command()
+            .try_get_matches_from(["raycat", "doctor", "--json", "--config", "/a.toml"])
+            .unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        assert!(sub.get_flag("json"));
+        assert_eq!(config_path(sub), Some(&PathBuf::from("/a.toml")));
+
+        let matches = command()
+            .try_get_matches_from([
+                "raycat",
+                "route",
+                "Example.RU",
+                "--source",
+                "192.168.0.10",
+                "--json",
+                "--config",
+                "/a.toml",
+            ])
+            .unwrap();
+        let (name, sub) = matches.subcommand().unwrap();
+        assert_eq!(name, "route");
+        assert_eq!(
+            sub.get_one::<crate::route::Target>("target"),
+            Some(&crate::route::Target::Domain("example.ru".to_owned()))
+        );
+        assert_eq!(
+            sub.get_one::<std::net::IpAddr>("source")
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("192.168.0.10")
+        );
+        assert!(sub.get_flag("json"));
+        assert_eq!(config_path(sub), Some(&PathBuf::from("/a.toml")));
+
+        let matches = command()
+            .try_get_matches_from(["raycat", "route", "2001:DB8::1"])
+            .unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        assert_eq!(
+            sub.get_one::<crate::route::Target>("target")
+                .map(crate::route::Target::kind),
+            Some("ip")
+        );
+        assert_eq!(sub.get_one::<std::net::IpAddr>("source"), None);
+        assert!(!sub.get_flag("json"));
+    }
+
+    #[test]
+    fn doctor_and_route_refuse_bad_arguments() {
+        for args in [
+            vec!["raycat", "doctor", "лишний"],
+            vec!["raycat", "doctor", "--source", "1.1.1.1"],
+            vec!["raycat", "route"],
+            vec!["raycat", "route", "not a domain"],
+            vec!["raycat", "route", "https://example.com/path"],
+            vec!["raycat", "route", "example.com", "--source", "not-an-ip"],
+            vec!["raycat", "route", "example.com", "лишний"],
+            vec!["raycat", "route", "example.com", "--nope"],
+        ] {
+            assert!(
+                command().try_get_matches_from(args.clone()).is_err(),
+                "{args:?}"
+            );
+        }
+        let error = command()
+            .try_get_matches_from(["raycat", "route", "example.com", "--source", "not-an-ip"])
+            .unwrap_err();
+        let words = vec![
+            "route".to_owned(),
+            "example.com".to_owned(),
+            "--source".to_owned(),
+            "not-an-ip".to_owned(),
+        ];
+        let text = parse_error_text(&error, &words).unwrap();
+        assert!(text.contains("некорректный IP-адрес"), "{text}");
+
+        let args = [
+            "raycat",
+            "route",
+            "https://panel.example.com/sub/SECRETTOKEN9999",
+        ];
+        let error = command().try_get_matches_from(args).unwrap_err();
+        let words: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let text = parse_error_text(&error, &words).unwrap();
+        assert!(!text.contains("SECRETTOKEN9999"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
     }
 
     #[test]
@@ -778,7 +939,9 @@ mod tests {
                 .get_arguments()
                 .any(|arg| arg.get_long() == Some("config"))
         };
-        for name in ["daemon", "check", "config", "fetch", "identity", "init"] {
+        for name in [
+            "daemon", "check", "doctor", "route", "config", "fetch", "identity", "init",
+        ] {
             assert!(takes_config(name), "{name}");
         }
         for name in [
@@ -961,6 +1124,8 @@ mod tests {
             "Параметры",
             "daemon",
             "check",
+            "doctor",
+            "route",
             "config",
             "fetch",
             "identity",
@@ -997,13 +1162,16 @@ mod tests {
             ),
             "{help}"
         );
-        for name in ["status", "nodes", "update", "events"] {
+        for name in ["status", "nodes", "update", "events", "doctor", "route"] {
             let help = root
                 .find_subcommand_mut(name)
                 .unwrap()
                 .render_help()
                 .to_string();
-            assert!(help.contains("Примеры:\n  raycat "), "{name}: {help}");
+            assert!(
+                help.contains("Примеры:\n  raycat ") || help.contains("Примеры:\n  sudo raycat "),
+                "{name}: {help}"
+            );
         }
     }
 
