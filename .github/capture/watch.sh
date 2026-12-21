@@ -3,7 +3,7 @@
 # crates/emulation/captures (поле release), и пишет в $GITHUB_OUTPUT список приложений,
 # которые нужно обновить: JSON для matrix. Новых версий нет — пустой список.
 #   REPO=raycat-app/raycat FORCE=none GH_TOKEN=... bash .github/capture/watch.sh
-# FORCE: none | all | happ-windows | happ-android | incy-android — вместо новой версии
+# FORCE: none | all | happ-windows | happ-android | incy-android | incy-desktop — вместо новой версии
 # пересобрать профиль по текущей (проверка стенда: профиль не должен измениться).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -18,6 +18,7 @@ clients=(
   "happ-windows happ windows Happ-proxy/happ-desktop setup-Happ.x64.exe"
   "happ-android happ android Happ-proxy/happ-android Happ.apk"
   "incy-android incy android INCY-DEV/incy-platforms Incy.apk"
+  "incy-desktop incy desktop INCY-DEV/incy-platforms incy-linux-x64-portable.zip"
 )
 
 recorded_release() {

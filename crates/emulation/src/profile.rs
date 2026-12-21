@@ -17,6 +17,7 @@ use crate::template::{Template, Var};
 pub enum Platform {
     Windows,
     Android,
+    Desktop,
 }
 
 impl Platform {
@@ -24,6 +25,7 @@ impl Platform {
         match self {
             Self::Windows => "windows",
             Self::Android => "android",
+            Self::Desktop => "desktop",
         }
     }
 }
@@ -41,7 +43,8 @@ impl FromStr for Platform {
         match s.to_ascii_lowercase().as_str() {
             "windows" => Ok(Self::Windows),
             "android" => Ok(Self::Android),
-            _ => bail!("неизвестная платформа {s:?}: доступны windows, android"),
+            "desktop" => Ok(Self::Desktop),
+            _ => bail!("неизвестная платформа {s:?}: доступны windows, android, desktop"),
         }
     }
 }
@@ -377,6 +380,11 @@ pub(crate) const SOURCES: &[Source] = &[
         platform: Platform::Android,
         text: include_str!("../profiles/incy/android.toml"),
     },
+    Source {
+        app: "incy",
+        platform: Platform::Desktop,
+        text: include_str!("../profiles/incy/desktop.toml"),
+    },
 ];
 
 pub(crate) fn find(app: &str, platform: Platform) -> Result<Profile> {
@@ -545,11 +553,13 @@ value = "{accept_language}"
     fn platform_and_arch_parse_from_settings() {
         assert_eq!("Windows".parse::<Platform>().unwrap(), Platform::Windows);
         assert_eq!("android".parse::<Platform>().unwrap(), Platform::Android);
+        assert_eq!("desktop".parse::<Platform>().unwrap(), Platform::Desktop);
         assert!("ios".parse::<Platform>().is_err());
         assert_eq!("x64".parse::<Arch>().unwrap(), Arch::X64);
         assert_eq!("aarch64".parse::<Arch>().unwrap(), Arch::Arm64);
         assert!("mips".parse::<Arch>().is_err());
         assert_eq!(Platform::Windows.to_string(), "windows");
+        assert_eq!(Platform::Desktop.to_string(), "desktop");
         assert_eq!(Arch::Arm64.to_string(), "arm64");
     }
 

@@ -1,5 +1,5 @@
 //! Эмуляция официальных приложений подписок (Happ для Windows и Android, INCY для
-//! Android).
+//! Android и Desktop).
 //!
 //! Панели провайдеров выбирают формат ответа и проверяют клиента по заголовкам
 //! запроса, поэтому запрос строится побайтно как у приложения: порядок и регистр
@@ -13,7 +13,7 @@
 //!
 //! ```toml
 //! app = "happ"                    # строчные латинские буквы, цифры и «-»
-//! platform = "windows"            # windows | android
+//! platform = "windows"            # windows | android | desktop
 //! version = "4.3.0"
 //! marker = "moscow-day-parity"    # необязательно, для {marker}: moscow-day-parity
 //!                                 # (по Москве, Windows) | device-local-day-parity
@@ -26,7 +26,7 @@
 //! model = "{hostname}_{cpu}"      # шаблон; готовое значение для Android
 //! manufacturer = "samsung"        # необязательно, для {manufacturer}
 //! hwid = "windows-machine-guid"   # windows-machine-guid | android-id | incy-uuid
-//! locale = "qt-windows"           # qt-windows | android | android-region
+//! locale = "qt-windows"           # qt-windows | android | android-region | desktop
 //!
 //! [builds.x64]                    # x64, arm64 или any (для всех архитектур)
 //! build = "2609151455"
@@ -358,6 +358,50 @@ mod tests {
         assert_eq!(header(&headers, "x-device-locale"), "ru_RU");
         assert_eq!(header(&headers, "x-device-model"), "Google Pixel 8");
         assert_eq!(header(&headers, "x-app-version"), incy.app_version());
+        assert_eq!(header(&headers, "x-client"), "INCY");
+    }
+
+    #[test]
+    fn incy_desktop_uses_linux_java_and_the_captured_header_order() {
+        let device = Device {
+            locale: "ru_RU.UTF-8".into(),
+            ..Device::from_machine_id(MACHINE_ID)
+        };
+        let incy = Emulation::new("incy", Platform::Desktop, Arch::X64, &device).unwrap();
+        let info = incy.device_info();
+        assert_eq!(info.os, "Linux");
+        assert_eq!(info.os_version, "6.12.122+deb13-amd64");
+        assert_eq!(info.model, "Linux amd64");
+        assert_eq!(info.hwid, device::incy_uuid(MACHINE_ID));
+        let headers = incy.headers(&url(), EVEN_DAY);
+        let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "User-Agent",
+                "Accept",
+                "Accept-Language",
+                "x-app-version",
+                "x-device-locale",
+                "x-client",
+                "x-hwid",
+                "x-device-os",
+                "x-ver-os",
+                "x-device-model",
+                "Host",
+                "Connection",
+                "Accept-Encoding",
+            ]
+        );
+        assert_eq!(
+            incy.user_agent(EVEN_DAY),
+            format!("INCY/{}/linux Dalvik/21.0.12.1+1-LTS", incy.app_version())
+        );
+        assert_eq!(header(&headers, "Accept-Language"), "ru-RU");
+        assert_eq!(header(&headers, "x-device-locale"), "ru_RU");
+        assert_eq!(header(&headers, "x-device-os"), "Linux");
+        assert_eq!(header(&headers, "x-ver-os"), "6.12.122+deb13-amd64");
+        assert_eq!(header(&headers, "x-device-model"), "Linux amd64");
         assert_eq!(header(&headers, "x-client"), "INCY");
     }
 

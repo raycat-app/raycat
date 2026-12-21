@@ -462,7 +462,7 @@ write_example_config() {
 url = "https://example.com/sub/REPLACE-WITH-YOUR-LINK"
 # Приложение, которое принимает провайдер: happ или incy.
 app = "happ"
-# Платформа: windows или android (для incy только android).
+# Платформа: windows, android или desktop. Для incy доступны android и desktop.
 platform = "windows"
 # Дополнительно: раскомментируйте строку и замените пример; в комментарии — пример или
 # значение по умолчанию.

@@ -481,14 +481,15 @@
           ]
         },
         "platform": {
-          "description": "Платформа, которую имитирует raycat: `windows` или `android`. Для `incy` допустим только `android`. Обязательно.",
+          "description": "Платформа, которую имитирует raycat: `windows`, `android` или `desktop`. Для `happ` доступны `windows` и `android`, для `incy` — `android` и `desktop`. Обязательно.",
           "type": [
             "string",
             "null"
           ],
           "enum": [
             "windows",
-            "android"
+            "android",
+            "desktop"
           ]
         },
         "priority": {

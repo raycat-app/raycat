@@ -89,6 +89,7 @@ fn emulated_platform(platform: ConfigPlatform) -> Platform {
     match platform {
         ConfigPlatform::Windows => Platform::Windows,
         ConfigPlatform::Android => Platform::Android,
+        ConfigPlatform::Desktop => Platform::Desktop,
     }
 }
 
@@ -932,6 +933,24 @@ mod tests {
 
     fn store(temp: &TempDir) -> Store {
         Store::open(temp.path().to_path_buf()).unwrap()
+    }
+
+    #[test]
+    fn incy_desktop_maps_to_the_desktop_profile() {
+        assert_eq!(
+            emulated_platform(ConfigPlatform::Desktop),
+            Platform::Desktop
+        );
+        let text = "[[subscription]]\nname = \"тест\"\nurl = \"https://sub.example.com/x/abcd\"\napp = \"incy\"\nplatform = \"desktop\"\n";
+        let config = Config::from_toml_str(text, &Env::new()).unwrap();
+        let source = Source::new(&config, &config.subscriptions[0], MACHINE_ID).unwrap();
+        assert_eq!(source.emulation.app(), "incy");
+        assert!(
+            source
+                .emulation
+                .user_agent(1_790_596_800)
+                .ends_with("/linux Dalvik/21.0.12.1+1-LTS")
+        );
     }
 
     #[test]

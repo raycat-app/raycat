@@ -1,0 +1,67 @@
+app = "incy"
+platform = "desktop"
+version = "3.9.12"
+user_agent = "INCY/{app_version}/linux Dalvik/{build}"
+
+[device]
+os = "Linux"
+os_version = "6.12.122+deb13-amd64"
+model = "{os} {cpu}"
+hwid = "incy-uuid"
+locale = "desktop"
+
+[builds.any]
+build = "21.0.12.1+1-LTS"
+cpu = "amd64"
+
+[[headers]]
+name = "User-Agent"
+value = "{user_agent}"
+
+[[headers]]
+name = "Accept"
+value = "*/*"
+
+[[headers]]
+name = "Accept-Language"
+value = "{accept_language}"
+
+[[headers]]
+name = "x-app-version"
+value = "{app_version}"
+
+[[headers]]
+name = "x-device-locale"
+value = "{device_locale}"
+
+[[headers]]
+name = "x-client"
+value = "INCY"
+
+[[headers]]
+name = "x-hwid"
+value = "{hwid}"
+
+[[headers]]
+name = "x-device-os"
+value = "{os}"
+
+[[headers]]
+name = "x-ver-os"
+value = "{os_version}"
+
+[[headers]]
+name = "x-device-model"
+value = "{model}"
+
+[[headers]]
+name = "Host"
+value = "{host}"
+
+[[headers]]
+name = "Connection"
+value = "Keep-Alive"
+
+[[headers]]
+name = "Accept-Encoding"
+value = "gzip"

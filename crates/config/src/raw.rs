@@ -93,8 +93,8 @@ pub(crate) struct RawSubscription {
     /// Приложение, которое имитирует raycat: `happ` или `incy`. Обязательно.
     #[cfg_attr(feature = "schema", schemars(extend("enum" = ["happ", "incy"])))]
     pub(crate) app: Option<String>,
-    /// Платформа, которую имитирует raycat: `windows` или `android`. Для `incy` допустим только `android`. Обязательно.
-    #[cfg_attr(feature = "schema", schemars(extend("enum" = ["windows", "android"])))]
+    /// Платформа, которую имитирует raycat: `windows`, `android` или `desktop`. Для `happ` доступны `windows` и `android`, для `incy` — `android` и `desktop`. Обязательно.
+    #[cfg_attr(feature = "schema", schemars(extend("enum" = ["windows", "android", "desktop"])))]
     pub(crate) platform: Option<String>,
     /// Собственное устройство для этой подписки вместо `device.seed`. Непустая строка до 256 символов.
     pub(crate) seed: Option<String>,

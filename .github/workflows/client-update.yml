@@ -19,7 +19,7 @@ on:
         type: string
         required: true
       platform:
-        description: Платформа (windows или android)
+        description: Платформа (windows, android или desktop)
         type: string
         required: true
       release:
@@ -44,6 +44,7 @@ jobs:
       happ_windows: ${{ (inputs.app == 'happ' && inputs.platform == 'windows') && inputs.release || 'none' }}
       happ_android: ${{ (inputs.app == 'happ' && inputs.platform == 'android') && inputs.release || 'none' }}
       incy_android: ${{ (inputs.app == 'incy' && inputs.platform == 'android') && inputs.release || 'none' }}
+      incy_desktop: ${{ (inputs.app == 'incy' && inputs.platform == 'desktop') && inputs.release || 'none' }}
 
   update:
     name: Профиль и PR

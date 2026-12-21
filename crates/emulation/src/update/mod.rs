@@ -221,6 +221,17 @@ mod tests {
         assert_eq!(parsed.artifacts, PathBuf::from("art"));
         assert_eq!(parsed.root, PathBuf::from(DEFAULT_ROOT));
 
+        let desktop = Args::parse(&args(&[
+            "incy",
+            "desktop",
+            "--release",
+            "desktop-v3.9.12",
+            "--artifacts",
+            "art",
+        ]))
+        .unwrap();
+        assert_eq!(desktop.platform, Platform::Desktop);
+
         let bad = [
             args(&["happ", "--release", "1", "--artifacts", "a"]),
             args(&["happ", "windows", "--artifacts", "a"]),

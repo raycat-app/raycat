@@ -604,6 +604,28 @@ fn update_interval_bounds_are_inclusive() {
 }
 
 #[test]
+fn incy_desktop_is_accepted_and_other_combinations_are_refused() {
+    let config = parse(
+        "[[subscription]]\nurl = \"https://sub.example.com/x/abcd\"\napp = \"incy\"\nplatform = \"desktop\"\n",
+    );
+    assert_eq!(
+        (
+            config.subscriptions[0].app,
+            config.subscriptions[0].platform
+        ),
+        (App::Incy, Platform::Desktop)
+    );
+    let list = problems(
+        "[[subscription]]\nurl = \"https://sub.example.com/x/abcd\"\napp = \"incy\"\nplatform = \"windows\"\n",
+    );
+    assert!(has(&list, "subscription[0].platform"), "{list:?}");
+    let list = problems(
+        "[[subscription]]\nurl = \"https://sub.example.com/x/abcd\"\napp = \"happ\"\nplatform = \"desktop\"\n",
+    );
+    assert!(has(&list, "subscription[0].platform"), "{list:?}");
+}
+
+#[test]
 fn selection_errors() {
     let cases = [
         ("check_url = \"ftp://example.com/\"", "selection.check_url"),

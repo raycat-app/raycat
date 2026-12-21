@@ -1,6 +1,6 @@
 name: Новые версии клиентов
 
-# Раз в сутки узнаёт последние стабильные версии Happ (Windows, Android) и INCY (Android)
+# Раз в сутки узнаёт последние стабильные версии Happ (Windows, Android) и INCY (Android, Desktop)
 # и сравнивает их с версиями, по которым сняты образцы запросов. Для каждой новой версии
 # client-update.yml снимает настоящий запрос, обновляет профиль и открывает PR; решение о
 # слиянии за человеком. Новых версий нет — ничего не запускается.
@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Пересобрать профиль по текущей версии вместо новой (none, all, happ-windows, happ-android, incy-android)
+        description: Пересобрать профиль по текущей версии вместо новой (none, all, happ-windows, happ-android, incy-android, incy-desktop)
         type: choice
-        options: [none, all, happ-windows, happ-android, incy-android]
+        options: [none, all, happ-windows, happ-android, incy-android, incy-desktop]
         default: none
 
 permissions: {}

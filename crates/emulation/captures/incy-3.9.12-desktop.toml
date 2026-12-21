@@ -1,0 +1,10 @@
+app = "incy"
+platform = "desktop"
+arch = "x64"
+release = "desktop-v3.9.12"
+url = "http://127.0.0.1:{PORT}/sub/capture-desktop"
+# Часы захвата: Mon Dec 21 16:26:11 UTC 2026.
+unix = 1_797_870_371
+machine_id = "0d0af05ee8fd4dc29275718f2ce4dff1"
+hwid = "83DAD160-1F6B-F5C3-5B73-CFE247EE4745"
+locale = "ru_RU"

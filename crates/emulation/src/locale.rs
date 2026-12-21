@@ -13,18 +13,18 @@ pub(crate) enum LocaleRule {
     QtWindows,
     /// Android: только язык в нижнем регистре, `Accept-Language` не отправляется.
     Android,
-    /// Android с регионом: `en_US` в `X-Device-Locale` и `en-US` в `Accept-Language`.
+    /// Android и Java Desktop: `en_US` в `X-Device-Locale` и `en-US` в `Accept-Language`.
     AndroidRegion,
 }
 
 impl LocaleRule {
-    pub(crate) const NAMES: &'static str = "qt-windows, android, android-region";
+    pub(crate) const NAMES: &'static str = "qt-windows, android, android-region, desktop";
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             "qt-windows" => Some(Self::QtWindows),
             "android" => Some(Self::Android),
-            "android-region" => Some(Self::AndroidRegion),
+            "android-region" | "desktop" => Some(Self::AndroidRegion),
             _ => None,
         }
     }
@@ -220,6 +220,10 @@ mod tests {
             Some(LocaleRule::QtWindows)
         );
         assert_eq!(LocaleRule::from_name("android"), Some(LocaleRule::Android));
+        assert_eq!(
+            LocaleRule::from_name("desktop"),
+            Some(LocaleRule::AndroidRegion)
+        );
         assert_eq!(LocaleRule::from_name("linux"), None);
     }
 }
