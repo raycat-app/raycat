@@ -125,12 +125,15 @@ pub(crate) struct RawSubscription {
     pub(crate) update_interval: Option<String>,
     /// Белый список масок имён узлов: `*` — любое число символов, `?` — один символ, регистр не важен. Пусто — все узлы. До 256 масок.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("maxItems" = 256)))]
     pub(crate) allow: Vec<String>,
     /// Чёрный список масок: узлы, подходящие под маску, не используются. До 256 масок.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("maxItems" = 256)))]
     pub(crate) deny: Vec<String>,
     /// Предпочтительные маски узлов по порядку: чем раньше маска, тем выше приоритет. До 256 масок.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("maxItems" = 256)))]
     pub(crate) priority: Vec<String>,
 }
 
@@ -204,6 +207,7 @@ pub(crate) struct RawMode {
     /// Интерфейс, с которого приходят пакеты устройств сети, например `br-lan`. Не задано: частный интерфейс без маршрута по умолчанию; при нескольких кандидатах нужен явный выбор. Действует только при `lan = true`.
     pub(crate) lan_interface: Option<String>,
     /// Подсети устройств в виде CIDR, например `192.168.1.0/24`: от 1 до 32, только `IPv4`. Не задано: подсети интерфейса. Действует только при `lan = true`.
+    #[cfg_attr(feature = "schema", schemars(extend("minItems" = 1, "maxItems" = 32)))]
     pub(crate) lan_subnets: Option<Vec<String>>,
     /// Вход в прокси: `off` или `логин:пароль`: логин от 1 до 128 символов, пароль от 8 до 128 символов. Обязателен, если прокси слушает не петлевой адрес, например `0.0.0.0`; `off` снимает это требование. Нельзя вместе с `auth_file`. Это секрет.
     pub(crate) auth: Option<String>,

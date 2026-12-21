@@ -12,22 +12,36 @@ mkdir -p "$out"
 
 # Свой каталог профиля на прогон: чужие настройки и висящий сокет single-instance
 # не перехватят ссылку, а настоящее ~/.config пользователя не трогается.
+app_pid=
+xvfb_pid=
+stop() {
+  pid=${1:-}
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+cleanup() {
+  stop "$app_pid"
+  stop "$xvfb_pid"
+  if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi
+}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/raycat-incy-desktop.XXXXXX")
+trap cleanup EXIT
 export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
 export XDG_DATA_HOME="$tmp/data"
 export XDG_CACHE_HOME="$tmp/cache"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
-
-app_pid=
-xvfb_pid=
-cleanup() {
-  if [ -n "$app_pid" ]; then kill "$app_pid" 2>/dev/null || true; fi
-  if [ -n "$xvfb_pid" ]; then kill "$xvfb_pid" 2>/dev/null || true; fi
-  wait 2>/dev/null || true
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
 
 fail() {
   echo "ошибка: $*" >&2

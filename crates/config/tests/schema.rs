@@ -273,6 +273,49 @@ fn schema_limits_exits_and_sources() {
 }
 
 #[test]
+fn schema_limits_subscription_masks() {
+    let schema = schema();
+    for key in ["allow", "deny", "priority"] {
+        for count in [0usize, 1, 32, 33, 256, 257] {
+            let masks = (0..count)
+                .map(|index| format!("\"*mask{index}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let text = format!("{OK_SUB}{key} = [{masks}]\n");
+            assert_eq!(
+                accepts(&schema, &schema, &instance(&text)),
+                count <= 256,
+                "{key}: масок {count}"
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_limits_lan_subnets() {
+    let schema = schema();
+    for count in [0usize, 1, 32, 33] {
+        let subnets = (0..count)
+            .map(|index| format!("\"10.0.{index}.0/24\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [{subnets}]\n"
+        );
+        assert_eq!(
+            accepts(&schema, &schema, &instance(&text)),
+            (1..=32).contains(&count),
+            "подсетей: {count}"
+        );
+    }
+    let absent = format!("{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\n");
+    assert!(
+        accepts(&schema, &schema, &instance(&absent)),
+        "lan_subnets по умолчанию допустим"
+    );
+}
+
+#[test]
 fn schema_rejects_invalid_examples() {
     let schema = schema();
     let cases = [

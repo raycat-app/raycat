@@ -6,15 +6,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use raycat_config::{Config, Mode, ProxyAuth, Subscription};
-use raycat_netfilter::{DEFAULT_OWN_MARK, Lan, Rules};
+use raycat_netfilter::{DEFAULT_OWN_MARK, Lan, NETFILTER_LOCK_PORT, Rules};
 use raycat_subscription::{Routing, RoutingProfile, redact_in};
 use raycat_xray::{Credentials, Node, Settings, SpeedtestInbound, TagTable, compile};
 
 use crate::util::{fnv1a, mask_links, sanitize};
-
-/// Порт блокировки netns из `raycat-netfilter` (см. `netfilter/src/lock.rs`):
-/// его нельзя отдавать служебному входу теста скорости в режиме шлюза.
-const NETFILTER_LOCK_PORT: u16 = 1023;
 
 /// Правила перехвата для режима шлюза; `None` в режиме прокси. Для шлюза локальной
 /// сети здесь определяются интерфейс и подсети, которых нет в настройках.
@@ -900,7 +896,7 @@ mod tests {
         );
         assert!(reserved_ports(&gateway).contains(&7891));
         assert!(reserved_ports(&gateway).contains(&12345));
-        assert!(reserved_ports(&gateway).contains(&1023));
+        assert!(reserved_ports(&gateway).contains(&NETFILTER_LOCK_PORT));
 
         let subscription = with_exits(
             "type = \"proxy\"",
