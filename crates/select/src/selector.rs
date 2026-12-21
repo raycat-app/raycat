@@ -311,7 +311,7 @@ impl Selector {
                 reason,
             };
         }
-        self.track_gain(current);
+        self.track_gain(current, now);
         if let Some(faster) = self.faster(current, now) {
             let reason = self.faster_reason(current, faster, now);
             self.reset_streaks();
@@ -359,8 +359,9 @@ impl Selector {
     }
 
     /// Проверка засчитывается, только если по одному из двух узлов пришли новые
-    /// данные; шаг без новых проверок серию не меняет.
-    fn track_gain(&mut self, current: usize) {
+    /// данные; шаг без новых проверок серию не меняет. Кандидат должен быть лучше
+    /// текущего по общему порядку `better`, включая свежий замер скорости.
+    fn track_gain(&mut self, current: usize, now: Duration) {
         let own = self.priority(current);
         let own_state = &self.nodes[current].state;
         let gain = duration_ms(self.settings.switch_gain);
@@ -370,7 +371,8 @@ impl Selector {
                 let state = &self.nodes[index].state;
                 let faster = self.status(index) == Status::Alive
                     && state.last_check_ok()
-                    && is_faster(own_state.latency_ms, state.latency_ms, gain);
+                    && is_faster(own_state.latency_ms, state.latency_ms, gain)
+                    && self.better(index, current, now) == Ordering::Less;
                 let fresh = state.fresh || own_state.fresh;
                 (index, fresh.then_some(faster))
             })
@@ -407,6 +409,7 @@ impl Selector {
                 index != current
                     && self.nodes[index].state.gain_streak >= GAIN_CONFIRMATIONS
                     && self.status(index) == Status::Alive
+                    && self.better(index, current, now) == Ordering::Less
             })
             .min_by(|&left, &right| self.better(left, right, now))
     }
@@ -438,16 +441,18 @@ impl Selector {
             .min_by(|&left, &right| self.better(left, right, now))
     }
 
-    /// Свежий замер скорости: только если включён `prefer_speed`, а возраст не больше `speed_ttl`.
+    /// Свежий замер скорости: только если включён `prefer_speed`, замер не из
+    /// будущего (`measured_at > now`, например после перевода часов назад) и
+    /// его возраст не больше `speed_ttl`.
     fn fresh_speed(&self, index: usize, now: Duration) -> Option<u64> {
         if !self.settings.prefer_speed {
             return None;
         }
         let sample = self.speeds.get(&self.nodes[index].candidate.id)?;
-        if sample.bits_per_sec == 0 {
+        if sample.bits_per_sec == 0 || sample.measured_at > now {
             return None;
         }
-        let age = now.saturating_sub(sample.measured_at);
+        let age = now.checked_sub(sample.measured_at)?;
         (age <= self.settings.speed_ttl).then_some(sample.bits_per_sec)
     }
 
