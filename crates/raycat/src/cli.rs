@@ -292,7 +292,7 @@ fn route_command() -> Command {
             .long("source")
             .value_name("IP")
             .value_parser(crate::route::parse_source)
-            .help("IP-адрес источника для будущих множественных выходов")
+            .help("IP-адрес источника для выбора выхода из [[exit]]")
             .help_heading(OPTIONS),
     )
     .arg(config_option())

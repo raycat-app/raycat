@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::ArgMatches;
-use raycat_config::{Action, Config, DomainMatch, Env, Rule, domain_name_problem};
+use raycat_config::{Action, Config, DomainMatch, Env, Mode, Rule, domain_name_problem};
 use raycat_netfilter::Cidr;
 use raycat_subscription::{Routing, RoutingProfile};
 use raycat_xray::{Domain, DomainKind, PRIVATE_NETWORKS, Rule as XrayRule, Subnet};
@@ -282,13 +282,27 @@ pub(crate) fn provider_layer(config: &Config, env: &Env, root: bool) -> Provider
     ProviderLayer::from_profile(profile)
 }
 
-/// Будущие множественные выходы (`config.exits`): `sources` — сети источника.
-/// Поля конфига пока не добавлены, но слой уже участвует в порядке и проверяется
-/// отдельным помощником.
+/// Дополнительные выходы (`[[exit]]`) для выбора по IP-адресу источника.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExitRoute {
     pub(crate) name: Option<String>,
     pub(crate) sources: Vec<Cidr>,
+}
+
+/// Выходы, которые действуют в текущем режиме: в proxy `sources` не применяются
+/// (об этом предупреждает разбор настроек), в gateway они выбирают выход по источнику.
+fn exit_routes(config: &Config) -> Vec<ExitRoute> {
+    if !matches!(config.mode, Mode::Gateway { .. }) {
+        return Vec::new();
+    }
+    config
+        .exits
+        .iter()
+        .map(|exit| ExitRoute {
+            name: Some(exit.name.clone()),
+            sources: exit.sources.clone(),
+        })
+        .collect()
 }
 
 fn match_exit(source: Option<IpAddr>, exits: &[ExitRoute]) -> Option<(usize, &ExitRoute, &Cidr)> {
@@ -687,7 +701,7 @@ pub(crate) fn run(sub: &ArgMatches, env: &Env) -> Result<()> {
     );
     let config = Config::load(file.as_deref(), env, paths::is_root())?;
     let provider = provider_layer(&config, env, paths::is_root());
-    let exits: Vec<ExitRoute> = Vec::new();
+    let exits = exit_routes(&config);
     let mut decision = decide(&config, &target, source, &provider, &exits);
     decision.node = current_node(&config, env);
     let output = if sub.get_flag("json") {
@@ -1151,6 +1165,42 @@ mod tests {
         );
         assert_eq!(blocked.layer, "custom");
         assert_eq!(blocked.action, "block");
+    }
+
+    #[test]
+    fn exits_from_config_match_sources_only_in_gateway_mode() {
+        let exits = "[[exit]]\nname = \"Дом\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nsubscription = \"main\"\n";
+        let proxy = config_with(exits);
+        assert_eq!(exit_routes(&proxy), Vec::new());
+        let gateway = Config::from_toml_str(
+            &format!(
+                "[[subscription]]\nname = \"main\"\nurl = \"https://a.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n[mode]\ntype = \"gateway\"\n{exits}"
+            ),
+            &Env::new(),
+        )
+        .unwrap();
+        let routes = exit_routes(&gateway);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].name.as_deref(), Some("Дом"));
+        let source: IpAddr = "192.168.1.50".parse().unwrap();
+        let decision = decide(
+            &gateway,
+            &target("example.org"),
+            Some(source),
+            &ProviderLayer::disabled(),
+            &routes,
+        );
+        assert_eq!(decision.layer, "exit");
+        assert_eq!(decision.via, "exit:Дом");
+        let other: IpAddr = "192.168.1.51".parse().unwrap();
+        let fallback = decide(
+            &gateway,
+            &target("example.org"),
+            Some(other),
+            &ProviderLayer::disabled(),
+            &routes,
+        );
+        assert_eq!(fallback.layer, "default");
     }
 
     #[test]
