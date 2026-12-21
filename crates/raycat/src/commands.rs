@@ -10,7 +10,9 @@ use clap::ArgMatches;
 use raycat_config::{Config, Env, Routing, Subscription};
 use raycat_http::{Response, Url, redact};
 use raycat_netfilter::{NetfilterLock, Rules};
-use raycat_subscription::{ProviderInfo, analyze, redact as redact_text, redact_in};
+use raycat_subscription::{
+    ProviderInfo, RoutingProfile, analyze, redact as redact_text, redact_in,
+};
 use raycat_xray::Node;
 use serde_json::Value;
 
@@ -80,12 +82,8 @@ pub(crate) fn check(config: &Config, store: &Store, api_socket: &Path) -> Result
             answers.push(None);
         }
     }
-    let provider =
-        plan::provider_profile(config, answers.iter().map(Option::as_ref)).map(plan::translate);
-    let provider_text = config.routing.provider.then(|| match &provider {
-        Some((provider, _)) => plan::provider_summary(provider),
-        None => "провайдер: профиля нет".to_owned(),
-    });
+    let profile = plan::provider_profile(config, answers.iter().map(Option::as_ref));
+    let provider_text = provider_summary_text(config, profile);
     say!(
         "{}",
         routing_line(
@@ -136,6 +134,23 @@ pub(crate) fn check(config: &Config, store: &Store, api_socket: &Path) -> Result
     tested?;
     say!("xray run -test: конфиг принят");
     Ok(())
+}
+
+/// Строка профиля провайдера для `check`: секреты ссылок подписок вычищаются до вывода.
+fn provider_summary_text(config: &Config, profile: Option<&RoutingProfile>) -> Option<String> {
+    if !config.routing.provider {
+        return None;
+    }
+    let Some(profile) = profile else {
+        return Some("провайдер: профиля нет".to_owned());
+    };
+    let urls: Vec<&str> = config
+        .subscriptions
+        .iter()
+        .map(|subscription| subscription.url.expose())
+        .collect();
+    let (provider, _) = plan::translate_with_urls(profile, &urls);
+    Some(plan::provider_summary(&provider))
 }
 
 /// Итог маршрутизации: пресет «Россия напрямую», свои правила и профиль провайдера.
@@ -699,6 +714,36 @@ mod tests {
             routing_line(&routing, 8, 8655, None, None),
             "Маршрутизация: Россия напрямую (зон 8, подсетей 8655)"
         );
+    }
+
+    #[test]
+    fn check_provider_summary_hides_subscription_secrets() {
+        let config = Config::from_toml_str(
+            "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/s/SECRET1234?token=TOKEN5678\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7891\"\n\n[routing]\nprovider = true\n",
+            &Env::new(),
+        )
+        .unwrap();
+        let profile = RoutingProfile {
+            name: "Панель https://a.example.com/s/SECRET1234 T=TOKEN5678".to_owned(),
+            block_sites: vec!["bad TOKEN5678".to_owned()],
+            direct_sites: vec!["example.ru".to_owned()],
+            ..RoutingProfile::default()
+        };
+        let summary = provider_summary_text(&config, Some(&profile)).unwrap();
+        assert!(!summary.contains("SECRET1234"), "{summary}");
+        assert!(!summary.contains("TOKEN5678"), "{summary}");
+        assert!(!summary.contains("https://"), "{summary}");
+        assert_eq!(
+            provider_summary_text(&config, None).as_deref(),
+            Some("провайдер: профиля нет")
+        );
+
+        let off = Config::from_toml_str(
+            "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/s/SECRET1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7891\"\n",
+            &Env::new(),
+        )
+        .unwrap();
+        assert_eq!(provider_summary_text(&off, Some(&profile)), None);
     }
 
     #[test]

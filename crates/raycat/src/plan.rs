@@ -314,8 +314,17 @@ const EXAMPLE_CHARS: usize = 64;
 /// Переводит профиль провайдера в правила xray: сначала блокировка, затем напрямую,
 /// затем через VPN. Глобальный прокси из профиля правил не даёт.
 pub(crate) fn translate(profile: &RoutingProfile) -> (ProviderRouting, Vec<raycat_xray::Rule>) {
+    translate_with_urls(profile, &[])
+}
+
+/// То же, что [`translate`], но сразу прячет ссылки и секретные части настроенных
+/// подписок: для `check` и других вызывающих, у которых нет полного плана.
+pub(crate) fn translate_with_urls(
+    profile: &RoutingProfile,
+    urls: &[&str],
+) -> (ProviderRouting, Vec<raycat_xray::Rule>) {
     let (mut report, rules) = translate_lists(profile);
-    scrub_provider(&mut report, &[]);
+    scrub_provider(&mut report, urls);
     report.digest = provider_digest(&report, &rules);
     (report, rules)
 }
@@ -606,14 +615,12 @@ pub(crate) fn compile_config(
     let (provider, provider_rules) =
         match provider_profile(config, inputs.iter().map(|input| input.2)) {
             Some(profile) => {
-                let (mut provider, rules) = translate(profile);
                 let urls: Vec<&str> = config
                     .subscriptions
                     .iter()
                     .map(|subscription| subscription.url.expose())
                     .collect();
-                scrub_provider(&mut provider, &urls);
-                provider.digest = provider_digest(&provider, &rules);
+                let (provider, rules) = translate_with_urls(profile, &urls);
                 (Some(provider), rules)
             }
             None => (None, Vec::new()),
@@ -1346,6 +1353,25 @@ mod tests {
             assert!(!text.contains("https://"), "{text}");
         }
         assert_eq!(provider.applied, 1);
+    }
+
+    #[test]
+    fn translate_with_urls_scrubs_the_profile_without_a_full_plan() {
+        let profile = RoutingProfile {
+            name: "Панель https://a.example.com/s/SECRET1234 T=TOKEN5678".to_owned(),
+            block_sites: list(&["bad TOKEN5678"]),
+            direct_sites: list(&["example.ru"]),
+            ..RoutingProfile::default()
+        };
+        let urls = ["https://a.example.com/s/SECRET1234?token=TOKEN5678"];
+        let (provider, _) = translate_with_urls(&profile, &urls);
+        let summary = provider_summary(&provider);
+        let note = provider_note(&provider);
+        for text in [provider.name.as_str(), summary.as_str(), note.as_str()] {
+            assert!(!text.contains("SECRET1234"), "{text}");
+            assert!(!text.contains("TOKEN5678"), "{text}");
+            assert!(!text.contains("https://"), "{text}");
+        }
     }
 
     #[test]
