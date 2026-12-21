@@ -131,6 +131,36 @@ pub(crate) fn sanitize(text: &str) -> String {
         .collect()
 }
 
+/// Заменяет любые `http(s)://…` целиком: ссылка подписки — пароль, её нельзя
+/// показывать даже в тексте ошибки или названии профиля провайдера.
+pub(crate) fn mask_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next = [rest.find("http://"), rest.find("https://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(start) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str("<ссылка скрыта>");
+        let tail = &rest[start..];
+        let end = tail
+            .char_indices()
+            .find(|(_, c)| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map_or(tail.len(), |(index, _)| index);
+        rest = &tail[end..];
+    }
+    out
+}
+
 /// Не больше `max` символов; обрезанный текст заканчивается многоточием.
 pub(crate) fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -149,6 +179,19 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_790_596_800;
+
+    #[test]
+    fn links_are_hidden_as_a_whole() {
+        assert_eq!(
+            mask_links("ошибка https://panel.example.com/sub/secret?token=1 при запросе"),
+            "ошибка <ссылка скрыта> при запросе"
+        );
+        assert_eq!(mask_links("без ссылок"), "без ссылок");
+        assert_eq!(
+            mask_links("(http://a.example/x) и https://b.example/y"),
+            "(<ссылка скрыта>) и <ссылка скрыта>"
+        );
+    }
 
     #[test]
     fn truncation_keeps_short_text_and_marks_the_cut() {

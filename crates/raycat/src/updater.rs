@@ -10,7 +10,7 @@ use jiff::tz::TimeZone;
 use raycat_config::{Config, Platform as ConfigPlatform, Subscription};
 use raycat_emulation::{Arch, Device, Emulation, Platform, machine_id_from_seed};
 use raycat_http::{Client, Request, Response, Scheme, Url, redact};
-use raycat_subscription::{Analysis, Problem, ProviderInfo, analyze, redact_in};
+use raycat_subscription::{Analysis, Problem, ProviderInfo, Routing, analyze, redact_in};
 use raycat_xray::Node;
 
 use crate::log::{self, Latch, Level, hide, info, warn};
@@ -96,6 +96,22 @@ fn parse_url(text: &str) -> Option<Url> {
     Url::parse(text).ok()
 }
 
+/// Отпечаток подписки для кэша: ссылка, приложение и платформа. От machine-id не зависит.
+fn fingerprint(subscription: &Subscription) -> String {
+    format!(
+        "{:016x}",
+        fnv1a(
+            format!(
+                "{}\0{}\0{}",
+                subscription.url.expose(),
+                subscription.app.as_str(),
+                subscription.platform.as_str()
+            )
+            .as_bytes()
+        )
+    )
+}
+
 /// Одна подписка из настроек вместе с её эмулируемым устройством и клиентом.
 pub(crate) struct Source {
     config: Subscription,
@@ -127,18 +143,7 @@ impl Source {
             )
         })?;
         hide(subscription.url.expose(), &subscription.masked_url());
-        let fingerprint = format!(
-            "{:016x}",
-            fnv1a(
-                format!(
-                    "{}\0{}\0{}",
-                    subscription.url.expose(),
-                    subscription.app.as_str(),
-                    subscription.platform.as_str()
-                )
-                .as_bytes()
-            )
-        );
+        let fingerprint = fingerprint(subscription);
         Ok(Self {
             config: subscription.clone(),
             emulation,
@@ -465,6 +470,21 @@ fn checked_addresses(
         }
     }
     Ok(addrs)
+}
+
+/// Профиль маршрутизации из кэша подписки без создания каталогов, machine-id и
+/// запросов. Годится только последний рабочий ответ для той же ссылки/приложения.
+pub(crate) fn cached_routing(store: &Store, subscription: &Subscription) -> Option<Routing> {
+    let (state, body) = store.peek(&subscription.name);
+    let bytes = body.as_deref()?;
+    if state.source != fingerprint(subscription) {
+        return None;
+    }
+    let analysis = analyze(state.status, &state.headers, bytes);
+    if analysis.problem.is_some() {
+        return None;
+    }
+    analysis.info.routing
 }
 
 pub(crate) struct Cached {
@@ -1689,6 +1709,51 @@ mod tests {
         assert!(requests[0].starts_with("GET /sub/token1234 HTTP/1.1\r\n"));
         assert!(requests[0].contains("\r\nUser-Agent: Happ/"));
         assert!(requests[0].contains("\r\nX-Hwid: "));
+    }
+
+    #[test]
+    fn cached_routing_reads_the_profile_without_side_effects() {
+        let encoded = {
+            use base64::Engine as _;
+            let profile = serde_json::json!({
+                "name": "Кэш",
+                "directSites": ["example.org"],
+                "proxySites": ["blocked.example"],
+            });
+            base64::engine::general_purpose::STANDARD.encode(profile.to_string())
+        };
+        let routing_header = format!("happ://routing/add/{encoded}");
+        let panel = FakePanel::start(move |_| {
+            http_response("200 OK", &[("Routing", routing_header.as_str())], LINKS)
+        });
+        let (config, source) = source_for(&panel.url("/sub/token1234"));
+        let temp = TempDir::new("cached-routing");
+        let store = store(&temp);
+        assert!(matches!(
+            refresh(&source, &store, 0, 1_000).outcome,
+            Outcome::Applied(_)
+        ));
+
+        let read_only = Store::read_only(temp.path().to_path_buf());
+        let routing = cached_routing(&read_only, &config.subscriptions[0]).unwrap();
+        let Routing::Profile(profile) = routing else {
+            panic!("ожидался профиль маршрутизации");
+        };
+        assert_eq!(profile.name, "Кэш");
+        assert_eq!(profile.direct_sites, ["example.org"]);
+        assert_eq!(profile.proxy_sites, ["blocked.example"]);
+
+        let missing = temp.path().join("absent");
+        assert!(
+            cached_routing(&Store::read_only(missing.clone()), &config.subscriptions[0]).is_none()
+        );
+        assert!(
+            !missing.exists(),
+            "чтение кэша не должно создавать каталоги"
+        );
+
+        let other = config_for("https://other.example.com/sub/token1234", "");
+        assert!(cached_routing(&read_only, &other.subscriptions[0]).is_none());
     }
 
     #[test]

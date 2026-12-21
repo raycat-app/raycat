@@ -4,6 +4,7 @@ mod client;
 mod commands;
 mod ctl;
 mod daemon;
+mod doctor;
 mod gateway;
 mod init;
 mod log;
@@ -12,6 +13,7 @@ mod names;
 mod paths;
 mod plan;
 mod render;
+mod route;
 mod schedule;
 mod selection;
 mod speedtest;
@@ -47,7 +49,7 @@ fn main() -> ExitCode {
     let result = run(&matches);
     log::flush();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             let _ = writeln!(io::stderr(), "ошибка: {error:#}");
             ExitCode::FAILURE
@@ -84,6 +86,10 @@ enum Route {
     Man,
     Cleanup,
     Help,
+    /// Диагностика без загрузки настроек заранее: работает и с битым файлом.
+    Doctor,
+    /// Объяснение маршрута: настройки читает сам, заранее их не загружаем.
+    Explain,
     /// Нужны загруженный файл настроек и стор.
     Settings,
 }
@@ -94,6 +100,8 @@ fn route(name: &str) -> Option<Route> {
         "health" => Route::Health,
         "tui" => Route::Tui,
         "init" => Route::Init,
+        "doctor" => Route::Doctor,
+        "route" => Route::Explain,
         "config" => Route::Config,
         "completions" => Route::Completions,
         "man" => Route::Man,
@@ -104,20 +112,59 @@ fn route(name: &str) -> Option<Route> {
     })
 }
 
-fn run(matches: &ArgMatches) -> Result<()> {
+fn run(matches: &ArgMatches) -> Result<ExitCode> {
     let (name, sub) = matches.subcommand().context("не указана команда")?;
     let env = paths::environment();
     let kind = route(name).with_context(|| format!("неизвестная команда {name}"))?;
     match kind {
-        Route::Ctl => return ctl::run(name, sub, &env),
-        Route::Health => return ctl::health(&env),
-        Route::Tui => return tui::run(&env),
-        Route::Init => return init::run(sub, &env),
-        Route::Config => return commands::show_config(sub, &env),
-        Route::Completions => return manual::completions(sub),
-        Route::Man => return manual::man(),
-        Route::Cleanup => return commands::netfilter_cleanup(sub, &env),
-        Route::Help => return cli::show_help(sub),
+        Route::Ctl => {
+            ctl::run(name, sub, &env)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Health => {
+            ctl::health(&env)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Tui => {
+            tui::run(&env)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Init => {
+            init::run(sub, &env)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Doctor => {
+            let ok = doctor::run(sub, &env)?;
+            return Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
+        }
+        Route::Explain => {
+            route::run(sub, &env)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Config => {
+            commands::show_config(sub, &env)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Completions => {
+            manual::completions(sub)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Man => {
+            manual::man()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Cleanup => {
+            commands::netfilter_cleanup(sub, &env)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Route::Help => {
+            cli::show_help(sub)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Route::Settings => {}
     }
     let file = paths::config_file(
@@ -136,18 +183,19 @@ fn run(matches: &ArgMatches) -> Result<()> {
                 env: env.clone(),
                 root: paths::is_root(),
             };
-            daemon::run(config, file, store, socket)
+            daemon::run(config, file, store, socket)?;
         }
-        "check" => commands::check(&config, &store, &paths::xray_api_socket(&socket)),
+        "check" => commands::check(&config, &store, &paths::xray_api_socket(&socket))?,
         "fetch" => {
             let subscription = sub
                 .get_one::<String>("subscription")
                 .context("не указана подписка")?;
-            commands::fetch(&config, &store, subscription)
+            commands::fetch(&config, &store, subscription)?;
         }
-        "identity" => commands::identity(&config, &store),
+        "identity" => commands::identity(&config, &store)?,
         other => bail!("неизвестная команда {other}"),
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -165,5 +213,12 @@ mod tests {
     #[test]
     fn reload_goes_to_the_daemon() {
         assert_eq!(route("reload"), Some(Route::Ctl));
+    }
+
+    #[test]
+    fn doctor_and_route_have_their_own_paths_before_loading_settings() {
+        assert_eq!(route("doctor"), Some(Route::Doctor));
+        assert_eq!(route("route"), Some(Route::Explain));
+        assert_eq!(route("daemon"), Some(Route::Settings));
     }
 }

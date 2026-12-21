@@ -25,6 +25,7 @@ pub use model::{
 pub use pattern::{Pattern, escape_literal};
 pub use show::effective;
 pub use units::format_duration;
+pub use validate::domain_name_problem;
 
 #[cfg(feature = "schema")]
 #[doc(hidden)]

@@ -11,7 +11,8 @@ use crate::{
     Action, Domain, DomainKind, ExitTarget, Mode, Node, Rule, Settings, SpeedtestInbound, Subnet,
 };
 
-const PRIVATE_NETWORKS: [&str; 7] = [
+/// Сети, которые xray всегда пускает напрямую до остальных правил.
+pub const PRIVATE_NETWORKS: [&str; 7] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",

@@ -5,7 +5,8 @@ mod settings;
 mod tuning;
 
 pub use compile::{
-    CompileError, Compiled, NodeEntry, SkippedNode, Subscription, TagTable, compile,
+    CompileError, Compiled, NodeEntry, PRIVATE_NETWORKS, SkippedNode, Subscription, TagTable,
+    compile,
 };
 pub use node::Node;
 pub use nodes::sanitize_outbound;

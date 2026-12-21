@@ -66,6 +66,11 @@ impl Store {
         Ok(Self { root })
     }
 
+    /// Только чтение: ничего не создаёт и не меняет права. Для диагностики и `route`.
+    pub(crate) fn read_only(root: PathBuf) -> Self {
+        Self { root }
+    }
+
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
@@ -100,12 +105,23 @@ impl Store {
     /// Состояние подписки и её последний рабочий ответ. Повреждённое состояние
     /// заменяется пустым: подписка просто получится заново.
     pub(crate) fn load(&self, name: &str) -> (SubState, Option<Vec<u8>>) {
+        self.load_with(name, true)
+    }
+
+    /// То же без предупреждения в журнал: для чтения из `route` без побочных эффектов.
+    pub(crate) fn peek(&self, name: &str) -> (SubState, Option<Vec<u8>>) {
+        self.load_with(name, false)
+    }
+
+    fn load_with(&self, name: &str, warn_corrupt: bool) -> (SubState, Option<Vec<u8>>) {
         let dir = self.subscription_dir(name);
         let state = fs::read(dir.join("state.json")).map_or_else(
             |_| SubState::default(),
             |bytes| {
                 serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                    warn!("состояние подписки «{name}» повреждено и будет создано заново");
+                    if warn_corrupt {
+                        warn!("состояние подписки «{name}» повреждено и будет создано заново");
+                    }
                     SubState::default()
                 })
             },
