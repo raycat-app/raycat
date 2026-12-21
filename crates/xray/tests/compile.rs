@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use raycat_xray::{
-    Action, CompileError, Compiled, Credentials, Domain, DomainKind, Mode, Node, Rule, Settings,
-    SkippedNode, SpeedtestInbound, Subnet, Subscription, compile,
+    Action, CompileError, Compiled, Credentials, Domain, DomainKind, Exit, ExitTarget, Mode, Node,
+    Rule, Settings, SkippedNode, SpeedtestInbound, Subnet, Subscription, compile,
 };
 use serde_json::{Value, json};
 
@@ -1082,4 +1082,183 @@ fn speedtest_inbound_exists_only_when_asked() {
         .unwrap();
     assert_eq!(balancer_rule["balancerTag"], "auto");
     assert!(balancer_rule.get("inboundTag").is_none());
+}
+
+fn exit(listen: &str, target: ExitTarget) -> Exit {
+    Exit {
+        listen: listen.parse().unwrap(),
+        sources: Vec::new(),
+        target,
+    }
+}
+
+#[test]
+fn exits_add_mixed_inbounds_balancers_and_inbound_rules() {
+    let mut settings = base_settings(proxy_mode());
+    settings.exits = vec![
+        Exit {
+            sources: vec![subnet(192, 168, 1, 50, 32)],
+            ..exit(
+                "127.0.0.1:7901",
+                ExitTarget::Subscription("backup".to_owned()),
+            )
+        },
+        exit(
+            "[::1]:7902",
+            ExitTarget::Node {
+                subscription: "main".to_owned(),
+                node: "Узел 2".to_owned(),
+            },
+        ),
+    ];
+    settings.rules = vec![Rule {
+        domains: vec![domain("own.example", false)],
+        subnets: vec![subnet(203, 0, 113, 0, 24)],
+        action: Action::Direct,
+    }];
+    let config = compile(&subscriptions(), &settings).unwrap().config;
+    let tags: Vec<&str> = config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|inbound| inbound["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["proxy-in", "exit-0-in", "exit-1-in"]);
+    let first = &config["inbounds"][1];
+    assert_eq!(first["protocol"], "mixed");
+    assert_eq!(first["listen"], "127.0.0.1");
+    assert_eq!(first["port"], 7901);
+    assert_eq!(first["settings"]["auth"], "noauth");
+    assert_eq!(first["settings"]["udp"], true);
+    assert_eq!(first["settings"]["ip"], "127.0.0.1");
+    let second = &config["inbounds"][2];
+    assert_eq!(second["listen"], "::1");
+    assert_eq!(second["port"], 7902);
+    assert_eq!(second["settings"]["ip"], "::1");
+
+    let balancers = config["routing"]["balancers"].as_array().unwrap();
+    let balancer_tags: Vec<&str> = balancers
+        .iter()
+        .map(|balancer| balancer["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(balancer_tags, ["auto", "exit-0", "exit-1"]);
+    assert_eq!(
+        balancers[1]["selector"],
+        json!(["node-003-main", "node-004-main"])
+    );
+    assert_eq!(balancers[1]["fallbackTag"], "node-001-main");
+    assert_eq!(balancers[1]["strategy"]["type"], "leastPing");
+    assert_eq!(balancers[2]["selector"], json!(["node-002-main"]));
+
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    let count = rules.len();
+    assert_eq!(
+        rules[count - 5],
+        json!({"type": "field", "domain": ["full:own.example"], "outboundTag": "direct"})
+    );
+    assert_eq!(
+        rules[count - 4],
+        json!({"type": "field", "ip": ["203.0.113.0/24"], "outboundTag": "direct"})
+    );
+    assert_eq!(
+        rules[count - 3],
+        json!({"type": "field", "inboundTag": ["exit-0-in"], "balancerTag": "exit-0"})
+    );
+    assert_eq!(
+        rules[count - 2],
+        json!({"type": "field", "inboundTag": ["exit-1-in"], "balancerTag": "exit-1"})
+    );
+    assert_eq!(rules[count - 1]["balancerTag"], "auto");
+    assert!(rules.iter().all(|rule| rule.get("source").is_none()));
+}
+
+#[test]
+fn gateway_exits_match_sources_and_keep_the_loopback_inbound_rule() {
+    let mut settings = base_settings(gateway_mode());
+    settings.exits = vec![Exit {
+        listen: "127.0.0.1:7901".parse().unwrap(),
+        sources: vec![subnet(192, 168, 1, 50, 32), subnet(10, 0, 0, 7, 32)],
+        target: ExitTarget::Subscription("backup".to_owned()),
+    }];
+    let config = compile(&subscriptions(), &settings).unwrap().config;
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    let count = rules.len();
+    assert_eq!(
+        rules[count - 3],
+        json!({"type": "field", "inboundTag": ["exit-0-in"], "balancerTag": "exit-0"})
+    );
+    assert_eq!(
+        rules[count - 2],
+        json!({"type": "field", "source": ["192.168.1.50/32", "10.0.0.7/32"], "balancerTag": "exit-0"})
+    );
+    assert_eq!(rules[count - 1]["balancerTag"], "auto");
+    let tags: Vec<&str> = config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|inbound| inbound["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["tproxy-in", "exit-0-in"]);
+}
+
+#[test]
+fn an_exit_without_available_nodes_falls_back_to_the_default_balancer() {
+    let mut settings = base_settings(proxy_mode());
+    settings.exits = vec![
+        exit(
+            "127.0.0.1:7901",
+            ExitTarget::Subscription("missing".to_owned()),
+        ),
+        exit(
+            "127.0.0.1:7902",
+            ExitTarget::Node {
+                subscription: "main".to_owned(),
+                node: "missing".to_owned(),
+            },
+        ),
+    ];
+    let config = compile(&subscriptions(), &settings).unwrap().config;
+    let tags: Vec<&str> = config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|inbound| inbound["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["proxy-in", "exit-0-in", "exit-1-in"]);
+    assert_eq!(config["routing"]["balancers"].as_array().unwrap().len(), 1);
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    assert_eq!(rules.last().unwrap()["balancerTag"], "auto");
+    assert!(
+        rules
+            .iter()
+            .all(|rule| rule["inboundTag"] != json!(["exit-0-in"]))
+    );
+}
+
+#[test]
+fn golden_proxy_with_exits_config() {
+    let mut settings = base_settings(proxy_mode());
+    settings.rules = vec![Rule {
+        domains: vec![domain("bank.example.ru", true)],
+        subnets: vec![subnet(203, 0, 113, 0, 24)],
+        action: Action::Direct,
+    }];
+    settings.exits = vec![
+        Exit {
+            sources: Vec::new(),
+            ..exit(
+                "127.0.0.1:7901",
+                ExitTarget::Subscription("backup".to_owned()),
+            )
+        },
+        exit(
+            "[::1]:7902",
+            ExitTarget::Node {
+                subscription: "main".to_owned(),
+                node: "Узел 2".to_owned(),
+            },
+        ),
+    ];
+    let config = compile(&subscriptions(), &settings).unwrap().config;
+    assert_golden("proxy-exits.json", &config);
 }

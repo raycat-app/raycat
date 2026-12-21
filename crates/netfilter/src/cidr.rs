@@ -106,7 +106,7 @@ impl Cidr {
         self.addr.is_ipv4()
     }
 
-    pub(crate) fn contains(&self, other: &Self) -> bool {
+    pub fn contains(&self, other: &Self) -> bool {
         self.is_ipv4() == other.is_ipv4()
             && self.prefix <= other.prefix
             && bits(other.addr) & mask(self.prefix) == bits(self.addr)

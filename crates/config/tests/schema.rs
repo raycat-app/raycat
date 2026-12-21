@@ -15,7 +15,7 @@ fn schema() -> Value {
 /// Проверяет саму схему на структурные ошибки: ссылки и ожидаемые ключи.
 fn validate_schema(schema: &Value) {
     assert!(schema["$defs"].is_object(), "нет $defs");
-    for name in ["RawSubscription", "RawRule", "RawDns", "RawXray"] {
+    for name in ["RawSubscription", "RawRule", "RawExit", "RawDns", "RawXray"] {
         assert!(schema["$defs"][name].is_object(), "нет $defs/{name}");
     }
 }
@@ -162,6 +162,8 @@ fn schema_accepts_either_matcher_and_either_link_source() {
     let schema = schema();
     for extra in [
         "[xray]\npath = \"/opt/xray/xray\"\n",
+        "[[exit]]\nname = \"media\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"main\"\n",
+        "[[exit]]\nname = \"work\"\nlisten = \"127.0.0.1:7892\"\nsources = [\"192.168.1.50/32\"]\nnode = \"main/NL-1\"\n",
         "[[routing.rule]]\nips = [\"203.0.113.0/24\"]\naction = \"proxy\"\n",
         "[[routing.rule]]\ndomains = []\nips = [\"203.0.113.0/24\"]\naction = \"direct\"\n",
         "[[routing.rule]]\ndomains = [\"example.ru\"]\nips = [\"203.0.113.0/24\"]\naction = \"block\"\n",
@@ -219,6 +221,18 @@ fn schema_rejects_invalid_examples() {
         (
             "относительный xray.path",
             format!("{OK_SUB}[xray]\npath = \"bin/xray\"\n"),
+        ),
+        (
+            "exit без цели",
+            format!("{OK_SUB}[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\n"),
+        ),
+        (
+            "exit с двумя целями",
+            format!("{OK_SUB}[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"main\"\nnode = \"main/NL-1\"\n"),
+        ),
+        (
+            "exit без listen",
+            format!("{OK_SUB}[[exit]]\nname = \"a\"\nsubscription = \"main\"\n"),
         ),
         (
             "пустой dns.resolvers",

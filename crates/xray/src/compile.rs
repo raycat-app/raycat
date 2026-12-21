@@ -1,13 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde_json::{Value, json};
 
 use crate::nodes::compile_node;
 use crate::tuning::{self, Tuning};
-use crate::{Action, Domain, DomainKind, Mode, Node, Rule, Settings, SpeedtestInbound, Subnet};
+use crate::{
+    Action, Domain, DomainKind, ExitTarget, Mode, Node, Rule, Settings, SpeedtestInbound, Subnet,
+};
 
 const PRIVATE_NETWORKS: [&str; 7] = [
     "10.0.0.0/8",
@@ -158,6 +160,14 @@ pub fn compile(
         return Err(CompileError::InvalidApiSocket);
     };
     let direct = direct_domains(&settings.rules);
+    let (exit_balancers, exit_rules) = exit_routing(settings, &entries, fallback);
+    let mut balancers = vec![json!({
+        "tag": BALANCER_TAG,
+        "selector": mains,
+        "strategy": {"type": "leastPing"},
+        "fallbackTag": fallback,
+    })];
+    balancers.extend(exit_balancers);
     let config = json!({
         "log": {"loglevel": "warning", "access": "none"},
         "api": {"tag": "api", "listen": api_listen, "services": API_SERVICES},
@@ -172,13 +182,8 @@ pub fn compile(
             "enableConcurrency": true,
         },
         "routing": {
-            "balancers": [{
-                "tag": BALANCER_TAG,
-                "selector": mains,
-                "strategy": {"type": "leastPing"},
-                "fallbackTag": fallback,
-            }],
-            "rules": rules(&settings.mode, &settings.rules),
+            "balancers": balancers,
+            "rules": rules(&settings.mode, &settings.rules, &exit_rules),
         },
         "inbounds": inbound_list(settings),
         "outbounds": outbounds,
@@ -190,6 +195,44 @@ pub fn compile(
         skipped,
         quic,
     })
+}
+
+/// Балансировщики и правила дополнительных выходов. Выход без доступных узлов
+/// остаётся без правила и попадает в общий балансировщик `auto`.
+fn exit_routing(
+    settings: &Settings,
+    entries: &[NodeEntry],
+    fallback: &str,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut balancers = Vec::new();
+    let mut rules = Vec::new();
+    for (index, exit) in settings.exits.iter().enumerate() {
+        let targets = exit_targets(&exit.target, entries);
+        if targets.is_empty() {
+            continue;
+        }
+        let balancer_tag = format!("exit-{index}");
+        balancers.push(json!({
+            "tag": balancer_tag,
+            "selector": targets,
+            "strategy": {"type": "leastPing"},
+            "fallbackTag": fallback,
+        }));
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": [format!("exit-{index}-in")],
+            "balancerTag": balancer_tag,
+        }));
+        if matches!(settings.mode, Mode::Gateway { .. }) && !exit.sources.is_empty() {
+            let sources: Vec<String> = exit.sources.iter().map(subnet_text).collect();
+            rules.push(json!({
+                "type": "field",
+                "source": sources,
+                "balancerTag": balancer_tag,
+            }));
+        }
+    }
+    (balancers, rules)
 }
 
 fn service_outbounds(mark: Option<u32>) -> [Value; 3] {
@@ -249,7 +292,7 @@ fn subnet_text(subnet: &Subnet) -> String {
     format!("{}/{}", subnet.addr, subnet.prefix)
 }
 
-fn rules(mode: &Mode, custom: &[Rule]) -> Vec<Value> {
+fn rules(mode: &Mode, custom: &[Rule], exits: &[Value]) -> Vec<Value> {
     let mut rules = vec![
         json!({"type": "field", "inboundTag": ["api"], "outboundTag": "api"}),
         json!({"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "direct"}),
@@ -260,8 +303,40 @@ fn rules(mode: &Mode, custom: &[Rule]) -> Vec<Value> {
     // geoip:private не используем: geo-файлов в поставке нет.
     rules.push(json!({"type": "field", "ip": PRIVATE_NETWORKS, "outboundTag": "direct"}));
     rules.extend(custom.iter().flat_map(custom_rules));
+    rules.extend(exits.iter().cloned());
     rules.push(json!({"type": "field", "network": "tcp,udp", "balancerTag": BALANCER_TAG}));
     rules
+}
+
+/// Теги outbound'ов выхода. Пустой список означает, что выход пока не на что
+/// направить: его трафик попадёт в общее правило и пойдёт через auto.
+fn exit_targets(target: &ExitTarget, entries: &[NodeEntry]) -> Vec<String> {
+    match target {
+        ExitTarget::Subscription(name) => entries
+            .iter()
+            .filter(|entry| entry.subscription == *name)
+            .map(|entry| entry.tag.clone())
+            .collect(),
+        ExitTarget::Node { subscription, node } => {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for entry in entries
+                .iter()
+                .filter(|entry| entry.subscription == *subscription)
+            {
+                let count = counts.entry(entry.name.as_str()).or_insert(0);
+                *count += 1;
+                let id = if *count == 1 {
+                    format!("{subscription}/{}", entry.name)
+                } else {
+                    format!("{subscription}/{} ({count})", entry.name)
+                };
+                if id == format!("{subscription}/{node}") {
+                    return vec![entry.tag.clone()];
+                }
+            }
+            Vec::new()
+        }
+    }
 }
 
 /// Доменные и IP-условия — два правила xray, чтобы совпадение любым из них сохранилось.
@@ -290,9 +365,44 @@ fn route(field: &str, value: Value, action: Action) -> Value {
 }
 
 fn inbound_list(settings: &Settings) -> Vec<Value> {
-    let mut list = inbounds(&settings.mode, route_only(&settings.rules));
+    let by_domain = route_only(&settings.rules);
+    let mut list = inbounds(&settings.mode, by_domain);
+    let sniffing = sniffing(by_domain);
+    for (index, exit) in settings.exits.iter().enumerate() {
+        list.push(exit_inbound(
+            &format!("exit-{index}-in"),
+            exit.listen,
+            &sniffing,
+        ));
+    }
     list.extend(settings.speedtest.as_ref().map(speedtest_inbound));
     list
+}
+
+/// Отдельный mixed-вход выхода: только петля, без пароля, с тем же сниффингом.
+fn exit_inbound(tag: &str, listen: SocketAddr, sniffing: &Value) -> Value {
+    let mut settings = json!({"auth": "noauth", "udp": true});
+    if !listen.ip().is_unspecified() {
+        settings["ip"] = json!(listen.ip().to_string());
+    }
+    json!({
+        "tag": tag,
+        "protocol": "mixed",
+        "listen": listen.ip().to_string(),
+        "port": listen.port(),
+        "settings": settings,
+        "sniffing": sniffing.clone(),
+    })
+}
+
+fn sniffing(by_domain: bool) -> Value {
+    let mut sniffing = json!({"enabled": true, "destOverride": ["http", "tls", "quic", "fakedns"]});
+    // Адрес соединения остаётся настоящим: fake-IP xray подменяет сам, поэтому
+    // routeOnly безопасен рядом с fakedns.
+    if by_domain {
+        sniffing["routeOnly"] = json!(true);
+    }
+    sniffing
 }
 
 /// Служебный вход теста скорости: только петля и логин с паролем. Трафик от него уходит по тому
@@ -311,12 +421,7 @@ fn speedtest_inbound(inbound: &SpeedtestInbound) -> Value {
 }
 
 fn inbounds(mode: &Mode, by_domain: bool) -> Vec<Value> {
-    let mut sniffing = json!({"enabled": true, "destOverride": ["http", "tls", "quic", "fakedns"]});
-    // Адрес соединения остаётся настоящим: fake-IP xray подменяет сам, поэтому
-    // routeOnly безопасен рядом с fakedns.
-    if by_domain {
-        sniffing["routeOnly"] = json!(true);
-    }
+    let sniffing = sniffing(by_domain);
     match mode {
         Mode::Gateway { tproxy_port, .. } => vec![json!({
             "tag": "tproxy-in",

@@ -10,6 +10,6 @@ pub use compile::{
 pub use node::Node;
 pub use nodes::sanitize_outbound;
 pub use settings::{
-    Action, Credentials, DnsSettings, Domain, DomainKind, Mode, ProbeSettings, Rule, Settings,
-    SpeedtestInbound, Subnet,
+    Action, Credentials, DnsSettings, Domain, DomainKind, Exit, ExitTarget, Mode, ProbeSettings,
+    Rule, Settings, SpeedtestInbound, Subnet,
 };

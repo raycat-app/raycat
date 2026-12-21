@@ -95,6 +95,28 @@ pub struct Settings {
     /// Правила раздельной маршрутизации по порядку, первое подошедшее побеждает. Пусто —
     /// весь трафик идёт через узел.
     pub rules: Vec<Rule>,
+    /// Дополнительные выходы: отдельные mixed-входы на петле и правила направления
+    /// трафика к выбранным узлам или подписке.
+    pub exits: Vec<Exit>,
+}
+
+/// Откуда берутся узлы выхода.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitTarget {
+    /// Все узлы подписки с этим именем: балансировщик выбирает живой среди них.
+    Subscription(String),
+    /// Один узел `подписка/имя узла`.
+    Node { subscription: String, node: String },
+}
+
+/// Дополнительный выход xray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exit {
+    /// Петлевой адрес отдельного mixed-входа.
+    pub listen: SocketAddr,
+    /// Источники трафика для режима шлюза; в режиме прокси не применяются.
+    pub sources: Vec<Subnet>,
+    pub target: ExitTarget,
 }
 
 /// Действие правила: напрямую, через выбранный узел или отбросить соединение.
@@ -150,6 +172,7 @@ impl Settings {
             tcp_congestion: None,
             xhttp_connections: None,
             rules: Vec::new(),
+            exits: Vec::new(),
         }
     }
 }

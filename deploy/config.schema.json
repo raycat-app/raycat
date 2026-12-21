@@ -13,6 +13,13 @@
       "description": "DNS-серверы для xray и fakedns. Служебные HTTP-запросы raycat (подписки, проверка узлов) их не используют: для них есть переменная окружения `RAYCAT_DNS`.",
       "$ref": "#/$defs/RawDns"
     },
+    "exit": {
+      "description": "Дополнительные выходы (`[[exit]]`): отдельный прокси-порт через выбранную подписку или узел.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RawExit"
+      }
+    },
     "log": {
       "description": "Журнал.",
       "$ref": "#/$defs/RawLog"
@@ -120,6 +127,64 @@
         }
       },
       "additionalProperties": false
+    },
+    "RawExit": {
+      "type": "object",
+      "properties": {
+        "listen": {
+          "description": "Адрес mixed-прокси выхода: только петлевой, например `127.0.0.1:7891`; порт ненулевой и не занят другим выходом.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Имя выхода для журнала и вывода команд: от 1 до 64 символов, без `/` и управляющих символов. Имена выходов не повторяются.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node": {
+          "description": "Один узел выхода в виде `имя подписки/имя узла`, например `main/NL-1`. Вместе с `subscription` не задаётся.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sources": {
+          "description": "Подсети источников в режиме шлюза, например `192.168.1.50/32`: трафик этих адресов идёт через выход. Действует только в режиме `gateway`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "subscription": {
+          "description": "Имя подписки, все узлы которой образуют выход. Вместе с `node` не задаётся.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "subscription"
+          ]
+        },
+        {
+          "required": [
+            "node"
+          ]
+        }
+      ],
+      "required": [
+        "name",
+        "listen"
+      ]
     },
     "RawLog": {
       "type": "object",

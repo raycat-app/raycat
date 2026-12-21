@@ -113,11 +113,12 @@ pub(crate) fn check(config: &Config, store: &Store, api_socket: &Path) -> Result
         .map(|((subscription, nodes), routing)| (subscription, nodes.as_slice(), routing.as_ref()))
         .collect();
     let congestion = tuning::congestion(&config.xray.tcp_congestion);
+    let reserved = plan::reserved_ports(config);
     let plan = plan::compile_config(
         config,
         &inputs,
         api_socket,
-        speedtest::new_inbound(free_port()?)?,
+        speedtest::new_inbound(free_port(&reserved)?)?,
         congestion.algorithm(),
     )?;
     say!(

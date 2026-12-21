@@ -1341,6 +1341,169 @@ fn effective_settings_hide_the_proxy_password() {
 }
 
 #[test]
+fn exits_parse_targets_and_sources() {
+    let config = parse(&format!(
+        "{OK_SUB}\n[mode]\ntype = \"gateway\"\n[[exit]]\nname = \"media\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nsubscription = \"основная\"\n\n[[exit]]\nname = \"work\"\nlisten = \"[::1]:7892\"\nnode = \"основная/NL 1\"\n"
+    ));
+    assert_eq!(config.warnings, Vec::<String>::new());
+    assert_eq!(config.exits.len(), 2);
+    let media = &config.exits[0];
+    assert_eq!(media.name, "media");
+    assert_eq!(media.listen.to_string(), "127.0.0.1:7891");
+    assert_eq!(
+        media
+            .sources
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["192.168.1.50/32"]
+    );
+    assert_eq!(
+        media.target,
+        raycat_config::ExitTarget::Subscription("основная".to_owned())
+    );
+    let work = &config.exits[1];
+    assert_eq!(work.listen.to_string(), "[::1]:7892");
+    assert_eq!(work.sources, Vec::new());
+    assert_eq!(
+        work.target,
+        raycat_config::ExitTarget::Node {
+            subscription: "основная".to_owned(),
+            node: "NL 1".to_owned(),
+        }
+    );
+
+    let proxy_sources = parse(&format!(
+        "{OK_SUB}\n[[exit]]\nname = \"p\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nsubscription = \"основная\"\n"
+    ));
+    assert_eq!(proxy_sources.warnings.len(), 1);
+    assert!(
+        proxy_sources.warnings[0].contains("exit[0].sources действует только в режиме gateway"),
+        "{:?}",
+        proxy_sources.warnings
+    );
+}
+
+#[test]
+fn exit_errors_name_the_field() {
+    let two = |first: &str, second: &str| format!("{OK_SUB}\n{first}\n{second}\n");
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"0.0.0.0:7891\"\nsubscription = \"основная\"\n"
+            ),
+            "exit[0].listen",
+        ),
+        (
+            format!("{OK_SUB}\n[[exit]]\nname = \"a\"\nsubscription = \"основная\"\n"),
+            "exit[0].listen",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"основная\"\n"
+            ),
+            "exit[0].name",
+        ),
+        (
+            two(
+                "[[exit]]\nname = \"same\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"основная\"",
+                "[[exit]]\nname = \"same\"\nlisten = \"127.0.0.1:7892\"\nsubscription = \"основная\"",
+            ),
+            "exit[1].name",
+        ),
+        (
+            two(
+                "[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"основная\"",
+                "[[exit]]\nname = \"b\"\nlisten = \"[::1]:7891\"\nsubscription = \"основная\"",
+            ),
+            "exit[1].listen",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7891\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"основная\"\n"
+            ),
+            "exit[0].listen",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[mode]\ntype = \"gateway\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:12345\"\nsubscription = \"основная\"\n"
+            ),
+            "exit[0].listen",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"основная\"\nnode = \"основная/NL-1\"\n"
+            ),
+            "exit[0].subscription",
+        ),
+        (
+            format!("{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\n"),
+            "exit[0]",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"nope\"\n"
+            ),
+            "exit[0].subscription",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nnode = \"без-слеша\"\n"
+            ),
+            "exit[0].node",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nnode = \"nope/NL-1\"\n"
+            ),
+            "exit[0].node",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"mars\"]\nsubscription = \"основная\"\n"
+            ),
+            "exit[0].sources[0]",
+        ),
+        (
+            two(
+                "[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.0/24\"]\nsubscription = \"основная\"",
+                "[[exit]]\nname = \"b\"\nlisten = \"127.0.0.1:7892\"\nsources = [\"192.168.1.50/32\"]\nsubscription = \"основная\"",
+            ),
+            "exit[1].sources[0]",
+        ),
+        (
+            format!(
+                "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.0/24\", \"192.168.1.50/32\"]\nsubscription = \"основная\"\n"
+            ),
+            "exit[0].sources[1]",
+        ),
+    ];
+    for (text, field) in cases {
+        let list = problems(&text);
+        assert!(has(&list, field), "{field}: {list:?}\n{text}");
+    }
+}
+
+#[test]
+fn effective_settings_show_exits() {
+    let text = format!(
+        "{OK_SUB}\n[[exit]]\nname = \"media\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nnode = \"основная/NL-1\"\n"
+    );
+    let path = temp_file("effective-exit", text.as_bytes());
+    let shown = raycat_config::effective(Some(path.as_path()), &Env::new(), false).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for line in [
+        "[[exit]]\n",
+        "name = \"media\"  # из файла\n",
+        "listen = \"127.0.0.1:7891\"  # из файла\n",
+        "sources = [\"192.168.1.50/32\"]  # из файла\n",
+        "node = \"основная/NL-1\"  # из файла\n",
+    ] {
+        assert!(shown.contains(line), "нет строки {line:?}:\n{shown}");
+    }
+}
+
+#[test]
 fn effective_settings_without_a_file_come_from_the_environment() {
     let vars = env(&[
         ("RAYCAT_SUBSCRIPTION", "https://sub.example.com/x/ZzZz0007"),
