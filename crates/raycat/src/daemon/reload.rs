@@ -35,6 +35,8 @@ const EDITABLE: &[(&str, &str)] = &[
     ("selection", "failures"),
     ("selection", "switch_gain"),
     ("selection", "return_delay"),
+    ("selection", "prefer_speed"),
+    ("selection", "speed_ttl"),
     ("xray", "xhttp_connections"),
     ("log", "level"),
 ];
@@ -705,6 +707,18 @@ impl Daemon {
             ),
             item(
                 &text,
+                Target::Table("selection"),
+                "prefer_speed",
+                SettingValue::Bool(config.selection.prefer_speed),
+            ),
+            item(
+                &text,
+                Target::Table("selection"),
+                "speed_ttl",
+                SettingValue::Text(format_duration(config.selection.speed_ttl)),
+            ),
+            item(
+                &text,
                 Target::Table("log"),
                 "level",
                 SettingValue::Text(level_name(config.log.level).to_owned()),
@@ -771,6 +785,10 @@ mod tests {
     fn only_the_listed_keys_can_be_changed() {
         assert!(change(&patch_item(Some("routing"), "ru_direct")).is_ok());
         assert!(change(&patch_item(Some("mode"), "kill_switch")).is_ok());
+        assert!(change(&patch_item(Some("selection"), "prefer_speed")).is_ok());
+        let mut speed_ttl = patch_item(Some("selection"), "speed_ttl");
+        speed_ttl.value = SettingValue::Text("6h".to_owned());
+        assert!(change(&speed_ttl).is_ok());
         assert!(matches!(
             change(&patch_item(Some("dns"), "resolvers")),
             Err(Refusal::Invalid(_))

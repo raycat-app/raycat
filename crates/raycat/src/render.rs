@@ -898,6 +898,8 @@ mod tests {
             tag: "node-001-main".to_owned(),
             status,
             latency_ms: (status == NodeStatus::Alive).then_some(31),
+            speed_bps: None,
+            speed_at: None,
             failures: u32::from(status == NodeStatus::Dead) * 3,
             alive_for_secs: None,
             last_error: None,

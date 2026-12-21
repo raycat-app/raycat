@@ -43,6 +43,8 @@ check_interval = "45s"
 failures = 5
 switch_gain = "200ms"
 return_delay = "10m"
+prefer_speed = false
+speed_ttl = "2h"
 pin = "основная/🇳🇱 Нидерланды 1/A"
 
 [mode]
@@ -165,6 +167,8 @@ fn full_example() {
     assert_eq!(selection.failures, 5);
     assert_eq!(selection.switch_gain, Duration::from_millis(200));
     assert_eq!(selection.return_delay, Duration::from_secs(600));
+    assert!(!selection.prefer_speed);
+    assert_eq!(selection.speed_ttl, Duration::from_secs(2 * 3_600));
     let pin = selection.pin.as_ref().unwrap();
     assert_eq!(pin.subscription, "основная");
     assert_eq!(pin.node, "🇳🇱 Нидерланды 1/A");
@@ -221,6 +225,8 @@ fn defaults() {
     assert_eq!(selection.failures, 3);
     assert_eq!(selection.switch_gain, Duration::from_millis(150));
     assert_eq!(selection.return_delay, Duration::from_secs(300));
+    assert!(selection.prefer_speed);
+    assert_eq!(selection.speed_ttl, Duration::from_secs(6 * 3_600));
     assert!(selection.pin.is_none());
 
     assert_eq!(
@@ -610,6 +616,8 @@ fn selection_errors() {
         ("failures = -1", "selection.failures"),
         ("switch_gain = \"61s\"", "selection.switch_gain"),
         ("return_delay = \"25h\"", "selection.return_delay"),
+        ("speed_ttl = \"59s\"", "selection.speed_ttl"),
+        ("speed_ttl = \"8d\"", "selection.speed_ttl"),
         ("pin = \"нет-такой/узел\"", "selection.pin"),
         ("pin = \"без-слеша\"", "selection.pin"),
         ("pin = \"основная/\"", "selection.pin"),
@@ -624,15 +632,18 @@ fn selection_errors() {
 #[test]
 fn selection_bounds_are_inclusive() {
     let config = parse(&format!(
-        "{OK_SUB}\n[selection]\ncheck_interval = \"5s\"\nfailures = 1\nswitch_gain = \"0ms\"\nreturn_delay = \"0s\"\n"
+        "{OK_SUB}\n[selection]\ncheck_interval = \"5s\"\nfailures = 1\nswitch_gain = \"0ms\"\nreturn_delay = \"0s\"\nprefer_speed = false\nspeed_ttl = \"1m\"\n"
     ));
     assert_eq!(config.selection.check_interval, Duration::from_secs(5));
     assert_eq!(config.selection.failures, 1);
     assert_eq!(config.selection.switch_gain, Duration::ZERO);
     assert_eq!(config.selection.return_delay, Duration::ZERO);
-    parse(&format!(
-        "{OK_SUB}\n[selection]\ncheck_interval = \"10m\"\nfailures = 20\n"
+    assert!(!config.selection.prefer_speed);
+    assert_eq!(config.selection.speed_ttl, Duration::from_secs(60));
+    let config = parse(&format!(
+        "{OK_SUB}\n[selection]\ncheck_interval = \"10m\"\nfailures = 20\nspeed_ttl = \"7d\"\n"
     ));
+    assert_eq!(config.selection.speed_ttl, Duration::from_secs(7 * 86_400));
 }
 
 #[test]

@@ -40,7 +40,29 @@ pub struct Settings {
     pub switch_gain: Duration,
     /// Сколько приоритетный узел должен непрерывно жить, чтобы вернуться на него.
     pub return_delay: Duration,
+    /// Учитывать свежие замеры скорости при выборе и переключении.
+    #[serde(default = "prefer_speed_default")]
+    pub prefer_speed: bool,
+    /// Сколько времени замер скорости считается свежим.
+    #[serde(default = "speed_ttl_default")]
+    pub speed_ttl: Duration,
     pub pin: Option<PinTarget>,
+}
+
+fn prefer_speed_default() -> bool {
+    true
+}
+
+fn speed_ttl_default() -> Duration {
+    Duration::from_secs(6 * 3_600)
+}
+
+/// Последний замер скорости узла: биты в секунду и время замера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedSample {
+    pub id: String,
+    pub bits_per_sec: u64,
+    pub measured_at: Duration,
 }
 
 /// Результат одной проверки узла из observatory xray.
@@ -92,6 +114,12 @@ pub struct NodeInfo {
     pub last_error: Option<String>,
     pub selected: bool,
     pub pinned: bool,
+    /// Последний замер скорости, даже устаревший; `None` — замеров не было.
+    #[serde(default)]
+    pub speed_bps: Option<u64>,
+    /// Unix-время последнего замера скорости.
+    #[serde(default)]
+    pub speed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

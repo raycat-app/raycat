@@ -40,7 +40,9 @@ impl Daemon {
                 reply,
             } => self.start_update(subscription.as_deref(), reply),
             Command::Speedtest { request, reply } => self.start_speedtest(request, reply),
-            Command::SpeedtestRestore { pin, ack } => self.finish_speedtest(pin, ack),
+            Command::SpeedtestRestore { pin, measured, ack } => {
+                self.finish_speedtest(pin, measured, ack);
+            }
             Command::Reload { reply } => {
                 let _ = reply.send(self.reload().await);
             }
@@ -433,6 +435,8 @@ impl Daemon {
                         SelectStatus::Unknown => NodeStatus::Unknown,
                     },
                     latency_ms: node.latency_ms,
+                    speed_bps: node.speed_bps,
+                    speed_at: node.speed_at,
                     failures: node.failures,
                     alive_for_secs: node.alive_for_secs,
                     last_error,
@@ -474,6 +478,8 @@ impl Daemon {
                         tag: String::new(),
                         status: NodeStatus::Unknown,
                         latency_ms: None,
+                        speed_bps: None,
+                        speed_at: None,
                         failures: 0,
                         alive_for_secs: None,
                         last_error: None,
@@ -711,7 +717,11 @@ mod tests {
 
             let (ack, mut restored) = oneshot::channel();
             daemon
-                .command(Command::SpeedtestRestore { pin: None, ack })
+                .command(Command::SpeedtestRestore {
+                    pin: None,
+                    measured: None,
+                    ack,
+                })
                 .await;
             assert!(restored.try_recv().is_ok());
         });

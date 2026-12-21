@@ -37,6 +37,12 @@ pub enum Reason {
         from_ms: u64,
         to_ms: u64,
     },
+    FasterSpeed {
+        from: String,
+        to: String,
+        from_bps: u64,
+        to_bps: u64,
+    },
     NoAliveNodes {
         node: String,
     },
@@ -85,6 +91,19 @@ impl fmt::Display for Reason {
                     "переключился с «{from}» на «{to}»: быстрее на {gain} мс ({to_ms} мс против {from_ms} мс)"
                 )
             }
+            Self::FasterSpeed {
+                from,
+                to,
+                from_bps,
+                to_bps,
+            } => {
+                write!(
+                    f,
+                    "переключился с «{from}» на «{to}»: замер скорости выше ({} Мбит/с против {} Мбит/с)",
+                    mbps_text(*to_bps),
+                    mbps_text(*from_bps)
+                )
+            }
             Self::NoAliveNodes { node } => {
                 write!(f, "нет живых узлов, текущим остаётся «{node}»")
             }
@@ -109,6 +128,11 @@ impl fmt::Display for Warning {
             ),
         }
     }
+}
+
+fn mbps_text(bits_per_sec: u64) -> String {
+    let tenths = bits_per_sec.saturating_add(50_000) / 100_000;
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 fn plural<'a>(count: u32, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
@@ -177,6 +201,15 @@ mod tests {
                 to_ms: 60,
             }),
             "переключился с «NL-1» на «NL-2»: быстрее на 120 мс (60 мс против 180 мс)"
+        );
+        assert_eq!(
+            text(Reason::FasterSpeed {
+                from: "NL-1".into(),
+                to: "NL-2".into(),
+                from_bps: 20_000_000,
+                to_bps: 95_300_000,
+            }),
+            "переключился с «NL-1» на «NL-2»: замер скорости выше (95.3 Мбит/с против 20.0 Мбит/с)"
         );
         assert_eq!(
             text(Reason::NoAliveNodes {

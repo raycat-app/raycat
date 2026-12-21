@@ -1,9 +1,12 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::reason::{Reason, Warning};
 use crate::state::NodeState;
-use crate::{Candidate, Decision, Health, NodeInfo, PinTarget, Settings, Snapshot, Status};
+use crate::{
+    Candidate, Decision, Health, NodeInfo, PinTarget, Settings, Snapshot, SpeedSample, Status,
+};
 
 /// Сколько новых проверок подряд узел того же приоритета должен быть заметно быстрее текущего.
 const GAIN_CONFIRMATIONS: u32 = 2;
@@ -24,6 +27,8 @@ struct Outcome {
 pub struct Selector {
     settings: Settings,
     nodes: Vec<Node>,
+    /// Последние замеры скорости по стабильному id узла.
+    speeds: HashMap<String, SpeedSample>,
     current: Option<usize>,
 }
 
@@ -34,6 +39,7 @@ impl Selector {
         Self {
             settings,
             nodes: into_nodes(candidates, &mut HashMap::new()),
+            speeds: HashMap::new(),
             current: None,
         }
     }
@@ -58,6 +64,24 @@ impl Selector {
 
     pub fn set_pin(&mut self, pin: Option<PinTarget>) {
         self.settings.pin = pin;
+    }
+
+    /// Заменяет таблицу замеров скорости (например, после запуска из `speeds.json`).
+    pub fn set_speeds(&mut self, samples: impl IntoIterator<Item = SpeedSample>) {
+        self.speeds = samples
+            .into_iter()
+            .filter(|sample| sample.bits_per_sec > 0)
+            .map(|sample| (sample.id.clone(), sample))
+            .collect();
+        self.reset_streaks();
+    }
+
+    /// Запоминает один новый замер; свежесть считается по `speed_ttl` настроек.
+    pub fn set_speed(&mut self, sample: SpeedSample) {
+        if sample.bits_per_sec > 0 {
+            self.speeds.insert(sample.id.clone(), sample);
+            self.reset_streaks();
+        }
     }
 
     /// Подменяет список узлов после пересборки конфига. История проверок и
@@ -119,6 +143,7 @@ impl Selector {
                 let status = self.status(index);
                 let candidate = &node.candidate;
                 let state = &node.state;
+                let speed = self.speeds.get(&candidate.id);
                 NodeInfo {
                     id: candidate.id.clone(),
                     tag: candidate.tag.clone(),
@@ -135,6 +160,8 @@ impl Selector {
                     last_error: state.last_error.clone(),
                     selected: self.current == Some(index),
                     pinned: pinned_index == Some(index),
+                    speed_bps: speed.map(|sample| sample.bits_per_sec),
+                    speed_at: speed.map(|sample| sample.measured_at.as_secs()),
                 }
             })
             .collect();
@@ -205,15 +232,15 @@ impl Selector {
             };
         }
         match self.current {
-            None => self.start(),
-            Some(index) if self.status(index) == Status::Dead => self.replace_dead(index),
+            None => self.start(now),
+            Some(index) if self.status(index) == Status::Dead => self.replace_dead(index, now),
             Some(index) => self.review(index, now),
         }
     }
 
-    fn start(&mut self) -> Outcome {
+    fn start(&mut self, now: Duration) -> Outcome {
         self.reset_streaks();
-        if let Some(best) = self.best_alive() {
+        if let Some(best) = self.best_alive(now) {
             return Outcome {
                 target: Some(best),
                 reason: Reason::Chosen {
@@ -248,9 +275,9 @@ impl Selector {
             })
     }
 
-    fn replace_dead(&mut self, dead: usize) -> Outcome {
+    fn replace_dead(&mut self, dead: usize, now: Duration) -> Outcome {
         self.reset_streaks();
-        match self.best_alive() {
+        match self.best_alive(now) {
             Some(best) => Outcome {
                 target: Some(best),
                 reason: Reason::CurrentDead {
@@ -276,14 +303,17 @@ impl Selector {
                 reason: self.return_reason(current, better),
             };
         }
-        self.track_gain(current);
-        if let Some(faster) = self.faster(current) {
-            let reason = Reason::Faster {
-                from: self.name(current),
-                to: self.name(faster),
-                from_ms: self.nodes[current].state.latency_ms.unwrap_or_default(),
-                to_ms: self.nodes[faster].state.latency_ms.unwrap_or_default(),
+        if let Some(faster) = self.faster_speed(current, now) {
+            let reason = self.faster_reason(current, faster, now);
+            self.reset_streaks();
+            return Outcome {
+                target: Some(faster),
+                reason,
             };
+        }
+        self.track_gain(current);
+        if let Some(faster) = self.faster(current, now) {
+            let reason = self.faster_reason(current, faster, now);
             self.reset_streaks();
             return Outcome {
                 target: Some(faster),
@@ -310,7 +340,7 @@ impl Selector {
                         .alive_for(index, now)
                         .is_some_and(|age| age >= self.settings.return_delay)
             })
-            .min_by_key(|&index| self.sort_key(index))
+            .min_by(|&left, &right| self.better(left, right, now))
     }
 
     fn return_reason(&self, current: usize, better: usize) -> Reason {
@@ -355,20 +385,93 @@ impl Selector {
         }
     }
 
-    fn faster(&self, current: usize) -> Option<usize> {
+    /// Узел того же приоритета с более свежим и более высоким замером скорости.
+    fn faster_speed(&self, current: usize, now: Duration) -> Option<usize> {
+        let own_speed = self.fresh_speed(current, now)?;
+        let own = self.priority(current);
+        (0..self.nodes.len())
+            .filter(|&index| {
+                index != current
+                    && self.priority(index) == own
+                    && self.status(index) == Status::Alive
+                    && self
+                        .fresh_speed(index, now)
+                        .is_some_and(|speed| speed > own_speed)
+            })
+            .min_by(|&left, &right| self.better(left, right, now))
+    }
+
+    fn faster(&self, current: usize, now: Duration) -> Option<usize> {
         (0..self.nodes.len())
             .filter(|&index| {
                 index != current
                     && self.nodes[index].state.gain_streak >= GAIN_CONFIRMATIONS
                     && self.status(index) == Status::Alive
             })
-            .min_by_key(|&index| self.sort_key(index))
+            .min_by(|&left, &right| self.better(left, right, now))
     }
 
-    fn best_alive(&self) -> Option<usize> {
+    fn faster_reason(&self, current: usize, faster: usize, now: Duration) -> Reason {
+        if let (Some(from_bps), Some(to_bps)) = (
+            self.fresh_speed(current, now),
+            self.fresh_speed(faster, now),
+        ) && to_bps > from_bps
+        {
+            return Reason::FasterSpeed {
+                from: self.name(current),
+                to: self.name(faster),
+                from_bps,
+                to_bps,
+            };
+        }
+        Reason::Faster {
+            from: self.name(current),
+            to: self.name(faster),
+            from_ms: self.nodes[current].state.latency_ms.unwrap_or_default(),
+            to_ms: self.nodes[faster].state.latency_ms.unwrap_or_default(),
+        }
+    }
+
+    fn best_alive(&self, now: Duration) -> Option<usize> {
         (0..self.nodes.len())
             .filter(|&index| self.status(index) == Status::Alive)
-            .min_by_key(|&index| self.sort_key(index))
+            .min_by(|&left, &right| self.better(left, right, now))
+    }
+
+    /// Свежий замер скорости: только если включён `prefer_speed`, а возраст не больше `speed_ttl`.
+    fn fresh_speed(&self, index: usize, now: Duration) -> Option<u64> {
+        if !self.settings.prefer_speed {
+            return None;
+        }
+        let sample = self.speeds.get(&self.nodes[index].candidate.id)?;
+        if sample.bits_per_sec == 0 {
+            return None;
+        }
+        let age = now.saturating_sub(sample.measured_at);
+        (age <= self.settings.speed_ttl).then_some(sample.bits_per_sec)
+    }
+
+    /// Порядок выбора: приоритет подписки и узла, затем свежий замер скорости,
+    /// затем задержка и место в списке. Замер сравнивается только с замером:
+    /// узел без свежих данных не обгоняет измеренный из-за одного лишь отсутствия замера.
+    fn better(&self, left: usize, right: usize, now: Duration) -> Ordering {
+        let (left_subscription, left_rank) = self.priority(left);
+        let (right_subscription, right_rank) = self.priority(right);
+        left_subscription
+            .cmp(&right_subscription)
+            .then(left_rank.cmp(&right_rank))
+            .then_with(
+                || match (self.fresh_speed(left, now), self.fresh_speed(right, now)) {
+                    (Some(left_speed), Some(right_speed)) => right_speed.cmp(&left_speed),
+                    _ => Ordering::Equal,
+                },
+            )
+            .then_with(|| {
+                let left_latency = self.nodes[left].state.latency_ms.unwrap_or(u64::MAX);
+                let right_latency = self.nodes[right].state.latency_ms.unwrap_or(u64::MAX);
+                left_latency.cmp(&right_latency)
+            })
+            .then(left.cmp(&right))
     }
 
     fn reset_streaks(&mut self) {
@@ -393,13 +496,6 @@ impl Selector {
     fn priority(&self, index: usize) -> (usize, u32) {
         let candidate = &self.nodes[index].candidate;
         (candidate.subscription_index, candidate.rank)
-    }
-
-    /// Порядок: подписка, узел внутри подписки, задержка, место в списке.
-    fn sort_key(&self, index: usize) -> (usize, u32, u64, usize) {
-        let (subscription, rank) = self.priority(index);
-        let latency = self.nodes[index].state.latency_ms.unwrap_or(u64::MAX);
-        (subscription, rank, latency, index)
     }
 
     fn tag(&self, index: usize) -> &str {

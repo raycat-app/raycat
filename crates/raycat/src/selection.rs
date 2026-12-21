@@ -88,6 +88,8 @@ pub(crate) fn settings(config: &Config, pin: Option<PinTarget>) -> Settings {
         failures: config.selection.failures,
         switch_gain: config.selection.switch_gain,
         return_delay: config.selection.return_delay,
+        prefer_speed: config.selection.prefer_speed,
+        speed_ttl: config.selection.speed_ttl,
         pin,
     }
 }

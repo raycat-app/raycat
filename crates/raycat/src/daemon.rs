@@ -23,7 +23,7 @@ use raycat_netfilter::{NetfilterLock, Rules};
 use raycat_proto::{
     Event, Mode as ApiMode, Status, Tunnel, UpdateResult, Updates, XrayState, XrayStatus,
 };
-use raycat_select::{PinTarget, Selector};
+use raycat_select::{PinTarget, Selector, SpeedSample};
 use raycat_subscription::{Routing, Usage, redact_in};
 use raycat_xray::{Node, SpeedtestInbound};
 use raycat_xray_api::XrayApi;
@@ -492,6 +492,19 @@ struct Daemon {
     node_details: HashMap<String, details::Details>,
 }
 
+/// Замеры из `speeds.json` в виде выборки для движка.
+fn stored_speeds(store: &Store) -> Vec<SpeedSample> {
+    store
+        .load_speeds()
+        .into_iter()
+        .map(|(id, speed)| SpeedSample {
+            id,
+            bits_per_sec: speed.bits_per_sec,
+            measured_at: Duration::from_secs(speed.measured_at),
+        })
+        .collect()
+}
+
 impl Daemon {
     fn new(
         config: Config,
@@ -511,7 +524,8 @@ impl Daemon {
         #[cfg(test)]
         let netfilter_lock: Option<NetfilterLock> = None;
         let pin = stored_pin(&store, &config);
-        let selector = Selector::new(selection::settings(&config, pin), Vec::new());
+        let mut selector = Selector::new(selection::settings(&config, pin), Vec::new());
+        selector.set_speeds(stored_speeds(&store));
         let resumed_at = now_unix();
         let subs = config
             .subscriptions
@@ -2620,6 +2634,107 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(daemon.applied.as_deref().unwrap()).unwrap();
         assert_eq!(json["inbounds"][1]["tag"], "exit-0-in");
+    }
+
+    #[test]
+    fn speed_measurements_are_saved_and_loaded_into_selection() {
+        let temp = TempDir::new("speed-load");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        store
+            .save_speed(
+                "a/One",
+                crate::store::StoredSpeed {
+                    bits_per_sec: 95_300_000,
+                    measured_at: 100,
+                },
+            )
+            .unwrap();
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        let snapshot = daemon.selector.snapshot(selection::now());
+        let node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.id == "a/One")
+            .unwrap();
+        assert_eq!(node.speed_bps, Some(95_300_000));
+        assert_eq!(node.speed_at, Some(100));
+        let view = daemon.nodes_view();
+        let api_node = view.nodes.iter().find(|node| node.id == "a/One").unwrap();
+        assert_eq!(api_node.speed_bps, Some(95_300_000));
+        assert_eq!(api_node.speed_at, Some(100));
+
+        let measured_at = selection::now();
+        let (reply, mut acked) = oneshot::channel();
+        daemon.finish_speedtest(
+            None,
+            Some(SpeedSample {
+                id: "a/Two".to_owned(),
+                bits_per_sec: 42_000_000,
+                measured_at,
+            }),
+            reply,
+        );
+        assert!(acked.try_recv().is_ok());
+        assert!(!daemon.speedtest_active);
+        let saved = daemon.store.load_speeds();
+        let two = saved.get("a/Two").unwrap();
+        assert_eq!(two.bits_per_sec, 42_000_000);
+        assert_eq!(two.measured_at, measured_at.as_secs());
+        let snapshot = daemon.selector.snapshot(selection::now());
+        let node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.id == "a/Two")
+            .unwrap();
+        assert_eq!(node.speed_bps, Some(42_000_000));
+    }
+
+    #[test]
+    fn speed_preferences_apply_live_through_patch_and_show_in_settings() {
+        let temp = TempDir::new("speed-patch");
+        let (mut daemon, path) = file_daemon(&temp, &config_text("", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        let changes = vec![
+            SettingChange {
+                table: Some("selection".to_owned()),
+                subscription: None,
+                key: "prefer_speed".to_owned(),
+                value: SettingValue::Bool(false),
+            },
+            SettingChange {
+                table: Some("selection".to_owned()),
+                subscription: None,
+                key: "speed_ttl".to_owned(),
+                value: SettingValue::Text("2h".to_owned()),
+            },
+        ];
+        let reloaded = run(daemon.patch(patch(changes, false))).unwrap();
+        assert!(reloaded.changed);
+        assert!(!reloaded.xray_restart);
+        assert_eq!(reloaded.restart_required, Vec::<String>::new());
+        let settings = daemon.selector.settings();
+        assert!(!settings.prefer_speed);
+        assert_eq!(settings.speed_ttl, Duration::from_secs(2 * 3_600));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("prefer_speed = false"));
+        assert!(written.contains("speed_ttl = \"2h\""));
+        let view = daemon.settings();
+        let speed = view
+            .items
+            .iter()
+            .find(|item| item.key == "speed_ttl")
+            .unwrap();
+        assert_eq!(speed.value, SettingValue::Text("2h".to_owned()));
+        assert_eq!(speed.source, "из файла");
+        let prefer = view
+            .items
+            .iter()
+            .find(|item| item.key == "prefer_speed")
+            .unwrap();
+        assert_eq!(prefer.value, SettingValue::Bool(false));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Тест скорости по запросу. Демон закрепляет узел только в памяти, ждёт, пока xray его
 //! применит, качает через служебный вход и в конце возвращает прежнее закрепление, даже если
-//! замеры не удались. После перезапуска демона тест не остаётся: на диск он не пишется.
+//! замеры не удались. Временное закрепление на диск не пишется, а удачный замер сохраняется
+//! в `speeds.json` и попадает в выбор узла до истечения `selection.speed_ttl`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use raycat_http::{Client, Url, redact};
 use raycat_proto::{SpeedtestRequest, SpeedtestResult, SpeedtestRun};
-use raycat_select::PinTarget;
+use raycat_select::{PinTarget, SpeedSample};
 use raycat_xray::SpeedtestInbound;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
@@ -20,6 +21,7 @@ use crate::api::{Command, Refusal, Shared};
 use crate::log::{info, warn};
 use crate::selection;
 use crate::speedtest;
+use crate::store::StoredSpeed;
 
 /// Сколько ждать, пока xray применит закреплённый узел.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -93,12 +95,34 @@ impl Daemon {
         tokio::spawn(run(job));
     }
 
-    /// Возвращает закрепление, которое было до теста, и подтверждает это задаче теста.
-    pub(super) fn finish_speedtest(&mut self, pin: Option<PinTarget>, ack: oneshot::Sender<()>) {
+    /// Возвращает закрепление, которое было до теста, сохраняет удачный замер и
+    /// подтверждает это задаче теста.
+    pub(super) fn finish_speedtest(
+        &mut self,
+        pin: Option<PinTarget>,
+        measured: Option<SpeedSample>,
+        ack: oneshot::Sender<()>,
+    ) {
         self.speedtest_active = false;
         self.selector.set_pin(pin);
+        if let Some(sample) = measured {
+            self.record_speed(sample);
+        }
         self.next_select = Instant::now();
         let _ = ack.send(());
+    }
+
+    /// Запоминает замер в `speeds.json` и в выборе узла. Ошибка записи не отменяет
+    /// уже полученный результат теста: она попадает в журнал, а замер живёт в памяти.
+    fn record_speed(&mut self, sample: SpeedSample) {
+        let stored = StoredSpeed {
+            bits_per_sec: sample.bits_per_sec,
+            measured_at: sample.measured_at.as_secs(),
+        };
+        if let Err(error) = self.store.save_speed(&sample.id, stored) {
+            warn!("замер скорости «{}» не сохранён: {error:#}", sample.id);
+        }
+        self.selector.set_speed(sample);
     }
 
     pub(super) fn speedtest_node(
@@ -160,7 +184,11 @@ async fn run(job: Job) {
             }
         }
     };
-    restore(&shared, previous).await;
+    let measured = outcome
+        .as_ref()
+        .ok()
+        .and_then(|result| speed_sample(&target, result));
+    restore(&shared, previous, measured).await;
     shared.end_speedtest();
     let answer = match outcome {
         Ok(result) => {
@@ -382,10 +410,43 @@ async fn wait_applied(
     Ok(())
 }
 
-/// Отправляет демону команду вернуть закрепление и ждёт подтверждения.
-async fn restore(shared: &Shared, previous: Option<PinTarget>) {
+/// Лучший замер теста как образец для выбора узла: самая высокая скорость среди потоков.
+fn speed_sample(target: &NodeTarget, result: &SpeedtestResult) -> Option<SpeedSample> {
+    let mbps = result
+        .runs
+        .iter()
+        .map(|run| run.mbps)
+        .filter(|mbps| mbps.is_finite() && *mbps > 0.0)
+        .fold(0.0_f64, f64::max);
+    let bits_per_sec = mbps_to_bps(mbps)?;
+    Some(SpeedSample {
+        id: target.id.clone(),
+        bits_per_sec,
+        measured_at: selection::now(),
+    })
+}
+
+fn mbps_to_bps(mbps: f64) -> Option<u64> {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return None;
+    }
+    let bits = (mbps * 1_000_000.0).round();
+    if !bits.is_finite() || bits < 1.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bits_per_sec = bits as u64;
+    (bits_per_sec > 0).then_some(bits_per_sec)
+}
+
+/// Отправляет демону команду вернуть закрепление и сохранить замер, ждёт подтверждения.
+async fn restore(shared: &Shared, previous: Option<PinTarget>, measured: Option<SpeedSample>) {
     let (ack, acked) = oneshot::channel();
-    if shared.command(Command::SpeedtestRestore { pin: previous, ack }) {
+    if shared.command(Command::SpeedtestRestore {
+        pin: previous,
+        measured,
+        ack,
+    }) {
         let _ = acked.await;
     }
 }
@@ -559,7 +620,7 @@ mod tests {
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
         }));
-        let Some(Command::SpeedtestRestore { pin, ack }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
         assert_eq!(pin, previous);
@@ -593,7 +654,7 @@ mod tests {
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
         }));
-        let Some(Command::SpeedtestRestore { pin, ack }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
         assert_eq!(pin, None);
@@ -737,7 +798,7 @@ mod tests {
             cancel: shared.speedtest_cancel_handle().unwrap_or_default(),
         }));
         assert!(shared.cancel_speedtest());
-        let Some(Command::SpeedtestRestore { pin, ack }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
         assert_eq!(pin, previous);
@@ -859,7 +920,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let started = Instant::now();
         assert!(shared.cancel_speedtest());
-        let Some(Command::SpeedtestRestore { pin, ack }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
         assert_eq!(pin, previous);

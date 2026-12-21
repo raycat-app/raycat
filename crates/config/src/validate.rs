@@ -49,6 +49,8 @@ const CHECK_INTERVAL_RANGE: RangeInclusive<Duration> =
 const SWITCH_GAIN_RANGE: RangeInclusive<Duration> = Duration::ZERO..=Duration::from_secs(60);
 const RETURN_DELAY_RANGE: RangeInclusive<Duration> =
     Duration::ZERO..=Duration::from_secs(24 * 3_600);
+const SPEED_TTL_RANGE: RangeInclusive<Duration> =
+    Duration::from_secs(60)..=Duration::from_secs(7 * 86_400);
 const FAILURES_RANGE: RangeInclusive<u32> = 1..=20;
 const MEMORY_RANGE: RangeInclusive<u64> = (16 << 20)..=(16 << 30);
 const XHTTP_CONNECTIONS_RANGE: RangeInclusive<u8> = 1..=16;
@@ -60,6 +62,7 @@ const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_FAILURES: u32 = 3;
 const DEFAULT_SWITCH_GAIN: Duration = Duration::from_millis(150);
 const DEFAULT_RETURN_DELAY: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_SPEED_TTL: Duration = Duration::from_secs(6 * 3_600);
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890);
 const DEFAULT_XRAY_PATH: &str = "/usr/libexec/raycat/xray";
 const DEFAULT_MEMORY_LIMIT: u64 = 96 << 20;
@@ -651,6 +654,14 @@ fn selection(raw: &RawSelection, names: &HashSet<String>, p: &mut Problems) -> S
             raw.return_delay.as_deref(),
             DEFAULT_RETURN_DELAY,
             &RETURN_DELAY_RANGE,
+            p,
+        ),
+        prefer_speed: raw.prefer_speed.unwrap_or(true),
+        speed_ttl: duration_or(
+            "selection.speed_ttl",
+            raw.speed_ttl.as_deref(),
+            DEFAULT_SPEED_TTL,
+            &SPEED_TTL_RANGE,
             p,
         ),
         pin: raw.pin.as_deref().and_then(|value| pin(value, names, p)),
