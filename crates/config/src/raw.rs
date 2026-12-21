@@ -28,7 +28,8 @@ pub(crate) struct Raw {
     pub(crate) dns: RawDns,
     /// Маршрутизация, которую присылает провайдер.
     pub(crate) routing: RawRouting,
-    /// Дополнительные выходы (`[[exit]]`): отдельный прокси-порт через выбранную подписку или узел.
+    /// Дополнительные выходы (`[[exit]]`): отдельный прокси-порт через выбранную подписку или узел. До 32 выходов.
+    #[cfg_attr(feature = "schema", schemars(extend("maxItems" = 32)))]
     pub(crate) exit: Vec<RawExit>,
     /// Исполняемый файл и параметры xray.
     pub(crate) xray: RawXray,
@@ -77,6 +78,28 @@ pub(crate) struct RawDevice {
                 "url": ["app", "platform"],
                 "url_file": ["app", "platform"]
             }
+        ),
+        extend(
+            "allOf" = [
+                {
+                    "if": {
+                        "properties": { "app": { "const": "happ" } },
+                        "required": ["app"]
+                    },
+                    "then": {
+                        "properties": { "platform": { "enum": ["windows", "android"] } }
+                    }
+                },
+                {
+                    "if": {
+                        "properties": { "app": { "const": "incy" } },
+                        "required": ["app"]
+                    },
+                    "then": {
+                        "properties": { "platform": { "enum": ["android", "desktop"] } }
+                    }
+                }
+            ]
         ),
     )
 )]
@@ -152,10 +175,11 @@ pub(crate) struct RawSelection {
 pub(crate) struct RawExit {
     /// Имя выхода для журнала и вывода команд: от 1 до 64 символов, без `/` и управляющих символов. Имена выходов не повторяются.
     pub(crate) name: Option<String>,
-    /// Адрес mixed-прокси выхода: только петлевой, например `127.0.0.1:7891`; порт ненулевой и не занят другим выходом.
+    /// Адрес mixed-прокси выхода: только петлевой, например `127.0.0.1:7891`; порт ненулевой, не занят другим выходом и `mode.listen`. В режиме `gateway` нельзя занимать порты `1023` (блокировка правил перехвата) и `12345` (прозрачный перехват).
     pub(crate) listen: Option<String>,
-    /// Подсети источников в режиме шлюза, например `192.168.1.50/32`: трафик этих адресов идёт через выход. Действует только в режиме `gateway`.
+    /// Подсети источников в режиме шлюза, только IPv4, например `192.168.1.50/32`: трафик этих адресов идёт через выход. До 32 подсетей, сети не пересекаются. Действует только в режиме `gateway`.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("maxItems" = 32)))]
     pub(crate) sources: Vec<String>,
     /// Имя подписки, все узлы которой образуют выход. Вместе с `node` не задаётся.
     pub(crate) subscription: Option<String>,

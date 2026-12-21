@@ -66,9 +66,9 @@ wait_ui() {
 if [ -n "${DATE:-}" ]; then
   adb root >/dev/null && adb wait-for-device
   adb shell settings put global auto_time 0
-  adb shell date "$DATE"
+  adb shell "LC_ALL=C date $DATE"
 fi
-adb shell date -u | tee "$out/clock.txt"
+adb shell "LC_ALL=C date -u" | tee "$out/clock.txt"
 
 aapt=$(find "$ANDROID_HOME/build-tools" -name aapt 2>/dev/null | sort -V | tail -1)
 if [ -n "$aapt" ]; then

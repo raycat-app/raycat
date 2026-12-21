@@ -46,7 +46,7 @@ Only containers attached to raycat are routed through the VPN. Other containers 
 [[subscription]]
 url = "https://…"       # the subscription link
 app = "happ"            # the app your provider accepts: happ or incy
-platform = "windows"    # windows, android or desktop (for incy: android or desktop)
+platform = "windows"    # happ: windows or android; incy: android or desktop
 
 [mode]
 type = "gateway"
@@ -172,7 +172,7 @@ Press <kbd>?</kbd> in the interface for the other keys, and run `raycat --help` 
 
 ## Settings
 
-Settings are stored in one file: `/etc/raycat/config.toml` on a server or `raycat/config.toml` in the Docker example. Every parameter is explained in the [example settings](../deploy/config.example.toml). If a parameter name has a typo, raycat suggests the correct one.
+Settings are stored in one file: `/etc/raycat/config.toml` on a server or `raycat/config.toml` in the Docker example. Every parameter is explained in the [example settings](../deploy/config.example.toml). If a parameter name has a typo, raycat suggests the correct one. The schema and raycat check that `app` and `platform` are compatible: `happ` supports `windows` and `android`, `incy` supports `android` and `desktop`.
 
 > [!TIP]
 > After changing the file, run `sudo raycat reload`. Parameters that can be applied without a restart take effect immediately; for the rest, raycat reports that a restart is required.
@@ -230,7 +230,7 @@ listen = "127.0.0.1:7892"
 node = "main/NL-1"               # one node: "subscription/node name"
 ```
 
-`listen` accepts loopback addresses only, exit ports do not repeat and do not conflict with `mode.listen`. `subscription` and `node` are mutually exclusive. `sources` networks must not overlap. Without `sources` the exit is still available as a loopback proxy. If the exit has no available nodes, its traffic uses the normal automatic selection.
+`listen` accepts loopback addresses only, exit ports do not repeat and do not conflict with `mode.listen`; in `gateway` mode ports `1023` (interception rules lock) and `12345` (transparent interception) cannot be used. `subscription` and `node` are mutually exclusive, and there are at most 32 exits. `sources` accepts IPv4 subnets only (up to 32 per exit), and they must not overlap. Without `sources` the exit is still available as a loopback proxy. If the exit has no available nodes, its traffic uses the normal automatic selection.
 
 </details>
 
@@ -298,7 +298,7 @@ sudo raycat netfilter cleanup
 
 `netfilter cleanup` is idempotent and needs neither xray nor subscriptions: the nftables table name, the interception mark and the routing table are fixed, and `/etc/raycat/config.toml` is read only for validation (if the file cannot be read, it prints a warning and uses the defaults).
 
-**A second instance does not start.** Only one process owns the interception rules in a given network namespace: the daemon holds the privileged TCP port 1023 on `127.0.0.1` for its whole lifetime (it needs `CAP_NET_BIND_SERVICE`). The kernel atomically gives the port to one owner and releases it when the process exits, so a crash never leaves a stuck lock; an unprivileged user in the same netns cannot take the port (unless `net.ipv4.ip_unprivileged_port_start` is lower than 1024 — it is 1024 by default on a host and in the Docker example with `sysctls`). There is no lock file, and the scope is one netns. In Docker each container has its own netns, so the locks are independent; a netns is shared only with `network_mode: host`, `network_mode: service:<service>` or `network_mode: container:<container>` (for example, `service:raycat`). Stop the extra instance in the same netns: `sudo systemctl stop raycat` or `docker stop …`.
+**A second instance does not start.** Only one process owns the interception rules in a given network namespace: the daemon holds the privileged TCP port 1023 on `127.0.0.1` for its whole lifetime (it needs `CAP_NET_BIND_SERVICE`). The kernel atomically gives the port to one owner and releases it when the process exits, so a crash never leaves a stuck lock; an unprivileged user in the same netns cannot take the port (unless `net.ipv4.ip_unprivileged_port_start` is lower than 1024 — it is 1024 by default on a host and in the Docker example with `sysctls`). There is no lock file, and the scope is one netns. In Docker each container has its own netns, so the locks are independent; a netns is shared only with `network_mode: host`, `network_mode: service:<service>` or `network_mode: container:<container>` (for example, `service:raycat`). Stop the extra instance in the same netns: `sudo systemctl stop raycat` or `docker stop …`. Therefore, in `gateway` mode port `1023` cannot be used in `[[exit]].listen`.
 
 **The gateway does not start in Docker.** It requires `cap_add: [NET_ADMIN, NET_BIND_SERVICE]` and `dns: [1.1.1.1]`, as in the example.
 

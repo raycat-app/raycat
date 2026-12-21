@@ -123,16 +123,8 @@ impl Flags {
                 "desktop" => PlatformChoice::Desktop,
                 _ => PlatformChoice::Windows,
             });
-        if let (Some(app), Some(platform)) = (app, platform)
-            && !platform_allowed(app, platform)
-        {
-            bail!(
-                "{}",
-                match app {
-                    AppChoice::Incy => "для incy доступны платформы android и desktop",
-                    AppChoice::Happ => "для happ доступны платформы windows и android",
-                }
-            );
+        if let (Some(app), Some(platform)) = (app, platform) {
+            ensure_platform(app, platform)?;
         }
         let mode = combine_mode(
             sub.get_one::<String>("mode").map(String::as_str),
@@ -182,6 +174,19 @@ fn platform_allowed(app: AppChoice, platform: PlatformChoice) -> bool {
             AppChoice::Incy,
             PlatformChoice::Android | PlatformChoice::Desktop
         )
+    )
+}
+
+fn ensure_platform(app: AppChoice, platform: PlatformChoice) -> Result<()> {
+    if platform_allowed(app, platform) {
+        return Ok(());
+    }
+    bail!(
+        "{}",
+        match app {
+            AppChoice::Incy => "для incy доступны платформы android и desktop",
+            AppChoice::Happ => "для happ доступны платформы windows и android",
+        }
     )
 }
 
@@ -330,6 +335,7 @@ fn from_flags(flags: &Flags, link: Option<String>) -> Result<Answers> {
         AppChoice::Incy => flags.platform.unwrap_or(PlatformChoice::Android),
         AppChoice::Happ => flags.platform.unwrap_or(PlatformChoice::Windows),
     };
+    ensure_platform(app, platform)?;
     Ok(Answers {
         url,
         app,
@@ -360,7 +366,10 @@ fn ask_all<R: BufRead, W: Write>(
         },
     };
     let platform = match (app, flags.platform) {
-        (_, Some(platform)) => platform,
+        (_, Some(platform)) => {
+            ensure_platform(app, platform)?;
+            platform
+        }
         (AppChoice::Happ, None) => {
             match dialog.choose("Платформа:", &HAPP_PLATFORM_OPTIONS, 0, Some(PLATFORM_HINT))?
             {
@@ -822,6 +831,7 @@ mod tests {
             (AppChoice::Happ, PlatformChoice::Windows),
             (AppChoice::Happ, PlatformChoice::Android),
             (AppChoice::Incy, PlatformChoice::Android),
+            (AppChoice::Incy, PlatformChoice::Desktop),
         ];
         for (app, platform) in pairs {
             for mode in [
@@ -982,6 +992,90 @@ mod tests {
         let sub = matches(&["init", "--app", "incy", "--platform", "desktop"]);
         let flags = Flags::from_matches(&sub).unwrap();
         assert_eq!(flags.platform, Some(PlatformChoice::Desktop));
+    }
+
+    #[test]
+    fn a_lone_platform_is_checked_after_the_default_app() {
+        let sub = matches(&["init", "--platform", "desktop"]);
+        let flags = Flags::from_matches(&sub).unwrap();
+        let error = from_flags(&flags, Some(URL.to_owned()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("для happ доступны платформы windows и android"),
+            "{error}"
+        );
+
+        let sub = matches(&["init", "--platform", "windows"]);
+        let flags = Flags::from_matches(&sub).unwrap();
+        let answers = from_flags(&flags, Some(URL.to_owned())).unwrap();
+        assert_eq!(answers.platform, PlatformChoice::Windows);
+    }
+
+    #[test]
+    fn without_a_terminal_the_platform_must_match_the_app() {
+        for (app, platform, message) in [
+            (
+                AppChoice::Incy,
+                PlatformChoice::Windows,
+                "для incy доступны платформы android и desktop",
+            ),
+            (
+                AppChoice::Happ,
+                PlatformChoice::Desktop,
+                "для happ доступны платформы windows и android",
+            ),
+        ] {
+            let flags = Flags {
+                app: Some(app),
+                platform: Some(platform),
+                ..Flags::default()
+            };
+            let error = from_flags(&flags, Some(URL.to_owned()))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn ask_all_checks_the_platform_against_the_chosen_app() {
+        let flags = Flags {
+            platform: Some(PlatformChoice::Desktop),
+            ..Flags::default()
+        };
+        let mut dialog = scripted("1\n");
+        let error = ask_all(&mut dialog, &flags, Some(URL.to_owned()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("для happ доступны платформы windows и android"),
+            "{error}"
+        );
+        let text = output(dialog);
+        assert!(!text.contains("Режим:"), "{text}");
+
+        let mut dialog = scripted("2\n1\n");
+        let answers = ask_all(&mut dialog, &flags, Some(URL.to_owned())).unwrap();
+        assert_eq!(
+            answers,
+            self::answers(AppChoice::Incy, PlatformChoice::Desktop, ModeChoice::Proxy)
+        );
+
+        let flags = Flags {
+            app: Some(AppChoice::Incy),
+            platform: Some(PlatformChoice::Windows),
+            ..Flags::default()
+        };
+        let mut dialog = scripted("");
+        let error = ask_all(&mut dialog, &flags, Some(URL.to_owned()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("для incy доступны платформы android и desktop"),
+            "{error}"
+        );
+        assert!(!output(dialog).contains("Режим:"));
     }
 
     #[test]

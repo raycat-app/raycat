@@ -55,7 +55,7 @@ for client in "${clients[@]}"; do
     echo "$key: новой версии нет (в образцах ${current:-нет}, последняя стабильная ${latest:-нет})"
     continue
   fi
-  if ! [[ "$target" =~ ^[0-9A-Za-z._-]+$ ]]; then
+  if ! [[ "$target" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
     echo "::warning::$key: необычный тег релиза, пропуск"
     continue
   fi
