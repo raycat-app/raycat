@@ -1,7 +1,7 @@
 //! Безопасное открытие файлов настроек и секретов от root: без перехода по
 //! символическим ссылкам, с проверкой прав каталогов и владельца/physical mode.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Debug)]
 pub(crate) enum OpenError {
     Io(io::Error),
     Insecure(String),
@@ -104,6 +105,106 @@ fn open_root(path: &Path) -> Result<(File, Metadata), OpenError> {
     )))
 }
 
+/// Каталог, в котором root-запись создаёт временный файл, и имя заменяемого файла.
+/// Все операции с файлом идут относительно дескриптора каталога, а не по пути.
+pub(crate) struct RootParent {
+    pub(crate) dir: File,
+    pub(crate) name: OsString,
+    pub(crate) display: PathBuf,
+}
+
+/// Открывает родительский каталог для записи от root: без перехода по символическим
+/// ссылкам в любом компоненте пути и без записи в каталоги, доступные группе или всем.
+pub(crate) fn open_parent_root(path: &Path) -> Result<RootParent, OpenError> {
+    let base = if path.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    };
+    let mut dir = open_dir(base)?;
+    check_dir_mode(base, &dir.metadata().map_err(OpenError::Io)?)?;
+    let mut display = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    let components: Vec<Component<'_>> = path
+        .components()
+        .filter(|component| !matches!(component, Component::RootDir | Component::CurDir))
+        .collect();
+    let Some((last, parents)) = components.split_last() else {
+        return Err(OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} не является обычным файлом", path.display()),
+        )));
+    };
+    for component in parents {
+        match component {
+            Component::Normal(name) => {
+                display.push(name);
+                if is_symlink(&dir, name).map_err(OpenError::Io)? {
+                    return Err(OpenError::Insecure(symlink_message(&display)));
+                }
+                let next = open_dir_at(&dir, name, &display)?;
+                check_dir_mode(&display, &next.metadata().map_err(OpenError::Io)?)?;
+                dir = next;
+            }
+            Component::ParentDir => {
+                display.push("..");
+                let next = open_dir_at(&dir, OsStr::new(".."), &display)?;
+                check_dir_mode(&display, &next.metadata().map_err(OpenError::Io)?)?;
+                dir = next;
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::Prefix(_) => {
+                return Err(OpenError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "путь с префиксом не поддерживается",
+                )));
+            }
+        }
+    }
+    let Component::Normal(name) = last else {
+        return Err(OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} не является обычным файлом", path.display()),
+        )));
+    };
+    display.push(name);
+    Ok(RootParent {
+        dir,
+        name: name.to_os_string(),
+        display,
+    })
+}
+
+/// Метаданные заменяемого файла без перехода по конечной символической ссылке.
+/// Ссылка и не-файл отклоняются: root-демон пишет только в обычный файл.
+pub(crate) fn target_metadata(
+    dir: &File,
+    name: &OsStr,
+    display: &Path,
+) -> Result<Metadata, OpenError> {
+    let file = openat(dir, name, libc::O_PATH).map_err(|error| {
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            OpenError::Insecure(symlink_message(display))
+        } else {
+            OpenError::Io(error)
+        }
+    })?;
+    let meta = file.metadata().map_err(OpenError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(OpenError::Insecure(symlink_message(display)));
+    }
+    if !meta.is_file() {
+        return Err(OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} не является обычным файлом", display.display()),
+        )));
+    }
+    Ok(meta)
+}
+
 fn symlink_message(path: &Path) -> String {
     format!(
         "путь {} содержит символическую ссылку; root-демон по ссылкам не ходит",
@@ -117,7 +218,7 @@ fn check_dir_mode(path: &Path, metadata: &Metadata) -> Result<(), OpenError> {
     // поэтому /tmp не мешает чтению root-конфига в тестах и контейнерах.
     if mode & 0o022 != 0 && mode & 0o1000 == 0 {
         return Err(OpenError::Insecure(format!(
-            "каталог {} доступен на запись группе или всем (права {:03o}); root-демон не читает файлы из такого каталога",
+            "каталог {} доступен на запись группе или всем (права {:03o}); root-демон не читает и не пишет файлы из такого каталога",
             path.display(),
             mode & 0o7777
         )));
@@ -182,6 +283,45 @@ fn openat(dir: &File, name: &OsStr, flags: i32) -> io::Result<File> {
     }
     // SAFETY: fd только что успешно открыт.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Создаёт новый приватный файл в каталоге по его дескриптору: `O_EXCL` не даёт
+/// открыть существующий файл или ссылку, `O_NOFOLLOW` — уйти по ссылке, `0600` сразу
+/// закрывает чтение группе и остальным.
+#[allow(unsafe_code)]
+pub(crate) fn create_private_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "имя содержит NUL"))?;
+    let mode: libc::mode_t = 0o600;
+    // SAFETY: dir — живой дескриптор каталога, name — валидная C-строка; mode передаётся
+    // для O_CREAT.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd только что успешно открыт и принадлежит нам.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Удаляет элемент каталога по дескриптору, не переходя по символической ссылке.
+#[allow(unsafe_code)]
+pub(crate) fn unlink_at(dir: &File, name: &OsStr) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "имя содержит NUL"))?;
+    // SAFETY: dir — живой дескриптор каталога, name — валидная C-строка; flags = 0.
+    let result = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn open_dir_at(dir: &File, name: &OsStr, display: &Path) -> Result<File, OpenError> {
@@ -260,6 +400,79 @@ mod tests {
         ));
         // Пользовательский режим не ужесточаем: симлинк для себя разрешён.
         assert!(open_checked(&link, false).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_parent_traversal_rejects_links_bad_dirs_and_non_files() {
+        let dir = scratch("parent-write");
+        let file = dir.join("config.toml");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let parent = open_parent_root(&file).unwrap();
+        assert_eq!(parent.name, "config.toml");
+        let meta = target_metadata(&parent.dir, &parent.name, &parent.display).unwrap();
+        assert!(meta.is_file());
+        assert!(matches!(
+            target_metadata(&parent.dir, OsStr::new("missing"), &parent.display),
+            Err(OpenError::Io(_))
+        ));
+
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let via_parent = dir.join("sub").join("..").join("config.toml");
+        let parent = open_parent_root(&via_parent).unwrap();
+        assert_eq!(parent.name, "config.toml");
+        assert!(target_metadata(&parent.dir, &parent.name, &parent.display).is_ok());
+
+        let target = dir.join("target");
+        fs::write(&target, "x").unwrap();
+        let link = dir.join("link");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            open_parent_root(&dir.join("link").join("x")),
+            Err(OpenError::Insecure(_))
+        ));
+        let parent = open_parent_root(&file).unwrap();
+        assert!(matches!(
+            target_metadata(&parent.dir, OsStr::new("link"), &parent.display),
+            Err(OpenError::Insecure(_))
+        ));
+
+        let nested = dir.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let parent = open_parent_root(&nested).unwrap();
+        assert!(matches!(
+            target_metadata(&parent.dir, &parent.name, &parent.display),
+            Err(OpenError::Io(_))
+        ));
+        assert!(open_parent_root(Path::new("/")).is_err());
+
+        let open = dir.join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            open_parent_root(&open.join("config.toml")),
+            Err(OpenError::Insecure(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_files_are_created_and_removed_by_dir_fd() {
+        let dir = scratch("create");
+        let dir_file = File::open(&dir).unwrap();
+        let name = OsStr::new("new");
+        let file = create_private_at(&dir_file, name).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        drop(file);
+        assert_eq!(
+            create_private_at(&dir_file, name).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        unlink_at(&dir_file, name).unwrap();
+        assert!(!dir.join("new").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

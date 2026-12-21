@@ -1518,6 +1518,46 @@ fn exit_errors_name_the_field() {
 }
 
 #[test]
+fn exit_gateway_rejects_lock_port_and_ipv6_sources() {
+    let lock_port = problems(&format!(
+        "{OK_SUB}\n[mode]\ntype = \"gateway\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:1023\"\nsubscription = \"основная\"\n"
+    ));
+    assert!(has(&lock_port, "exit[0].listen"), "{lock_port:?}");
+    assert!(
+        lock_port
+            .iter()
+            .any(|line| line.contains("1023") && line.contains("блокировк")),
+        "{lock_port:?}"
+    );
+
+    let proxy_lock_port = parse(&format!(
+        "{OK_SUB}\n[mode]\ntype = \"proxy\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:1023\"\nsubscription = \"основная\"\n"
+    ));
+    assert_eq!(proxy_lock_port.exits.len(), 1);
+
+    let ipv6 = problems(&format!(
+        "{OK_SUB}\n[mode]\ntype = \"gateway\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"2001:db8::/32\"]\nsubscription = \"основная\"\n"
+    ));
+    assert!(has(&ipv6, "exit[0].sources[0]"), "{ipv6:?}");
+    assert!(
+        ipv6.iter()
+            .any(|line| line.contains("IPv4") && line.contains("IPv6")),
+        "{ipv6:?}"
+    );
+
+    let proxy_ipv6 = parse(&format!(
+        "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"2001:db8::/32\"]\nsubscription = \"основная\"\n"
+    ));
+    assert_eq!(proxy_ipv6.exits.len(), 1);
+    assert_eq!(proxy_ipv6.warnings.len(), 1);
+    assert!(
+        proxy_ipv6.warnings[0].contains("exit[0].sources действует только в режиме gateway"),
+        "{:?}",
+        proxy_ipv6.warnings
+    );
+}
+
+#[test]
 fn effective_settings_show_exits() {
     let text = format!(
         "{OK_SUB}\n[[exit]]\nname = \"media\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nnode = \"основная/NL-1\"\n"

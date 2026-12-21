@@ -18,9 +18,9 @@ use anyhow::{Context, Result, bail};
 /// `net.ipv4.ip_unprivileged_port_start` не опущен ниже него (по умолчанию 1024).
 /// Для привязки нужен `CAP_NET_BIND_SERVICE`; он уже есть у службы systemd и у
 /// обычного root-контейнера Docker.
-pub(crate) const LOCK_PORT: u16 = 1023;
+pub const NETFILTER_LOCK_PORT: u16 = 1023;
 
-const _: () = assert!(LOCK_PORT < 1024);
+const _: () = assert!(NETFILTER_LOCK_PORT < 1024);
 
 /// Блокировка владения правилами перехвата в одном сетевом пространстве имён.
 #[derive(Debug)]
@@ -32,7 +32,7 @@ pub struct NetfilterLock {
 impl NetfilterLock {
     /// Занимает блокировку netns, не дожидаясь: чужая блокировка — ошибка.
     pub fn acquire() -> Result<Self> {
-        Self::acquire_port(LOCK_PORT)
+        Self::acquire_port(NETFILTER_LOCK_PORT)
     }
 
     fn acquire_port(port: u16) -> Result<Self> {
@@ -65,6 +65,11 @@ mod tests {
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("свободный порт для теста");
         listener.local_addr().expect("адрес").port()
+    }
+
+    #[test]
+    fn the_lock_port_is_the_reserved_privileged_port() {
+        assert_eq!(NETFILTER_LOCK_PORT, 1023);
     }
 
     #[test]
