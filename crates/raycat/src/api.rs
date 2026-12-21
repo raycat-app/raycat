@@ -28,7 +28,7 @@ use raycat_proto::{
     SettingsView, SpeedtestProgress, SpeedtestRequest, SpeedtestResult, Status, SubscriptionAdd,
     SubscriptionEdit, SubscriptionRef, UpdateRequest, Updates,
 };
-use raycat_select::PinTarget;
+use raycat_select::{PinTarget, SpeedSample};
 use raycat_xray_api::{OutboundTraffic, XrayApi};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -70,9 +70,11 @@ pub(crate) enum Command {
         request: SpeedtestRequest,
         reply: oneshot::Sender<Result<SpeedtestResult, Refusal>>,
     },
-    /// Снимает закрепление теста и возвращает `pin`; `ack` получает ответ, когда это сделано.
+    /// Снимает закрепление теста, возвращает `pin` и сохраняет удачный замер;
+    /// `ack` получает ответ, когда это сделано.
     SpeedtestRestore {
         pin: Option<PinTarget>,
+        measured: Option<SpeedSample>,
         ack: oneshot::Sender<()>,
     },
     /// Перечитать файл настроек (`POST /v1/reload`).
@@ -773,6 +775,8 @@ mod tests {
                 tag: "node-001-main".to_owned(),
                 status: NodeStatus::Alive,
                 latency_ms: Some(31),
+                speed_bps: Some(95_300_000),
+                speed_at: Some(1_790_000_000),
                 failures: 0,
                 alive_for_secs: Some(60),
                 last_error: None,

@@ -1220,6 +1220,8 @@ mod tests {
             tag: "node-001".to_owned(),
             status,
             latency_ms: (status == NodeStatus::Alive).then_some(31),
+            speed_bps: None,
+            speed_at: None,
             failures: 0,
             alive_for_secs: None,
             last_error: None,
@@ -2063,6 +2065,13 @@ mod tests {
                 setting_item("selection", "check_interval", text("30s"), "по умолчанию"),
                 setting_item("selection", "switch_gain", text("150ms"), "по умолчанию"),
                 setting_item("selection", "return_delay", text("5m"), "по умолчанию"),
+                setting_item(
+                    "selection",
+                    "prefer_speed",
+                    SettingValue::Bool(true),
+                    "по умолчанию",
+                ),
+                setting_item("selection", "speed_ttl", text("6h"), "по умолчанию"),
                 setting_item("selection", "failures", SettingValue::Number(3), "из файла"),
                 setting_item(
                     "xray",
@@ -2368,6 +2377,30 @@ mod tests {
         }
         assert!(has_line(&lines, "31 мс"), "{lines:?}");
         assert!(has_line(&lines, "×"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_node_details_show_the_last_speed_measurement_and_its_age() {
+        let mut nodes = sample_nodes();
+        nodes[0].speed_bps = Some(95_300_000);
+        nodes[0].speed_at = Some(NOW - 120);
+        let mut app = app_with(sample_status(), nodes);
+        on_nodes(&mut app);
+        press(&mut app, KeyCode::Enter);
+        let lines = screen(&mut app, 100, 30);
+        assert!(has_line(&lines, "Замер скорости"), "{lines:?}");
+        let text = lines.join("\n");
+        assert!(text.contains("95.3 Мбит/с"), "{text}");
+        assert!(text.contains("назад"), "{text}");
+
+        let mut nodes = sample_nodes();
+        nodes[0].speed_bps = None;
+        nodes[0].speed_at = None;
+        let mut app = app_with(sample_status(), nodes);
+        on_nodes(&mut app);
+        press(&mut app, KeyCode::Enter);
+        let lines = screen(&mut app, 100, 30);
+        assert!(!has_line(&lines, "Замер скорости"), "{lines:?}");
     }
 
     #[test]

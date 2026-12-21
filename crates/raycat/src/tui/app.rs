@@ -404,6 +404,8 @@ pub(super) enum Setting {
     Failures,
     SwitchGain,
     ReturnDelay,
+    PreferSpeed,
+    SpeedTtl,
     Xhttp,
     LogLevel,
     /// Открывает редактор своих правил маршрутизации.
@@ -415,13 +417,15 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::RuDirect,
         Self::KillSwitch,
         Self::CheckInterval,
         Self::Failures,
         Self::SwitchGain,
         Self::ReturnDelay,
+        Self::PreferSpeed,
+        Self::SpeedTtl,
         Self::Xhttp,
         Self::LogLevel,
         Self::Rules,
@@ -437,6 +441,8 @@ impl Setting {
             Self::Failures => "Сбоев до переключения",
             Self::SwitchGain => "Порог переключения",
             Self::ReturnDelay => "Возврат на приоритетный",
+            Self::PreferSpeed => "Скорость при выборе",
+            Self::SpeedTtl => "Срок замера скорости",
             Self::Xhttp => "Соединения XHTTP",
             Self::LogLevel => "Уровень журнала",
             Self::Rules => "Правила маршрутизации",
@@ -454,6 +460,8 @@ impl Setting {
             Self::Failures => "проверок подряд без ответа до недоступности",
             Self::SwitchGain => "на сколько узел должен быть быстрее, например 150ms",
             Self::ReturnDelay => "через сколько вернуться на приоритетный узел",
+            Self::PreferSpeed => "учитывать свежие замеры скорости при выборе и переключении узла",
+            Self::SpeedTtl => "сколько времени замер скорости считается свежим, от 1m до 7d",
             Self::Xhttp => "параллельные соединения для узлов XHTTP, от 1 до 16",
             Self::LogLevel => "что писать в журнал демона: error, warn, info или debug",
             Self::Rules => {
@@ -468,11 +476,12 @@ impl Setting {
     pub(super) fn default_text(self) -> &'static str {
         match self {
             Self::RuDirect => "выкл",
-            Self::KillSwitch => "вкл",
+            Self::KillSwitch | Self::PreferSpeed => "вкл",
             Self::CheckInterval => "30s",
             Self::Failures => "3",
             Self::SwitchGain => "150ms",
             Self::ReturnDelay => "5m",
+            Self::SpeedTtl => "6h",
             Self::Xhttp => "как у провайдера",
             Self::LogLevel => "info",
             Self::Rules => "нет",
@@ -498,6 +507,8 @@ impl Setting {
             Self::Failures => Some(("selection", "failures")),
             Self::SwitchGain => Some(("selection", "switch_gain")),
             Self::ReturnDelay => Some(("selection", "return_delay")),
+            Self::PreferSpeed => Some(("selection", "prefer_speed")),
+            Self::SpeedTtl => Some(("selection", "speed_ttl")),
             Self::Xhttp => Some(("xray", "xhttp_connections")),
             Self::LogLevel => Some(("log", "level")),
             Self::Rules | Self::Names | Self::Colors => None,
@@ -3696,6 +3707,8 @@ mod tests {
             tag: "node-001".to_owned(),
             status,
             latency_ms: (status == NodeStatus::Alive).then_some(30),
+            speed_bps: None,
+            speed_at: None,
             failures: 0,
             alive_for_secs: None,
             last_error: None,
@@ -4829,6 +4842,13 @@ mod tests {
             item_of("selection", "switch_gain", text("150ms"), "по умолчанию"),
             item_of("selection", "return_delay", text("5m"), "по умолчанию"),
             item_of(
+                "selection",
+                "prefer_speed",
+                SettingValue::Bool(true),
+                "по умолчанию",
+            ),
+            item_of("selection", "speed_ttl", text("6h"), "по умолчанию"),
+            item_of(
                 "xray",
                 "xhttp_connections",
                 text(XHTTP_PROVIDER),
@@ -5277,6 +5297,17 @@ mod tests {
             (
                 Setting::ReturnDelay,
                 format_duration(config.selection.return_delay),
+            ),
+            (
+                Setting::PreferSpeed,
+                value_text(
+                    &SettingValue::Bool(config.selection.prefer_speed),
+                    Setting::PreferSpeed,
+                ),
+            ),
+            (
+                Setting::SpeedTtl,
+                format_duration(config.selection.speed_ttl),
             ),
             (Setting::Xhttp, value_text(&xhttp, Setting::Xhttp)),
             (Setting::LogLevel, level.to_owned()),

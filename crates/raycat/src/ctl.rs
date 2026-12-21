@@ -355,12 +355,36 @@ fn not_updated(failed: usize, total: usize) -> String {
 
 /// `raycat speedtest`: тест скорости через VPN. Демон ведёт замеры, клиент ждёт результата
 /// и показывает ход, если вывод идёт в терминал.
+#[derive(Serialize)]
+struct SpeedtestAll {
+    results: Vec<SpeedtestAllEntry>,
+}
+
+#[derive(Serialize)]
+struct SpeedtestAllEntry {
+    node: String,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<SpeedtestResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 async fn speedtest_command(
     client: &Client,
     term: Term,
     json: bool,
     sub: &ArgMatches,
 ) -> Result<()> {
+    let size = sub
+        .get_one::<u64>("size")
+        .copied()
+        .unwrap_or(speedtest::DEFAULT_SIZE);
+    let streams = sub.get_one::<u8>("streams").copied();
+    let url = sub.get_one::<String>("url").cloned();
+    if sub.get_flag("all") {
+        return speedtest_all(client, term, json, size, streams, url).await;
+    }
     let node = match sub.get_one::<String>("node") {
         Some(query) => {
             let nodes = client.nodes().await?;
@@ -378,12 +402,9 @@ async fn speedtest_command(
     };
     let request = SpeedtestRequest {
         node,
-        size: sub
-            .get_one::<u64>("size")
-            .copied()
-            .unwrap_or(speedtest::DEFAULT_SIZE),
-        streams: sub.get_one::<u8>("streams").copied(),
-        url: sub.get_one::<String>("url").cloned(),
+        size,
+        streams,
+        url,
     };
     let show_progress = !json && io::stderr().is_terminal();
     let result = await_speedtest(client, &request, show_progress).await?;
@@ -391,6 +412,97 @@ async fn speedtest_command(
         out(&to_json(&result)?);
     } else {
         out(&render::speedtest(term, &result));
+    }
+    Ok(())
+}
+
+/// Живые узлы для `speedtest --all` в порядке списка узлов.
+fn alive_targets(nodes: &[Node]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|node| node.status == NodeStatus::Alive && !node.excluded)
+        .map(|node| node.id.clone())
+        .collect()
+}
+
+/// `raycat speedtest --all`: последовательный замер живых узлов. Один сбой не
+/// останавливает остальные; в конце команда возвращает ошибку, если были сбои.
+async fn speedtest_all(
+    client: &Client,
+    term: Term,
+    json: bool,
+    size: u64,
+    streams: Option<u8>,
+    url: Option<String>,
+) -> Result<()> {
+    let nodes = client.nodes().await?;
+    let targets = alive_targets(&nodes.nodes);
+    if targets.is_empty() {
+        bail!("живых узлов нет: обновите подписки и дождитесь проверки (raycat nodes)");
+    }
+    let show_progress = !json && io::stderr().is_terminal();
+    let total = targets.len();
+    let mut entries = Vec::with_capacity(total);
+    let mut failed = 0_usize;
+    let mut first_error = None;
+    for (index, id) in targets.into_iter().enumerate() {
+        if show_progress {
+            let _ = write!(
+                io::stderr(),
+                "\r\x1b[2KТест скорости {}/{}: «{}»…",
+                index + 1,
+                total,
+                sanitize(&id)
+            );
+            let _ = io::stderr().flush();
+        }
+        let request = SpeedtestRequest {
+            node: Some(id.clone()),
+            size,
+            streams,
+            url: url.clone(),
+        };
+        match await_speedtest(client, &request, show_progress).await {
+            Ok(result) => {
+                if json {
+                    entries.push(SpeedtestAllEntry {
+                        node: id,
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    });
+                } else {
+                    if index > 0 {
+                        out("");
+                    }
+                    out(&render::speedtest(term, &result));
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                let message = sanitize(&error.to_string());
+                if first_error.is_none() {
+                    first_error = Some(format!("{}: {message}", sanitize(&id)));
+                }
+                if json {
+                    entries.push(SpeedtestAllEntry {
+                        node: id,
+                        ok: false,
+                        result: None,
+                        error: Some(message),
+                    });
+                } else if show_progress {
+                    let _ = writeln!(io::stderr(), "\r\x1b[2K{}: {message}", sanitize(&id));
+                }
+            }
+        }
+    }
+    if json {
+        out(&to_json(&SpeedtestAll { results: entries })?);
+    }
+    if failed > 0 {
+        let reason = first_error.unwrap_or_default();
+        bail!("не удалось измерить {failed} из {total} узлов ({reason})");
     }
     Ok(())
 }
@@ -456,6 +568,8 @@ mod tests {
             tag: "node-001".to_owned(),
             status: NodeStatus::Alive,
             latency_ms: Some(10),
+            speed_bps: None,
+            speed_at: None,
             failures: 0,
             alive_for_secs: None,
             last_error: None,
@@ -591,6 +705,38 @@ mod tests {
     fn the_query_cannot_inject_terminal_codes_into_the_error() {
         let error = resolve(&sample(), "\x1b[2J").unwrap_err();
         assert!(!error.to_string().contains('\x1b'));
+    }
+
+    #[test]
+    fn speedtest_all_takes_only_alive_nodes_in_list_order() {
+        let mut nodes = sample();
+        nodes[0].speed_bps = Some(95_000_000);
+        let dead = Node {
+            status: NodeStatus::Dead,
+            ..node("main", "DEAD")
+        };
+        let unknown = Node {
+            status: NodeStatus::Unknown,
+            ..node("main", "UNKNOWN")
+        };
+        let excluded = Node {
+            excluded: true,
+            ..node("main", "EXCLUDED")
+        };
+        nodes.push(dead);
+        nodes.push(unknown);
+        nodes.push(excluded);
+        assert_eq!(
+            alive_targets(&nodes),
+            [
+                "main/NL-1",
+                "main/NL-10",
+                "main/Германия 1",
+                "backup/NL-1",
+                "backup/Финляндия"
+            ]
+        );
+        assert_eq!(alive_targets(&[]), Vec::<String>::new());
     }
 
     #[test]

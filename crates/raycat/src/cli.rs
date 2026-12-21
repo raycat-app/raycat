@@ -141,13 +141,21 @@ fn speedtest_command() -> Command {
         "raycat speedtest [ПАРАМЕТРЫ] [УЗЕЛ]",
     )
     .after_help(
-        "Примеры:\n  raycat speedtest\n  raycat speedtest Финляндия --streams 8\n  raycat speedtest --size 100MB --json",
+        "Примеры:\n  raycat speedtest\n  raycat speedtest Финляндия --streams 8\n  raycat speedtest --all\n  raycat speedtest --size 100MB --json",
     )
     .arg(
         Arg::new("node")
             .value_name("УЗЕЛ")
             .help("Узел, как в raycat use: на время теста закрепляется; без него тест идёт через текущий")
             .help_heading(ARGUMENTS),
+    )
+    .arg(
+        Arg::new("all")
+            .long("all")
+            .action(ArgAction::SetTrue)
+            .conflicts_with("node")
+            .help("Замерить скорость всех живых узлов по очереди и сохранить результаты для выбора")
+            .help_heading(OPTIONS),
     )
     .arg(
         Arg::new("size")
@@ -713,11 +721,20 @@ mod tests {
             Some("https://speed.example.com/file.bin")
         );
         assert!(sub.get_flag("json"));
+        assert!(!sub.get_flag("all"));
+
+        let matches = command()
+            .try_get_matches_from(["raycat", "speedtest", "--all", "--json"])
+            .unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        assert!(sub.get_flag("all"));
+        assert!(sub.get_flag("json"));
     }
 
     #[test]
     fn speedtest_refuses_bad_arguments() {
         for args in [
+            vec!["raycat", "speedtest", "--all", "Финляндия"],
             vec!["raycat", "speedtest", "--size", "10"],
             vec!["raycat", "speedtest", "--size", "300MB"],
             vec!["raycat", "speedtest", "--streams", "9"],

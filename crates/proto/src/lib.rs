@@ -126,6 +126,12 @@ pub struct Node {
     pub tag: String,
     pub status: NodeStatus,
     pub latency_ms: Option<u64>,
+    /// Последний замер скорости через узел в битах в секунду; `None` — не измерялся.
+    #[serde(default)]
+    pub speed_bps: Option<u64>,
+    /// Unix-время последнего замера скорости.
+    #[serde(default)]
+    pub speed_at: Option<u64>,
     /// Неудачных проверок подряд.
     pub failures: u32,
     pub alive_for_secs: Option<u64>,

@@ -200,6 +200,15 @@ Rules are checked from top to bottom, and the first match applies. They take pri
 </details>
 
 <details>
+<summary><b>Node selection</b></summary>
+
+<br>
+
+Nodes are chosen by subscription order and `priority` masks, then by fresh speed measurements, then by latency. A measurement is fresh for `selection.speed_ttl` (6 hours by default) and is stored in `speeds.json` in the state directory; `prefer_speed = false` ignores measurements. `sudo raycat speedtest --all` measures every live node one by one. The TUI shows the last measurement in node details, and both settings are available on the Settings tab.
+
+</details>
+
+<details>
 <summary><b>Additional exits</b></summary>
 
 <br>

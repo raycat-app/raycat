@@ -5,10 +5,13 @@
 //! <состояние>/
 //!   machine-id                    идентификатор устройства, если он не задан в настройках
 //!   xray.json                     конфиг работающего xray
+//!   pin.json                      закреплённый вручную узел
+//!   speeds.json                   последние замеры скорости по узлам
 //!   subscriptions/<ключ>/body     последний рабочий ответ подписки
 //!   subscriptions/<ключ>/state.json
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -173,9 +176,68 @@ impl Store {
         .context("не удалось сериализовать закрепление")?;
         self.write_file(PIN_FILE, &json)
     }
+
+    /// Последние замеры скорости по стабильному id узла. Повреждённый файл
+    /// игнорируется: замеры — подсказка для выбора, а не состояние подписки.
+    pub(crate) fn load_speeds(&self) -> BTreeMap<String, StoredSpeed> {
+        let Ok(bytes) = fs::read(self.path(SPEEDS_FILE)) else {
+            return BTreeMap::new();
+        };
+        if let Ok(file) = serde_json::from_slice::<SpeedsFile>(&bytes) {
+            file.nodes
+                .into_iter()
+                .filter(|(id, speed)| !id.is_empty() && speed.valid())
+                .collect()
+        } else {
+            warn!("файл замеров скорости {SPEEDS_FILE} повреждён и игнорируется");
+            BTreeMap::new()
+        }
+    }
+
+    /// Записывает один замер, сохраняя остальные и ограничивая файл самыми свежими.
+    pub(crate) fn save_speed(&self, node: &str, speed: StoredSpeed) -> Result<()> {
+        let mut nodes = self.load_speeds();
+        nodes.insert(node.to_owned(), speed);
+        if nodes.len() > MAX_SPEED_RECORDS {
+            let mut ordered: Vec<(String, StoredSpeed)> = nodes.into_iter().collect();
+            ordered.sort_by(|left, right| {
+                right
+                    .1
+                    .measured_at
+                    .cmp(&left.1.measured_at)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            ordered.truncate(MAX_SPEED_RECORDS);
+            nodes = ordered.into_iter().collect();
+        }
+        let json = serde_json::to_vec_pretty(&SpeedsFile { nodes })
+            .context("не удалось сериализовать замеры скорости")?;
+        self.write_file(SPEEDS_FILE, &json)
+    }
 }
 
 const PIN_FILE: &str = "pin.json";
+const SPEEDS_FILE: &str = "speeds.json";
+const MAX_SPEED_RECORDS: usize = 4_096;
+
+/// Замер скорости узла: биты в секунду и Unix-время замера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredSpeed {
+    pub(crate) bits_per_sec: u64,
+    pub(crate) measured_at: u64,
+}
+
+impl StoredSpeed {
+    fn valid(&self) -> bool {
+        self.bits_per_sec > 0 && self.measured_at > 0
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct SpeedsFile {
+    #[serde(default)]
+    nodes: BTreeMap<String, StoredSpeed>,
+}
 
 /// Что сохранено о закреплении узла.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -656,6 +718,66 @@ mod tests {
         let store = Store::open(temp.path().to_path_buf()).unwrap();
         fs::write(temp.path().join("pin.json"), "{ not json").unwrap();
         assert_eq!(store.load_pin(), StoredPin::Absent);
+    }
+
+    #[test]
+    fn speed_measurements_round_trip_privately_and_ignore_corruption() {
+        let temp = TempDir::new("speeds");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        assert!(store.load_speeds().is_empty());
+        let first = StoredSpeed {
+            bits_per_sec: 95_300_000,
+            measured_at: 1_790_000_000,
+        };
+        store.save_speed("main/NL-1", first.clone()).unwrap();
+        assert_eq!(mode(&temp.path().join("speeds.json")), 0o600);
+        let loaded = store.load_speeds();
+        assert_eq!(loaded.get("main/NL-1"), Some(&first));
+
+        let second = StoredSpeed {
+            bits_per_sec: 12_500_000,
+            measured_at: 1_790_000_100,
+        };
+        store.save_speed("backup/DE-1", second.clone()).unwrap();
+        let loaded = store.load_speeds();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get("main/NL-1"), Some(&first));
+        assert_eq!(loaded.get("backup/DE-1"), Some(&second));
+
+        fs::write(temp.path().join("speeds.json"), "{ not json").unwrap();
+        assert!(store.load_speeds().is_empty());
+    }
+
+    #[test]
+    fn speed_measurements_keep_only_the_newest_records() {
+        let temp = TempDir::new("speeds-limit");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let mut nodes = BTreeMap::new();
+        for index in 0..MAX_SPEED_RECORDS {
+            nodes.insert(
+                format!("main/N{index}"),
+                StoredSpeed {
+                    bits_per_sec: 1_000_000,
+                    measured_at: 1_000 + index as u64,
+                },
+            );
+        }
+        let json = serde_json::to_vec(&SpeedsFile { nodes }).unwrap();
+        fs::write(temp.path().join("speeds.json"), json).unwrap();
+        store
+            .save_speed(
+                "main/new",
+                StoredSpeed {
+                    bits_per_sec: 2_000_000,
+                    measured_at: 9_999,
+                },
+            )
+            .unwrap();
+        let loaded = store.load_speeds();
+        assert_eq!(loaded.len(), MAX_SPEED_RECORDS);
+        assert!(loaded.contains_key("main/new"));
+        assert!(!loaded.contains_key("main/N0"));
+        assert!(loaded.contains_key("main/N1"));
     }
 
     #[test]

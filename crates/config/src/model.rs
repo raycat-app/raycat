@@ -133,6 +133,10 @@ pub struct Selection {
     pub failures: u32,
     pub switch_gain: Duration,
     pub return_delay: Duration,
+    /// Учитывать свежие замеры скорости при выборе и переключении узла.
+    pub prefer_speed: bool,
+    /// Сколько времени замер скорости считается свежим.
+    pub speed_ttl: Duration,
     pub pin: Option<Pin>,
 }
 

@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use raycat_select::{
-    Candidate, Decision, Health, NodeInfo, PinTarget, Reason, Selector, Settings, Snapshot, Status,
-    Warning,
+    Candidate, Decision, Health, NodeInfo, PinTarget, Reason, Selector, Settings, Snapshot,
+    SpeedSample, Status, Warning,
 };
 
 const TAGS: [&str; 4] = ["a1", "a2", "a3", "b1"];
@@ -55,6 +55,8 @@ fn settings() -> Settings {
         failures: 3,
         switch_gain: Duration::from_millis(50),
         return_delay: secs(60),
+        prefer_speed: true,
+        speed_ttl: secs(6 * 3_600),
         pin: None,
     }
 }
@@ -908,4 +910,102 @@ fn reason_serializes_with_a_kind_tag() {
     let value = serde_json::to_value(&reason).expect("сериализация");
     assert_eq!(value["kind"], "current_dead");
     assert_eq!(value["failures"], 3);
+}
+
+fn speed(id: &str, mbps: u64, at: u64) -> SpeedSample {
+    SpeedSample {
+        id: id.to_owned(),
+        bits_per_sec: mbps * 1_000_000,
+        measured_at: secs(at),
+    }
+}
+
+#[test]
+fn a_fresh_speed_measurement_chooses_the_faster_node_within_the_same_priority() {
+    let mut selector = selector();
+    selector.set_speeds([speed("main/NL-1", 20, 100), speed("main/NL-2", 100, 100)]);
+    let decision = step(&mut selector, 100, healthy());
+    assert_eq!(decision.selected.as_deref(), Some("a2"));
+    assert_eq!(
+        decision.reason,
+        Reason::Chosen {
+            node: "NL-2".into()
+        }
+    );
+    let snapshot = selector.snapshot(secs(100));
+    assert_eq!(node(&snapshot, "a1").speed_bps, Some(20_000_000));
+    assert_eq!(node(&snapshot, "a1").speed_at, Some(100));
+    assert_eq!(node(&snapshot, "a2").speed_bps, Some(100_000_000));
+}
+
+#[test]
+fn speed_never_overrides_subscription_or_node_priority() {
+    let mut selector = selector();
+    selector.set_speeds([
+        speed("main/NL-1", 10, 100),
+        speed("main/NL-2", 20, 100),
+        speed("main/NL-3", 500, 100),
+        speed("backup/DE-1", 900, 100),
+    ]);
+    let decision = step(&mut selector, 100, healthy());
+    assert_eq!(decision.selected.as_deref(), Some("a2"));
+}
+
+#[test]
+fn a_stale_speed_measurement_falls_back_to_latency() {
+    let mut selector = Selector::new(
+        Settings {
+            speed_ttl: secs(60),
+            ..settings()
+        },
+        nodes(),
+    );
+    selector.set_speeds([speed("main/NL-1", 20, 100), speed("main/NL-2", 100, 100)]);
+    let decision = step(&mut selector, 161, healthy());
+    assert_eq!(decision.selected.as_deref(), Some("a1"));
+    assert_eq!(
+        decision.reason,
+        Reason::Chosen {
+            node: "NL-1".into()
+        }
+    );
+}
+
+#[test]
+fn prefer_speed_off_ignores_measurements_for_selection() {
+    let mut selector = Selector::new(
+        Settings {
+            prefer_speed: false,
+            ..settings()
+        },
+        nodes(),
+    );
+    selector.set_speeds([speed("main/NL-1", 20, 100), speed("main/NL-2", 100, 100)]);
+    let decision = step(&mut selector, 100, healthy());
+    assert_eq!(decision.selected.as_deref(), Some("a1"));
+}
+
+#[test]
+fn a_fresh_speed_measurement_switches_on_the_next_step_and_explains_it() {
+    let mut selector = selector();
+    assert_eq!(
+        step(&mut selector, 100, healthy()).selected.as_deref(),
+        Some("a1")
+    );
+    selector.set_speeds([speed("main/NL-1", 10, 100), speed("main/NL-2", 100, 100)]);
+    let switched = step(&mut selector, 101, healthy());
+    assert_eq!(switched.selected.as_deref(), Some("a2"));
+    assert!(switched.changed);
+    assert_eq!(
+        switched.reason,
+        Reason::FasterSpeed {
+            from: "NL-1".into(),
+            to: "NL-2".into(),
+            from_bps: 10_000_000,
+            to_bps: 100_000_000,
+        }
+    );
+    // После переключения устаревший замер больше не тянет обратно.
+    let stale = step(&mut selector, 100 + 6 * 3_600 + 1, healthy());
+    assert_eq!(stale.selected.as_deref(), Some("a2"));
 }

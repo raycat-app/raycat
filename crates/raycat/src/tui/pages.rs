@@ -78,6 +78,8 @@ const SECTIONS: [(&str, &[Setting]); 2] = [
             Setting::Failures,
             Setting::SwitchGain,
             Setting::ReturnDelay,
+            Setting::PreferSpeed,
+            Setting::SpeedTtl,
             Setting::Xhttp,
             Setting::LogLevel,
             Setting::Rules,
@@ -1009,6 +1011,10 @@ fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec
         delay_tone(node.latency_ms),
         width,
     ));
+    if let (Some(bps), Some(at)) = (node.speed_bps, node.speed_at) {
+        let text = format!("{} Мбит/с · {}", mbps_text(bps), render::ago(app.now, at));
+        lines.extend(pair("Замер скорости", &text, Tone::Plain, width));
+    }
     lines.extend(pair("Сбои", &node.failures.to_string(), Tone::Plain, width));
     lines.extend(pair("Выбор", choice, Tone::Plain, width));
     lines.extend(pair("Протокол", protocol, Tone::Plain, width));
@@ -1054,6 +1060,12 @@ fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec
         0,
     )]);
     lines
+}
+
+/// Скорость замера в Мбит/с с одним знаком после запятой, без плавающей точки.
+fn mbps_text(bits_per_sec: u64) -> String {
+    let tenths = bits_per_sec.saturating_add(50_000) / 100_000;
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 /// Проверки узла по одной на строку: маркер `●` или `×`, давность и задержка или сбой.
@@ -1873,7 +1885,10 @@ fn list_rows() -> Vec<Row> {
 
 /// Переключатели показываются как `● вкл` и `○ выкл`; остальные значения обычным текстом.
 fn is_switch(setting: Setting) -> bool {
-    matches!(setting, Setting::RuDirect | Setting::KillSwitch)
+    matches!(
+        setting,
+        Setting::RuDirect | Setting::KillSwitch | Setting::PreferSpeed
+    )
 }
 
 /// Значение строки в списке и его тон.

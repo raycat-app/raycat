@@ -298,6 +298,8 @@ fn selection(shown: &mut Shown, selection: &Selection) {
         "return_delay",
         &quoted(&format_duration(selection.return_delay)),
     );
+    shown.line("prefer_speed", &selection.prefer_speed.to_string());
+    shown.line("speed_ttl", &quoted(&format_duration(selection.speed_ttl)));
     optional(
         shown,
         "pin",

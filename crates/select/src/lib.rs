@@ -8,6 +8,8 @@ mod reason;
 mod selector;
 mod state;
 
-pub use model::{Candidate, Decision, Health, NodeInfo, PinTarget, Settings, Snapshot, Status};
+pub use model::{
+    Candidate, Decision, Health, NodeInfo, PinTarget, Settings, Snapshot, SpeedSample, Status,
+};
 pub use reason::{Reason, Warning};
 pub use selector::Selector;
