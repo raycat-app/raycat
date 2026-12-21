@@ -12,12 +12,13 @@ use crate::envvars;
 use crate::error::{Error, Problems};
 use crate::link::{self, Scheme};
 use crate::model::{
-    Action, App, Config, Device, Dns, DomainMatch, Lan, LogLevel, Logging, Mode, Pin, Platform,
-    ProxyAuth, Routing, Rule, Secret, Selection, Subscription, TcpCongestion, Xray,
+    Action, App, Config, Device, Dns, DomainMatch, Exit, ExitTarget, Lan, LogLevel, Logging, Mode,
+    Pin, Platform, ProxyAuth, Routing, Rule, Secret, Selection, Subscription, TcpCongestion, Xray,
 };
 use crate::pattern::Pattern;
 use crate::raw::{
-    Raw, RawDevice, RawDns, RawLog, RawRouting, RawRule, RawSelection, RawSubscription, RawXray,
+    Raw, RawDevice, RawDns, RawExit, RawLog, RawRouting, RawRule, RawSelection, RawSubscription,
+    RawXray,
 };
 use crate::secure::{self, OpenError};
 use crate::suggest;
@@ -36,6 +37,8 @@ const MAX_CREDENTIAL_CHARS: usize = 128;
 const MIN_PASSWORD_CHARS: usize = 8;
 const MAX_RULES: usize = 256;
 const MAX_RULE_ENTRIES: usize = 4_096;
+const MAX_EXITS: usize = 32;
+const MAX_EXIT_SOURCES: usize = 32;
 const MAX_DOMAIN_CHARS: usize = 253;
 const MAX_LABEL_CHARS: usize = 63;
 
@@ -163,6 +166,7 @@ pub(crate) fn build(raw: &Raw, mut problems: Problems, root: bool) -> Result<Con
     warnings.extend(file_warnings);
     let dns = dns(&raw.dns, p);
     let routing = routing(&raw.routing, &mut warnings, p);
+    let exits = exits(&raw.exit, &names, &mode, &mut warnings, p);
     let xray = xray(&raw.xray, p);
     let log = log(&raw.log, p);
     if problems.is_empty() {
@@ -175,6 +179,7 @@ pub(crate) fn build(raw: &Raw, mut problems: Problems, root: bool) -> Result<Con
             proxy_auth,
             dns,
             routing,
+            exits,
             xray,
             log,
             warnings,
@@ -891,6 +896,201 @@ fn lan_subnets(list: &[String], p: &mut Problems) -> Vec<Cidr> {
             Some(net)
         })
         .collect()
+}
+
+fn exits(
+    list: &[RawExit],
+    subscription_names: &HashSet<String>,
+    mode: &Mode,
+    warnings: &mut Vec<String>,
+    p: &mut Problems,
+) -> Vec<Exit> {
+    if list.len() > MAX_EXITS {
+        p.add("exit", format!("не больше {MAX_EXITS} выходов"));
+        return Vec::new();
+    }
+    let mut names = HashSet::new();
+    let mut ports: Vec<(u16, usize)> = Vec::new();
+    let mut sources: Vec<(usize, Cidr)> = Vec::new();
+    list.iter()
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let at = |key: &str| format!("exit[{index}].{key}");
+            let name = if let Some(value) = raw.name.as_deref() {
+                name(&at("name"), value, &mut names, p)
+            } else {
+                p.add(at("name"), "не указано");
+                None
+            };
+            let listen = exit_listen(index, raw, mode, &mut ports, p);
+            let sources = exit_sources(index, raw, mode, &mut sources, warnings, p);
+            let target = exit_target(index, raw, subscription_names, p);
+            Some(Exit {
+                name: name?,
+                listen: listen?,
+                sources,
+                target: target?,
+            })
+        })
+        .collect()
+}
+
+fn exit_listen(
+    index: usize,
+    raw: &RawExit,
+    mode: &Mode,
+    ports: &mut Vec<(u16, usize)>,
+    p: &mut Problems,
+) -> Option<SocketAddr> {
+    let at = format!("exit[{index}].listen");
+    let Some(value) = raw.listen.as_deref() else {
+        p.add(&at, format!("не указано ({LISTEN_HINT})"));
+        return None;
+    };
+    let addr = parsed(&at, value, parse_listen, LISTEN_HINT, p)?;
+    if !addr.ip().is_loopback() {
+        p.add(
+            &at,
+            "выход слушает только петлевой адрес: 127.0.0.1 или ::1",
+        );
+        return None;
+    }
+    if let Some((_, previous)) = ports.iter().find(|(port, _)| *port == addr.port()) {
+        p.add(
+            &at,
+            format!("порт {} уже занят выходом {}", addr.port(), previous + 1),
+        );
+        return None;
+    }
+    let conflict = match mode {
+        Mode::Proxy { listen } if listen.port() == addr.port() => {
+            Some(format!("порт {} уже занят mode.listen", addr.port()))
+        }
+        Mode::Gateway { .. } if addr.port() == raycat_netfilter::DEFAULT_TPROXY_PORT => Some(
+            format!("порт {} занят прозрачным перехватом шлюза", addr.port()),
+        ),
+        _ => None,
+    };
+    if let Some(message) = conflict {
+        p.add(&at, message);
+        return None;
+    }
+    ports.push((addr.port(), index));
+    Some(addr)
+}
+
+fn exit_target(
+    index: usize,
+    raw: &RawExit,
+    subscriptions: &HashSet<String>,
+    p: &mut Problems,
+) -> Option<ExitTarget> {
+    let at = |key: &str| format!("exit[{index}].{key}");
+    match (raw.subscription.as_deref(), raw.node.as_deref()) {
+        (Some(_), Some(_)) => {
+            p.add(
+                at("subscription"),
+                "нельзя задавать subscription и node вместе",
+            );
+            None
+        }
+        (None, None) => {
+            p.add(
+                format!("exit[{index}]"),
+                "нужен хотя бы один ключ: subscription или node",
+            );
+            None
+        }
+        (Some(subscription), None) => {
+            if subscription.trim().is_empty() {
+                p.add(at("subscription"), "имя подписки не может быть пустым");
+                None
+            } else if !subscriptions.contains(subscription) {
+                p.add(
+                    at("subscription"),
+                    format!("подписки «{subscription}» нет в настройках"),
+                );
+                None
+            } else {
+                Some(ExitTarget::Subscription(subscription.to_owned()))
+            }
+        }
+        (None, Some(node)) => exit_node(&at("node"), node, subscriptions, p),
+    }
+}
+
+fn exit_node(
+    field: &str,
+    value: &str,
+    subscriptions: &HashSet<String>,
+    p: &mut Problems,
+) -> Option<ExitTarget> {
+    let Some((subscription, node)) = value.split_once('/') else {
+        p.add(field, "ожидается «имя подписки/имя узла»");
+        return None;
+    };
+    if node.trim().is_empty() {
+        p.add(field, "не указано имя узла после «/»");
+        return None;
+    }
+    if !subscriptions.contains(subscription) {
+        p.add(field, format!("подписки «{subscription}» нет в настройках"));
+        return None;
+    }
+    Some(ExitTarget::Node {
+        subscription: subscription.to_owned(),
+        node: node.to_owned(),
+    })
+}
+
+fn exit_sources(
+    index: usize,
+    raw: &RawExit,
+    mode: &Mode,
+    known: &mut Vec<(usize, Cidr)>,
+    warnings: &mut Vec<String>,
+    p: &mut Problems,
+) -> Vec<Cidr> {
+    if raw.sources.len() > MAX_EXIT_SOURCES {
+        p.add(
+            format!("exit[{index}].sources"),
+            format!("не больше {MAX_EXIT_SOURCES} подсетей"),
+        );
+    }
+    if matches!(mode, Mode::Proxy { .. }) && !raw.sources.is_empty() {
+        warnings.push(format!(
+            "exit[{index}].sources действует только в режиме gateway — в режиме proxy не применяется"
+        ));
+    }
+    let mut list = Vec::new();
+    for (position, value) in raw.sources.iter().take(MAX_EXIT_SOURCES).enumerate() {
+        let field = format!("exit[{index}].sources[{position}]");
+        let net = match value.trim().parse::<Cidr>() {
+            Ok(net) => net,
+            Err(error) => {
+                p.add(field, error.to_string());
+                continue;
+            }
+        };
+        if let Some((owner, other)) = known
+            .iter()
+            .find(|(_, other)| other.contains(&net) || net.contains(other))
+        {
+            let place = if *owner == index {
+                "этого же выхода".to_owned()
+            } else {
+                format!("выхода {}", owner + 1)
+            };
+            p.add(
+                field,
+                format!("источник {net} пересекается с источником {other} {place}"),
+            );
+            continue;
+        }
+        known.push((index, net));
+        list.push(net);
+    }
+    list
 }
 
 fn dns(raw: &RawDns, p: &mut Problems) -> Dns {

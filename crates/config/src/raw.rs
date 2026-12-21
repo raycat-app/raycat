@@ -28,6 +28,8 @@ pub(crate) struct Raw {
     pub(crate) dns: RawDns,
     /// Маршрутизация, которую присылает провайдер.
     pub(crate) routing: RawRouting,
+    /// Дополнительные выходы (`[[exit]]`): отдельный прокси-порт через выбранную подписку или узел.
+    pub(crate) exit: Vec<RawExit>,
     /// Исполняемый файл и параметры xray.
     pub(crate) xray: RawXray,
     /// Журнал.
@@ -126,6 +128,35 @@ pub(crate) struct RawSelection {
     pub(crate) return_delay: Option<String>,
     /// Закреплённый узел в виде `имя подписки/имя узла`, например `основная/NL-1`. Подписка должна быть в настройках.
     pub(crate) pin: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "schema",
+    schemars(
+        extend("required" = ["name", "listen"]),
+        extend(
+            "oneOf" = [
+                { "required": ["subscription"] },
+                { "required": ["node"] }
+            ]
+        ),
+    )
+)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawExit {
+    /// Имя выхода для журнала и вывода команд: от 1 до 64 символов, без `/` и управляющих символов. Имена выходов не повторяются.
+    pub(crate) name: Option<String>,
+    /// Адрес mixed-прокси выхода: только петлевой, например `127.0.0.1:7891`; порт ненулевой и не занят другим выходом.
+    pub(crate) listen: Option<String>,
+    /// Подсети источников в режиме шлюза, например `192.168.1.50/32`: трафик этих адресов идёт через выход. Действует только в режиме `gateway`.
+    #[serde(default)]
+    pub(crate) sources: Vec<String>,
+    /// Имя подписки, все узлы которой образуют выход. Вместе с `node` не задаётся.
+    pub(crate) subscription: Option<String>,
+    /// Один узел выхода в виде `имя подписки/имя узла`, например `main/NL-1`. Вместе с `subscription` не задаётся.
+    pub(crate) node: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

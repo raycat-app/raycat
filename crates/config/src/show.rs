@@ -9,8 +9,8 @@ use crate::envvars;
 use crate::error::Error;
 use crate::load::{self, Env};
 use crate::model::{
-    Action, Config, Device, Dns, DomainMatch, Lan, LogLevel, Mode, Pin, ProxyAuth, Routing, Rule,
-    Selection, Subscription, TcpCongestion, Xray,
+    Action, Config, Device, Dns, DomainMatch, Exit, ExitTarget, Lan, LogLevel, Mode, Pin,
+    ProxyAuth, Routing, Rule, Selection, Subscription, TcpCongestion, Xray,
 };
 use crate::pattern::Pattern;
 use crate::units::{format_duration, format_size};
@@ -51,6 +51,9 @@ pub fn effective(path: Option<&Path>, env: &Env, root: bool) -> Result<String, E
     mode(&mut shown, &config);
     dns(&mut shown, &config.dns);
     routing(&mut shown, &config.routing);
+    for (index, exit) in config.exits.iter().enumerate() {
+        exit_section(&mut shown, index, exit);
+    }
     xray(&mut shown, &config.xray);
     logging(&mut shown, config.log.level);
     Ok(shown.text)
@@ -391,6 +394,26 @@ fn rule_section(shown: &mut Shown, index: usize, rule: &Rule) {
         shown.line("ips", &array(&ips));
     }
     shown.line("action", &quoted(action_text(rule.action)));
+}
+
+fn exit_section(shown: &mut Shown, index: usize, exit: &Exit) {
+    shown.section("[[exit]]", &format!("exit[{index}]"));
+    shown.line("name", &quoted(&exit.name));
+    shown.line("listen", &quoted(&exit.listen.to_string()));
+    if !exit.sources.is_empty() {
+        let sources: Vec<String> = exit
+            .sources
+            .iter()
+            .map(|net| quoted(&net.to_string()))
+            .collect();
+        shown.line("sources", &array(&sources));
+    }
+    match &exit.target {
+        ExitTarget::Subscription(name) => shown.line("subscription", &quoted(name)),
+        ExitTarget::Node { subscription, node } => {
+            shown.line("node", &quoted(&format!("{subscription}/{node}")));
+        }
+    }
 }
 
 fn domain_text(domain: &DomainMatch) -> String {

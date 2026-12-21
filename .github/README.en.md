@@ -200,6 +200,30 @@ Rules are checked from top to bottom, and the first match applies. They take pri
 </details>
 
 <details>
+<summary><b>Additional exits</b></summary>
+
+<br>
+
+An `[[exit]]` block opens a separate loopback proxy port and/or routes traffic from selected gateway addresses through one subscription or one node.
+
+```toml
+[[exit]]
+name = "media"
+listen = "127.0.0.1:7891"
+sources = ["192.168.1.50/32"]   # gateway mode only
+subscription = "main"            # all nodes of the subscription
+
+[[exit]]
+name = "work"
+listen = "127.0.0.1:7892"
+node = "main/NL-1"               # one node: "subscription/node name"
+```
+
+`listen` accepts loopback addresses only, exit ports do not repeat and do not conflict with `mode.listen`. `subscription` and `node` are mutually exclusive. `sources` networks must not overlap. Without `sources` the exit is still available as a loopback proxy. If the exit has no available nodes, its traffic uses the normal automatic selection.
+
+</details>
+
+<details>
 <summary><b>Home network</b></summary>
 
 <br>

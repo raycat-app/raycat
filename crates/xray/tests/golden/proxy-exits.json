@@ -1,0 +1,444 @@
+{
+  "api": {
+    "listen": "/run/raycat/xray-api.sock",
+    "services": [
+      "RoutingService",
+      "ObservatoryService",
+      "StatsService"
+    ],
+    "tag": "api"
+  },
+  "dns": {
+    "queryStrategy": "UseIPv4",
+    "servers": [
+      {
+        "address": "1.1.1.1",
+        "domains": [
+          "full:reality.example.com",
+          "full:xhttp.example.com",
+          "full:hy2.example.com",
+          "domain:bank.example.ru"
+        ],
+        "skipFallback": true
+      },
+      "fakedns",
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "tag": "dns-internal"
+  },
+  "fakedns": [
+    {
+      "ipPool": "198.18.0.0/15",
+      "poolSize": 65535
+    }
+  ],
+  "inbounds": [
+    {
+      "listen": "0.0.0.0",
+      "port": 1080,
+      "protocol": "mixed",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "tag": "proxy-in"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7901,
+      "protocol": "mixed",
+      "settings": {
+        "auth": "noauth",
+        "ip": "127.0.0.1",
+        "udp": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "tag": "exit-0-in"
+    },
+    {
+      "listen": "::1",
+      "port": 7902,
+      "protocol": "mixed",
+      "settings": {
+        "auth": "noauth",
+        "ip": "::1",
+        "udp": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "tag": "exit-1-in"
+    }
+  ],
+  "log": {
+    "access": "none",
+    "loglevel": "warning"
+  },
+  "observatory": {
+    "enableConcurrency": true,
+    "probeInterval": "30s",
+    "probeUrl": "https://www.gstatic.com/generate_204",
+    "subjectSelector": [
+      "node-001-main",
+      "node-002-main",
+      "node-003-main",
+      "node-004-main"
+    ]
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "reality.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "id": "00000000-0000-0000-0000-000000000000"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "serverName": "www.example.com",
+          "shortId": "0000000000000000",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "sockopt": {
+          "dialerProxy": "node-001-x-fragment",
+          "domainStrategy": "UseIPv4"
+        }
+      },
+      "tag": "node-001-main"
+    },
+    {
+      "protocol": "freedom",
+      "settings": {
+        "fragment": {
+          "interval": "10-20",
+          "length": "100-200",
+          "packets": "tlshello"
+        }
+      },
+      "streamSettings": {
+        "sockopt": {
+          "domainStrategy": "UseIPv4"
+        }
+      },
+      "tag": "node-001-x-fragment"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xhttp.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "00000000-0000-0000-0000-000000000000"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "sockopt": {
+          "dialerProxy": "node-002-x-hop",
+          "domainStrategy": "UseIPv4"
+        },
+        "tlsSettings": {
+          "alpn": [
+            "h2"
+          ],
+          "fingerprint": "chrome",
+          "serverName": "xhttp.example.com"
+        },
+        "xhttpSettings": {
+          "host": "xhttp.example.com",
+          "mode": "auto",
+          "path": "/"
+        }
+      },
+      "tag": "node-002-main"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "203.0.113.10",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "id": "00000000-0000-0000-0000-000000000000"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "serverName": "www.example.com",
+          "shortId": "0000000000000000",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "sockopt": {
+          "domainStrategy": "UseIPv4"
+        }
+      },
+      "tag": "node-002-x-hop"
+    },
+    {
+      "protocol": "hysteria",
+      "settings": {
+        "address": "hy2.example.com",
+        "port": 443,
+        "version": 2
+      },
+      "streamSettings": {
+        "hysteriaSettings": {
+          "auth": "00000000-0000-0000-0000-000000000000",
+          "version": 2
+        },
+        "network": "hysteria",
+        "security": "tls",
+        "sockopt": {
+          "domainStrategy": "UseIPv4"
+        },
+        "tlsSettings": {
+          "alpn": [
+            "h3"
+          ],
+          "serverName": "hy2.example.com"
+        }
+      },
+      "tag": "node-003-main"
+    },
+    {
+      "protocol": "trojan",
+      "settings": {
+        "servers": [
+          {
+            "address": "203.0.113.20",
+            "password": "00000000-0000-0000-0000-000000000000",
+            "port": 443
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "sockopt": {
+          "dialerProxy": "node-004-x-relay",
+          "domainStrategy": "UseIPv4"
+        },
+        "tlsSettings": {
+          "fingerprint": "chrome",
+          "serverName": "example.com"
+        }
+      },
+      "tag": "node-004-main"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "203.0.113.21",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "id": "00000000-0000-0000-0000-000000000000"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "serverName": "www.example.com",
+          "shortId": "0000000000000000",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "sockopt": {
+          "domainStrategy": "UseIPv4"
+        }
+      },
+      "tag": "node-004-x-relay"
+    },
+    {
+      "protocol": "freedom",
+      "settings": {},
+      "tag": "direct"
+    },
+    {
+      "protocol": "blackhole",
+      "settings": {},
+      "tag": "block"
+    },
+    {
+      "protocol": "dns",
+      "settings": {},
+      "tag": "dns-out"
+    }
+  ],
+  "policy": {
+    "system": {
+      "statsOutboundDownlink": true,
+      "statsOutboundUplink": true
+    }
+  },
+  "routing": {
+    "balancers": [
+      {
+        "fallbackTag": "node-001-main",
+        "selector": [
+          "node-001-main",
+          "node-002-main",
+          "node-003-main",
+          "node-004-main"
+        ],
+        "strategy": {
+          "type": "leastPing"
+        },
+        "tag": "auto"
+      },
+      {
+        "fallbackTag": "node-001-main",
+        "selector": [
+          "node-003-main",
+          "node-004-main"
+        ],
+        "strategy": {
+          "type": "leastPing"
+        },
+        "tag": "exit-0"
+      },
+      {
+        "fallbackTag": "node-001-main",
+        "selector": [
+          "node-002-main"
+        ],
+        "strategy": {
+          "type": "leastPing"
+        },
+        "tag": "exit-1"
+      }
+    ],
+    "rules": [
+      {
+        "inboundTag": [
+          "api"
+        ],
+        "outboundTag": "api",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "dns-internal"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      },
+      {
+        "ip": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "169.254.0.0/16",
+          "fc00::/7",
+          "fe80::/10",
+          "127.0.0.0/8"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      },
+      {
+        "domain": [
+          "domain:bank.example.ru"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      },
+      {
+        "ip": [
+          "203.0.113.0/24"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      },
+      {
+        "balancerTag": "exit-0",
+        "inboundTag": [
+          "exit-0-in"
+        ],
+        "type": "field"
+      },
+      {
+        "balancerTag": "exit-1",
+        "inboundTag": [
+          "exit-1-in"
+        ],
+        "type": "field"
+      },
+      {
+        "balancerTag": "auto",
+        "network": "tcp,udp",
+        "type": "field"
+      }
+    ]
+  },
+  "stats": {}
+}

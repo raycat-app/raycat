@@ -119,13 +119,14 @@ async fn serve(config: Config, file: ConfigFile, store: Store, socket: PathBuf) 
     let machine_id = store.machine_id()?;
     let (shared, mut commands) = Shared::new(initial_status(&config));
     let api_socket = paths::xray_api_socket(&socket);
+    let reserved = plan::reserved_ports(&config);
     let mut daemon = Daemon::new(
         config,
         file,
         store,
         &machine_id,
         api_socket,
-        speedtest::new_inbound(free_port()?)?,
+        speedtest::new_inbound(free_port(&reserved)?)?,
         Arc::clone(&shared),
     )?;
     let listener = api::bind(&socket)?;
@@ -352,10 +353,16 @@ async fn wait_until(at: Option<Instant>) {
 }
 
 /// Свободный порт на `127.0.0.1`: нужен только служебному входу теста скорости.
-pub(crate) fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .context("не удалось занять свободный порт для теста скорости")?;
-    Ok(listener.local_addr()?.port())
+pub(crate) fn free_port(reserved: &[u16]) -> Result<u16> {
+    for _ in 0..32 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .context("не удалось занять свободный порт для теста скорости")?;
+        let port = listener.local_addr()?.port();
+        if !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    bail!("не удалось найти свободный порт для теста скорости")
 }
 
 struct Sub {
@@ -962,10 +969,11 @@ impl Daemon {
             );
             return false;
         }
-        let port = match free_port() {
+        let reserved = plan::reserved_ports(&self.config);
+        let port = match free_port(&reserved) {
             Ok(port) if port != self.speedtest.port => port,
             // Тот же порт не годится: xray только что не смог его занять.
-            Ok(_) => match free_port() {
+            Ok(_) => match free_port(&reserved) {
                 Ok(port) if port != self.speedtest.port => port,
                 _ => {
                     warn!("не удалось выбрать другой порт теста скорости");
@@ -2591,6 +2599,27 @@ mod tests {
         assert_eq!(daemon.applied, before);
         assert_eq!(daemon.restart, Restart::Idle);
         assert_eq!(choice(&mut daemon).as_deref(), Some("a/One"));
+    }
+
+    #[test]
+    fn exits_are_applied_live_and_their_ports_are_reserved() {
+        let temp = TempDir::new("exit-reload");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.restart = Restart::Idle;
+        let before = daemon.applied.clone();
+        let exits =
+            "\n[[exit]]\nname = \"media\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"a\"\n";
+        let reloaded = run(daemon.apply_config(&parsed(&config_text("", exits)))).unwrap();
+        assert!(reloaded.changed);
+        assert!(reloaded.xray_restart);
+        assert_eq!(daemon.config.exits.len(), 1);
+        assert_ne!(daemon.applied, before);
+        assert!(plan::reserved_ports(&daemon.config).contains(&7891));
+        let json: serde_json::Value =
+            serde_json::from_slice(daemon.applied.as_deref().unwrap()).unwrap();
+        assert_eq!(json["inbounds"][1]["tag"], "exit-0-in");
     }
 
     #[test]

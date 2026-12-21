@@ -70,6 +70,16 @@ pub(crate) fn gateway_rules_reusing(
     }))
 }
 
+/// Порты, которые xray займёт по настройкам: их нельзя отдавать служебному входу теста.
+pub(crate) fn reserved_ports(config: &Config) -> Vec<u16> {
+    let mut ports: Vec<u16> = config.exits.iter().map(|exit| exit.listen.port()).collect();
+    match config.mode {
+        Mode::Proxy { listen } => ports.push(listen.port()),
+        Mode::Gateway { .. } => ports.push(raycat_netfilter::DEFAULT_TPROXY_PORT),
+    }
+    ports
+}
+
 /// Режим для строки лога и вывода `check`.
 pub(crate) fn describe_mode(config: &Config) -> String {
     match config.mode {
@@ -583,6 +593,35 @@ pub(crate) fn compile_config(
     settings.tcp_congestion = tcp_congestion.map(str::to_owned);
     settings.xhttp_connections = config.xray.xhttp_connections;
     settings.rules = routing_rules(&config.routing, &provider_rules);
+    settings.exits = config
+        .exits
+        .iter()
+        .map(|exit| raycat_xray::Exit {
+            listen: exit.listen,
+            sources: if matches!(config.mode, Mode::Gateway { .. }) {
+                exit.sources
+                    .iter()
+                    .map(|net| raycat_xray::Subnet {
+                        addr: net.addr(),
+                        prefix: net.prefix(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            target: match &exit.target {
+                raycat_config::ExitTarget::Subscription(name) => {
+                    raycat_xray::ExitTarget::Subscription(name.clone())
+                }
+                raycat_config::ExitTarget::Node { subscription, node } => {
+                    raycat_xray::ExitTarget::Node {
+                        subscription: subscription.clone(),
+                        node: node.clone(),
+                    }
+                }
+            },
+        })
+        .collect();
     let compiled = compile(&subscriptions, &settings)?;
     let json = serde_json::to_vec(&compiled.config).context("не удалось записать конфиг xray")?;
     Ok(Plan {
@@ -783,6 +822,72 @@ mod tests {
         let tags = outbound_tags(&plan);
         assert!(tags.iter().any(|tag| tag == "node-001-main"));
         assert!(tags.iter().any(|tag| tag == "node-002-main"));
+    }
+
+    fn with_exits(mode: &str, exits: &str) -> Config {
+        let text = format!(
+            "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/x/abcd\"\napp = \"happ\"\nplatform = \"windows\"\n[mode]\n{mode}\n{exits}"
+        );
+        Config::from_toml_str(&text, &Env::new()).unwrap()
+    }
+
+    #[test]
+    fn exits_reach_xray_with_targets_and_sources_by_mode() {
+        let exits = "[[exit]]\nname = \"media\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nnode = \"a/One\"\n";
+        let proxy = with_exits("type = \"proxy\"\nlisten = \"127.0.0.1:7890\"", exits);
+        let json = routing_json(&proxy);
+        assert_eq!(json["inbounds"][1]["tag"], "exit-0-in");
+        assert_eq!(json["inbounds"][1]["port"], 7891);
+        assert_eq!(json["routing"]["balancers"][1]["tag"], "exit-0");
+        assert_eq!(
+            json["routing"]["balancers"][1]["selector"],
+            serde_json::json!(["node-001-main"])
+        );
+        let rules = json["routing"]["rules"].as_array().unwrap();
+        assert_eq!(
+            rules[rules.len() - 2],
+            serde_json::json!({"type": "field", "inboundTag": ["exit-0-in"], "balancerTag": "exit-0"})
+        );
+        assert!(rules.iter().all(|rule| rule.get("source").is_none()));
+        assert_eq!(reserved_ports(&proxy), [7891, 7890]);
+
+        let gateway = with_exits("type = \"gateway\"", exits);
+        let json = routing_json(&gateway);
+        let rules = json["routing"]["rules"].as_array().unwrap();
+        assert_eq!(
+            rules[rules.len() - 2],
+            serde_json::json!({"type": "field", "source": ["192.168.1.50/32"], "balancerTag": "exit-0"})
+        );
+        assert!(reserved_ports(&gateway).contains(&7891));
+        assert!(reserved_ports(&gateway).contains(&12345));
+
+        let subscription = with_exits(
+            "type = \"proxy\"",
+            "[[exit]]\nname = \"backup\"\nlisten = \"127.0.0.1:7892\"\nsubscription = \"a\"\n",
+        );
+        let json = routing_json(&subscription);
+        assert_eq!(
+            json["routing"]["balancers"][1]["selector"],
+            serde_json::json!(["node-001-main", "node-002-main"])
+        );
+    }
+
+    #[test]
+    fn an_exit_with_a_missing_node_is_left_to_the_default_balancer() {
+        let config = with_exits(
+            "type = \"proxy\"",
+            "[[exit]]\nname = \"gone\"\nlisten = \"127.0.0.1:7891\"\nnode = \"a/Nope\"\n",
+        );
+        let json = routing_json(&config);
+        assert_eq!(json["routing"]["balancers"].as_array().unwrap().len(), 1);
+        assert!(
+            json["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule.get("inboundTag") != Some(&serde_json::json!(["exit-0-in"])))
+        );
+        assert_eq!(json["inbounds"][1]["tag"], "exit-0-in");
     }
 
     #[test]

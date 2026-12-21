@@ -177,6 +177,7 @@ pub(crate) fn effective(old: &Config, new: &Config) -> Config {
     let mut next = old.clone();
     next.selection = new.selection.clone();
     next.routing = new.routing.clone();
+    next.exits.clone_from(&new.exits);
     next.log = new.log;
     next.lan = new.lan.clone();
     next.warnings.clone_from(&new.warnings);

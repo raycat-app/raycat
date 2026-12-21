@@ -18,9 +18,9 @@ mod validate;
 pub use error::{Error, Problem};
 pub use load::{Env, read_file_text};
 pub use model::{
-    Action, App, Config, DEFAULT_UPDATE_INTERVAL, Device, Dns, DomainMatch, Lan, LogLevel, Logging,
-    Mode, Pin, Platform, ProxyAuth, Routing, Rule, Secret, Selection, Subscription, TcpCongestion,
-    Xray,
+    Action, App, Config, DEFAULT_UPDATE_INTERVAL, Device, Dns, DomainMatch, Exit, ExitTarget, Lan,
+    LogLevel, Logging, Mode, Pin, Platform, ProxyAuth, Routing, Rule, Secret, Selection,
+    Subscription, TcpCongestion, Xray,
 };
 pub use pattern::{Pattern, escape_literal};
 pub use show::effective;

@@ -42,6 +42,8 @@ pub struct Config {
     pub proxy_auth: ProxyAuth,
     pub dns: Dns,
     pub routing: Routing,
+    /// Дополнительные выходы (`[[exit]]`): отдельные прокси-порты и источники шлюза.
+    pub exits: Vec<Exit>,
     pub xray: Xray,
     pub log: Logging,
     /// Заданные ключи, которые не действуют в выбранном режиме; текст для пользователя.
@@ -191,6 +193,25 @@ pub struct Rule {
     pub domains: Vec<DomainMatch>,
     pub ips: Vec<Cidr>,
     pub action: Action,
+}
+
+/// Дополнительный выход: свой прокси-порт и/или источники шлюза с отдельным
+/// выбором узлов.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exit {
+    pub name: String,
+    /// Петлевой адрес mixed-прокси для этого выхода.
+    pub listen: SocketAddr,
+    /// Подсети источников в режиме шлюза (CIDR).
+    pub sources: Vec<Cidr>,
+    pub target: ExitTarget,
+}
+
+/// Откуда берутся узлы выхода: вся подписка или один узел `подписка/имя`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitTarget {
+    Subscription(String),
+    Node { subscription: String, node: String },
 }
 
 /// Домен из правила: `example.ru` совпадает только с этим именем, `*.example.ru` — с ним и
