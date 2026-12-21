@@ -1169,6 +1169,10 @@ pub(super) struct App {
     pub(super) rule_form: Option<RuleForm>,
     /// Какие правила отправлены и ждут ответа.
     pending_rules: Option<RoutingRules>,
+    /// Куда встанет курсор подписки после подтверждённого сохранения порядка.
+    sub_move: Option<usize>,
+    /// Куда встанет курсор правила после успешного сохранения порядка.
+    rule_move: Option<usize>,
     pub(super) log: VecDeque<LogEntry>,
     pub(super) notice: Option<Notice>,
     pub(super) update: Option<UpdateRun>,
@@ -1340,6 +1344,8 @@ impl App {
             rules_rows: 10,
             rule_form: None,
             pending_rules: None,
+            sub_move: None,
+            rule_move: None,
             log: VecDeque::new(),
             notice: None,
             update: None,
@@ -1547,9 +1553,7 @@ impl App {
         } else if self.sub_form.is_some() {
             self.close_sub_form();
         } else if self.rule_form.is_some() {
-            self.rule_form = None;
-            self.input = InputMode::Rules;
-            self.notify(Tone::Yellow, "Правило не изменено", NOTICE_SECS);
+            self.close_rule_form();
         } else if matches!(self.input, InputMode::Rules | InputMode::Masks) {
             self.input = InputMode::Normal;
         } else if self.sub_edit.is_some() {
@@ -1926,6 +1930,9 @@ impl App {
     }
 
     fn pin_current(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         match self.current().map(|node| (node.id.clone(), node.excluded)) {
             Some((_, true)) => self.notify(
                 Tone::Yellow,
@@ -1943,6 +1950,9 @@ impl App {
     }
 
     fn unpin(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         // Без статуса не знаем, закреплён ли узел: спрашиваем демон.
         let automatic = self
             .status
@@ -1976,6 +1986,9 @@ impl App {
     }
 
     fn start_update(&mut self, target: Option<String>) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         if self.update.is_some() {
             self.notify(Tone::Yellow, "Обновление уже идёт", NOTICE_SECS);
             return None;
@@ -2059,6 +2072,9 @@ impl App {
 
     /// Запускает тест скорости, если другой не идёт. `None` — через текущий узел.
     fn speedtest(&mut self, node: Option<String>) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         if self.speed.is_some() {
             self.notify(Tone::Yellow, "Тест скорости уже идёт", NOTICE_SECS);
             return None;
@@ -2321,6 +2337,9 @@ impl App {
     /// `x`: исключить узел из автовыбора или снять исключение, если он уже исключён.
     /// Перед диалогом перечитываем настройки, чтобы не отправить устаревший список масок.
     fn start_exclude(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         let Some(node) = self.current().cloned() else {
             self.notify(Tone::Yellow, "Нет узла для исключения", NOTICE_SECS);
             return None;
@@ -2407,6 +2426,9 @@ impl App {
     /// Исключение или возврат узла: маска `deny` подписки. Сначала проверка, потом, если
     /// понадобится, вопрос про перезапуск xray.
     fn confirm_exclude(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         if !self.settings_ready() {
             let text = "Настройки ещё не загружены: обновляю";
             self.notify(Tone::Yellow, text, NOTICE_SECS);
@@ -2723,6 +2745,9 @@ impl App {
     /// `m` на вкладке «Подписки»: правка масок выбранной подписки, сначала `allow`.
     /// Как и `x`, диалог открывается только по свежим настройкам демона.
     fn start_sub_edit(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         let Some(subscription) = self.subscription_names().get(self.sub_cursor).cloned() else {
             self.notify(Tone::Yellow, "Нет подписки для правки масок", NOTICE_SECS);
             return None;
@@ -2809,8 +2834,7 @@ impl App {
 
     /// Enter: изменённые списки уходят на проверку, дальше как у остальных изменений.
     fn save_sub_edit(&mut self) -> Option<Effect> {
-        if self.saving.is_some() {
-            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+        if self.saving_blocked() {
             return None;
         }
         if !self.settings_ready() {
@@ -2859,6 +2883,9 @@ impl App {
 
     /// `[` и `]`: подписка на одно место выше или ниже. Порядок подписок — их приоритет.
     fn move_sub(&mut self, up: bool) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         let names: Vec<String> = self.status.as_ref().map_or_else(Vec::new, |status| {
             status
                 .subscriptions
@@ -2890,13 +2917,17 @@ impl App {
             key: "position".to_owned(),
             value: SettingValue::Number(i64::try_from(to).unwrap_or(i64::MAX)),
         };
-        self.sub_cursor = to;
-        self.begin_check(Edit {
+        self.sub_move = Some(to);
+        let effect = self.begin_check(Edit {
             changes: vec![change],
             done: format!("«{name}» теперь на месте {}", to + 1),
             row: None,
             warn: None,
-        })
+        });
+        if effect.is_none() {
+            self.sub_move = None;
+        }
+        effect
     }
 
     /// Enter, пробел или клик по значению: переключает, меняет по кругу или открывает поле.
@@ -2947,6 +2978,9 @@ impl App {
 
     /// Клик по уровню журнала: сразу выбранный уровень, без перебора.
     fn choose_level(&mut self, level: &'static str) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         self.select_setting(Setting::LogLevel.row());
         if let SettingsState::Failed(error) = &self.settings_state {
             let text = format!("Настройки не загрузились: {error}; r — повторить");
@@ -3006,6 +3040,9 @@ impl App {
     /// Enter в поле: проверяет текст и отправляет изменение. Ошибка текста — у строки, поле
     /// остаётся открытым, чтобы его поправить.
     fn commit_field(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         let index = self.field_row.unwrap_or(self.setting_cursor);
         let setting = *Setting::ALL.get(index)?;
         match parse_field(setting, self.field.text().trim()) {
@@ -3038,6 +3075,7 @@ impl App {
             Ok(reloaded) => self.after_check(edit, &reloaded),
             Err(error) => {
                 self.saving = None;
+                self.sub_move = None;
                 self.setting_failed(edit.row, &error);
                 None
             }
@@ -3066,8 +3104,16 @@ impl App {
     fn on_applied(&mut self, edit: &Edit, result: Result<(Reloaded, SettingsView), String>) {
         self.saving = None;
         match result {
-            Ok((reloaded, view)) => self.on_saved(edit, &reloaded, view),
-            Err(error) => self.setting_failed(edit.row, &error),
+            Ok((reloaded, view)) => {
+                if let Some(to) = self.sub_move.take() {
+                    self.sub_cursor = to;
+                }
+                self.on_saved(edit, &reloaded, view);
+            }
+            Err(error) => {
+                self.sub_move = None;
+                self.setting_failed(edit.row, &error);
+            }
         }
     }
 
@@ -3113,9 +3159,18 @@ impl App {
         }
     }
 
-    fn start_sub_add(&mut self) -> Option<Effect> {
+    /// Отказ изменяющим действиям, пока предыдущее сохранение не завершилось.
+    fn saving_blocked(&mut self) -> bool {
         if self.saving.is_some() {
             self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_sub_add(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
             return None;
         }
         self.sub_form = Some(SubForm {
@@ -3132,8 +3187,7 @@ impl App {
     }
 
     fn start_sub_edit_form(&mut self) -> Option<Effect> {
-        if self.saving.is_some() {
-            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+        if self.saving_blocked() {
             return None;
         }
         let Some(sub) = self
@@ -3165,6 +3219,9 @@ impl App {
     }
 
     fn start_sub_delete(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         let Some(sub) = self
             .status
             .as_ref()
@@ -3185,6 +3242,14 @@ impl App {
     }
 
     fn close_sub_form(&mut self) {
+        if self.saving.is_some() {
+            self.notify(
+                Tone::Yellow,
+                "Идёт сохранение: дождитесь ответа",
+                NOTICE_SECS,
+            );
+            return;
+        }
         if self.sub_form.take().is_some() {
             if self.input == InputMode::SubForm {
                 self.input = InputMode::Normal;
@@ -3266,8 +3331,7 @@ impl App {
     }
 
     fn submit_sub_form(&mut self) -> Option<Effect> {
-        if self.saving.is_some() {
-            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+        if self.saving_blocked() {
             return None;
         }
         let form = self.sub_form.as_ref()?;
@@ -3343,9 +3407,32 @@ impl App {
         }
     }
 
+    /// Почему редактор правил ещё нельзя менять: загрузка, ошибка или нет ответа.
+    fn rule_readiness_problem(&self) -> Option<&'static str> {
+        if self.rules_loading {
+            Some("Правила ещё загружаются")
+        } else if self.rules_error.is_some() {
+            Some("Правила не загрузились: нажмите r, чтобы повторить")
+        } else if self.rules.is_none() {
+            Some("Правила ещё не загружены: нажмите r")
+        } else {
+            None
+        }
+    }
+
+    fn require_rules_ready(&mut self) -> bool {
+        if self.saving_blocked() {
+            return false;
+        }
+        if let Some(problem) = self.rule_readiness_problem() {
+            self.notify(Tone::Yellow, problem, NOTICE_SECS);
+            return false;
+        }
+        true
+    }
+
     fn open_rules(&mut self) -> Option<Effect> {
-        if self.saving.is_some() {
-            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+        if self.saving_blocked() {
             return None;
         }
         self.input = InputMode::Rules;
@@ -3361,21 +3448,29 @@ impl App {
                 self.input = InputMode::Normal;
             }
             KeyCode::Char('r') => {
+                if self.saving_blocked() {
+                    return None;
+                }
+                if self.rules_loading {
+                    self.notify(Tone::Yellow, "Правила уже загружаются", NOTICE_SECS);
+                    return None;
+                }
                 self.rules_error = None;
                 self.rules_loading = true;
                 return Some(Effect::LoadRouting);
             }
             KeyCode::Char('a') => self.open_rule_form(None),
             KeyCode::Enter | KeyCode::Char('e') => {
+                if !self.require_rules_ready() {
+                    return None;
+                }
                 if let Some(rules) = self.rules.as_ref() {
                     if rules.rules.is_empty() {
                         self.notify(Tone::Yellow, "Правил пока нет: нажмите a", NOTICE_SECS);
                     } else {
-                        let index = self.rules_cursor.min(len.saturating_sub(1));
+                        let index = self.rules_cursor.min(rules.rules.len().saturating_sub(1));
                         self.open_rule_form(Some(index));
                     }
-                } else {
-                    self.notify(Tone::Yellow, "Правила ещё загружаются", NOTICE_SECS);
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete => self.start_delete_rule(),
@@ -3407,6 +3502,9 @@ impl App {
     }
 
     fn open_rule_form(&mut self, index: Option<usize>) {
+        if !self.require_rules_ready() {
+            return;
+        }
         let (editing, action, domains, ips) = match index {
             Some(index) => {
                 let Some(rule) = self
@@ -3441,14 +3539,20 @@ impl App {
         self.input = InputMode::RuleForm;
     }
 
+    fn close_rule_form(&mut self) {
+        if self.saving_blocked() {
+            return;
+        }
+        if self.rule_form.take().is_some() {
+            self.input = InputMode::Rules;
+            self.notify(Tone::Yellow, "Правило не изменено", NOTICE_SECS);
+        }
+    }
+
     fn rule_form_key(&mut self, key: KeyEvent) -> Option<Effect> {
         let focus = self.rule_form.as_ref().map_or(0, |form| form.focus);
         match key.code {
-            KeyCode::Esc => {
-                self.rule_form = None;
-                self.input = InputMode::Rules;
-                self.notify(Tone::Yellow, "Правило не изменено", NOTICE_SECS);
-            }
+            KeyCode::Esc => self.close_rule_form(),
             KeyCode::Tab | KeyCode::Down => {
                 if let Some(form) = self.rule_form.as_mut() {
                     form.focus = (form.focus + 1) % 3;
@@ -3488,8 +3592,13 @@ impl App {
     }
 
     fn submit_rule_form(&mut self) -> Option<Effect> {
-        if self.saving.is_some() {
-            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+        if self.saving_blocked() {
+            return None;
+        }
+        if let Some(problem) = self.rule_readiness_problem() {
+            if let Some(form) = self.rule_form.as_mut() {
+                form.error = Some(problem.to_owned());
+            }
             return None;
         }
         let form = self.rule_form.as_ref()?;
@@ -3508,12 +3617,21 @@ impl App {
             domains,
             ips,
         };
-        let mut rules = self.rules.clone().unwrap_or_default();
+        let Some(mut rules) = self.rules.clone() else {
+            if let Some(form) = self.rule_form.as_mut() {
+                form.error = Some("Правила ещё не загружены: нажмите r".to_owned());
+            }
+            return None;
+        };
         if let Some(index) = editing {
             if let Some(slot) = rules.rules.get_mut(index) {
                 *slot = spec;
             } else {
-                rules.rules.push(spec);
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.error =
+                        Some("Правило изменилось: закройте форму и откройте его заново".to_owned());
+                }
+                return None;
             }
         } else {
             rules.rules.push(spec);
@@ -3522,8 +3640,11 @@ impl App {
     }
 
     fn begin_rules(&mut self, rules: RoutingRules) -> Option<Effect> {
-        if self.saving.is_some() {
-            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+        if self.saving_blocked() {
+            return None;
+        }
+        if self.pending_rules.is_some() {
+            self.notify(Tone::Yellow, "Правила уже сохраняются", NOTICE_SECS);
             return None;
         }
         self.saving = Some(self.now);
@@ -3532,6 +3653,9 @@ impl App {
     }
 
     fn start_delete_rule(&mut self) {
+        if !self.require_rules_ready() {
+            return;
+        }
         let Some(rules) = self.rules.clone() else {
             return;
         };
@@ -3553,6 +3677,9 @@ impl App {
     }
 
     fn move_rule(&mut self, up: bool) -> Option<Effect> {
+        if !self.require_rules_ready() {
+            return None;
+        }
         let current = self.rules.clone()?;
         let index = self.rules_cursor.min(current.rules.len().saturating_sub(1));
         let target = if up {
@@ -3571,8 +3698,12 @@ impl App {
         };
         let mut next = current;
         next.rules.swap(index, target);
-        self.rules_cursor = target;
-        self.begin_rules(next)
+        self.rule_move = Some(target);
+        let effect = self.begin_rules(next);
+        if effect.is_none() {
+            self.rule_move = None;
+        }
+        effect
     }
 
     fn on_routing_rules(&mut self, result: Result<RoutingRules, String>) {
@@ -3597,12 +3728,14 @@ impl App {
             .rule_form
             .as_ref()
             .is_some_and(|form| form.editing.is_some());
+        let moved = self.rule_move.take();
         match result {
             Ok(reloaded) => {
                 if let Some(rules) = self.pending_rules.take() {
                     let len = rules.rules.len();
                     self.rules = Some(rules);
-                    self.rules_cursor = self.rules_cursor.min(len.saturating_sub(1));
+                    let cursor = moved.unwrap_or(self.rules_cursor);
+                    self.rules_cursor = cursor.min(len.saturating_sub(1));
                 }
                 if from_form {
                     self.rule_form = None;
@@ -3641,6 +3774,9 @@ impl App {
     }
 
     fn confirm_yes(&mut self) -> Option<Effect> {
+        if self.saving_blocked() {
+            return None;
+        }
         let confirm = self.confirm.take()?;
         self.saving = Some(self.now);
         match confirm.kind {
@@ -3649,6 +3785,11 @@ impl App {
                 Some(Effect::Subscription(SubscriptionAction::Remove { name }))
             }
             ConfirmKind::SaveRules(rules) => {
+                if self.pending_rules.is_some() {
+                    self.notify(Tone::Yellow, "Правила уже сохраняются", NOTICE_SECS);
+                    self.saving = None;
+                    return None;
+                }
                 self.pending_rules = Some(rules.clone());
                 Some(Effect::SetRoutingRules(rules))
             }
@@ -3657,6 +3798,8 @@ impl App {
 
     fn cancel_confirm(&mut self) {
         if self.confirm.take().is_some() {
+            self.sub_move = None;
+            self.rule_move = None;
             self.notify(Tone::Yellow, "Изменение отменено", NOTICE_SECS);
         }
     }
@@ -5444,7 +5587,50 @@ mod tests {
             value: SettingValue::Number(1),
         };
         assert_eq!(edit.changes, [expected]);
+        assert_eq!(app.sub_cursor, 0, "курсор ждёт успешного сохранения");
+        let applied = app.apply(Msg::Checked {
+            edit: edit.clone(),
+            result: Ok(reloaded(false)),
+        });
+        assert_eq!(applied, Some(Effect::Apply(edit.clone())));
+        assert_eq!(app.sub_cursor, 0);
+        app.apply(Msg::Applied {
+            edit,
+            result: Ok((reloaded(false), empty_view())),
+        });
         assert_eq!(app.sub_cursor, 1);
+        assert!(app.saving.is_none());
+    }
+
+    #[test]
+    fn a_subscription_move_cursor_waits_and_restores_on_cancel_or_failure() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        let Some(Effect::Check(edit)) = press(&mut app, KeyCode::Char(']')) else {
+            panic!("ожидалась проверка перестановки");
+        };
+        let asked = app.apply(Msg::Checked {
+            edit: edit.clone(),
+            result: Ok(reloaded(true)),
+        });
+        assert!(asked.is_none());
+        assert!(app.confirm.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.sub_cursor, 0, "отмена подтверждения не двигает курсор");
+
+        let Some(Effect::Check(edit)) = press(&mut app, KeyCode::Char(']')) else {
+            panic!("ожидалась проверка перестановки");
+        };
+        app.apply(Msg::Checked {
+            edit: edit.clone(),
+            result: Ok(reloaded(false)),
+        });
+        app.apply(Msg::Applied {
+            edit,
+            result: Err("файл только для чтения".to_owned()),
+        });
+        assert_eq!(app.sub_cursor, 0, "ошибка сохранения не двигает курсор");
     }
 
     fn added_reload() -> Reloaded {
@@ -5591,9 +5777,9 @@ mod tests {
 
     fn open_rules_app(rules: Vec<RoutingRuleSpec>) -> App {
         let mut app = settings_app(true);
-        app.apply(Msg::RoutingRules(Ok(RoutingRules { rules })));
         app.setting_cursor = Setting::Rules.row();
         assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::LoadRouting));
+        app.apply(Msg::RoutingRules(Ok(RoutingRules { rules })));
         assert_eq!(app.input, InputMode::Rules);
         app
     }
@@ -5651,8 +5837,9 @@ mod tests {
                 ],
             }))
         );
-        assert_eq!(app.rules_cursor, 0);
+        assert_eq!(app.rules_cursor, 1, "курсор ждёт успешного сохранения");
         app.apply(Msg::RoutingDone(Ok(reloaded(false))));
+        assert_eq!(app.rules_cursor, 0);
         assert_eq!(app.rules.as_ref().unwrap().rules[0].action, "proxy");
 
         assert_eq!(press(&mut app, KeyCode::Char('d')), None);
@@ -5708,6 +5895,243 @@ mod tests {
         app.apply(Msg::RoutingRules(Ok(RoutingRules::default())));
         assert!(app.rules_error.is_none());
         assert_eq!(app.rules.as_ref().unwrap().rules, Vec::new());
+    }
+
+    #[test]
+    fn rule_mutations_require_a_successful_load_and_show_stale_load_errors() {
+        let mut app = settings_app(true);
+        app.setting_cursor = Setting::Rules.row();
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::LoadRouting));
+        assert!(app.rules_loading);
+        for key in [
+            KeyCode::Char('a'),
+            KeyCode::Char('e'),
+            KeyCode::Char('d'),
+            KeyCode::Char('['),
+            KeyCode::Char(']'),
+        ] {
+            assert_eq!(press(&mut app, key), None);
+            assert!(app.rule_form.is_none());
+            assert!(app.confirm.is_none());
+        }
+        assert_eq!(app.input, InputMode::Rules);
+
+        app.apply(Msg::RoutingRules(Err("демон не ответил".to_owned())));
+        assert_eq!(app.rules_error.as_deref(), Some("демон не ответил"));
+        for key in [
+            KeyCode::Char('a'),
+            KeyCode::Char('e'),
+            KeyCode::Char('d'),
+            KeyCode::Char('['),
+            KeyCode::Char(']'),
+        ] {
+            assert_eq!(press(&mut app, key), None);
+            assert!(app.rule_form.is_none());
+            assert!(app.confirm.is_none());
+        }
+
+        let cached = RoutingRules {
+            rules: vec![rule("direct", &["example.com"], &[])],
+        };
+        app.rules = Some(cached.clone());
+        assert_eq!(press(&mut app, KeyCode::Char('a')), None);
+        assert!(
+            app.rule_form.is_none(),
+            "ошибка обновления блокирует правку"
+        );
+        assert_eq!(press(&mut app, KeyCode::Char('d')), None);
+        assert!(app.confirm.is_none());
+
+        assert_eq!(
+            press(&mut app, KeyCode::Char('r')),
+            Some(Effect::LoadRouting)
+        );
+        assert!(app.rules_loading, "старые правила ждут успешного ответа");
+        assert_eq!(press(&mut app, KeyCode::Char(']')), None);
+        app.apply(Msg::RoutingRules(Err("сеть пропала".to_owned())));
+        assert_eq!(app.rules_error.as_deref(), Some("сеть пропала"));
+        assert_eq!(app.rules.as_ref(), Some(&cached));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), None);
+        assert!(app.rule_form.is_none());
+    }
+
+    #[test]
+    fn submitting_a_rule_without_loaded_rules_is_refused_instead_of_wiping_them() {
+        let mut app = open_rules_app(vec![rule("direct", &["example.com"], &[])]);
+        press(&mut app, KeyCode::Char('a'));
+        typed(&mut app, "example.net");
+        app.rules = None;
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert!(app.saving.is_none());
+        assert_eq!(app.input, InputMode::RuleForm);
+        assert!(app.rules.is_none());
+        let form = app.rule_form.as_ref().unwrap();
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|text| text.contains("не загружены")),
+            "{:?}",
+            form.error
+        );
+
+        app.rules = Some(RoutingRules {
+            rules: vec![rule("direct", &["example.com"], &[])],
+        });
+        app.rules_error = Some("демон не ответил".to_owned());
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert!(app.saving.is_none());
+        assert_eq!(app.rules.as_ref().unwrap().rules.len(), 1);
+        assert!(
+            app.rule_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|text| text.contains("не загрузились")),
+        );
+    }
+
+    #[test]
+    fn saving_blocks_concurrent_rule_actions_and_keeps_pending_rules() {
+        let mut app = open_rules_app(vec![
+            rule("direct", &["one.example"], &[]),
+            rule("proxy", &["two.example"], &[]),
+        ]);
+        let Some(Effect::SetRoutingRules(sent)) = press(&mut app, KeyCode::Char(']')) else {
+            panic!("ожидалось сохранение порядка");
+        };
+        assert_eq!(app.rules_cursor, 0);
+        assert!(app.saving.is_some());
+        assert_eq!(app.pending_rules.as_ref(), Some(&sent));
+
+        for key in [
+            KeyCode::Char('a'),
+            KeyCode::Char('e'),
+            KeyCode::Char('d'),
+            KeyCode::Char('['),
+        ] {
+            assert_eq!(press(&mut app, key), None);
+            assert!(app.rule_form.is_none());
+            assert!(app.confirm.is_none());
+        }
+        assert_eq!(app.pending_rules.as_ref(), Some(&sent));
+        let replacement = RoutingRules {
+            rules: vec![rule("block", &["other.example"], &[])],
+        };
+        assert_eq!(app.begin_rules(replacement), None);
+        assert_eq!(app.pending_rules.as_ref(), Some(&sent));
+
+        app.apply(Msg::RoutingDone(Ok(reloaded(false))));
+        assert!(app.saving.is_none());
+        assert_eq!(app.pending_rules, None);
+        assert_eq!(app.rules_cursor, 1);
+        assert_eq!(app.rules.as_ref().unwrap(), &sent);
+    }
+
+    #[test]
+    fn rule_form_cannot_close_during_save_and_result_stays_truthful() {
+        let mut app = open_rules_app(Vec::new());
+        press(&mut app, KeyCode::Char('a'));
+        typed(&mut app, "example.net");
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Some(Effect::SetRoutingRules(_))
+        ));
+        assert!(app.saving.is_some());
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.input, InputMode::RuleForm);
+        assert!(app.rule_form.is_some());
+        app.dismiss();
+        assert!(app.rule_form.is_some());
+        app.apply(Msg::RoutingDone(Ok(reloaded(false))));
+        assert!(app.rule_form.is_none());
+        assert_eq!(app.input, InputMode::Rules);
+        let notice = &app.notice.as_ref().unwrap().text;
+        assert!(notice.contains("Правило добавлено"), "{notice}");
+        assert!(
+            !notice.contains("Правила маршрутизации сохранены"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn saving_blocks_second_delete_or_move_of_subscriptions() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        let Some(Effect::Check(edit)) = press(&mut app, KeyCode::Char(']')) else {
+            panic!("ожидалась проверка перестановки");
+        };
+        assert!(app.saving.is_some());
+        assert_eq!(app.sub_cursor, 0);
+        for key in [KeyCode::Char('d'), KeyCode::Char('n'), KeyCode::Char('e')] {
+            assert_eq!(press(&mut app, key), None);
+            assert!(app.confirm.is_none());
+            assert!(app.sub_form.is_none());
+        }
+        app.confirm = Some(Confirm {
+            question: "Удалить подписку «main»?".to_owned(),
+            kind: ConfirmKind::DeleteSubscription("main".to_owned()),
+        });
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        assert!(
+            app.confirm.is_some(),
+            "подтверждение ждёт окончания сохранения"
+        );
+        app.apply(Msg::Checked {
+            edit,
+            result: Err("файл только для чтения".to_owned()),
+        });
+        assert!(app.saving.is_none());
+        assert_eq!(app.sub_cursor, 0);
+        app.cancel_confirm();
+    }
+
+    #[test]
+    fn subscription_form_cannot_close_during_save_and_result_stays_truthful() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Tab);
+        typed(&mut app, "https://new.example.com/secret1234");
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Some(Effect::Subscription(_))
+        ));
+        assert!(app.saving.is_some());
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.input, InputMode::SubForm);
+        assert!(app.sub_form.is_some());
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Идёт сохранение")
+        );
+        app.dismiss();
+        assert!(app.sub_form.is_some());
+        app.apply(Msg::Subscription(Ok(added_reload())));
+        assert!(app.sub_form.is_none());
+        assert_eq!(app.input, InputMode::Normal);
+        let notice = &app.notice.as_ref().unwrap().text;
+        assert!(notice.contains("Подписка добавлена"), "{notice}");
+        assert!(!notice.contains("Подписка удалена"), "{notice}");
+    }
+
+    #[test]
+    fn rule_move_cursor_stays_when_saving_fails() {
+        let mut app = open_rules_app(vec![
+            rule("direct", &["one.example"], &[]),
+            rule("proxy", &["two.example"], &[]),
+        ]);
+        assert!(matches!(
+            press(&mut app, KeyCode::Char(']')),
+            Some(Effect::SetRoutingRules(_))
+        ));
+        assert_eq!(app.rules_cursor, 0);
+        app.apply(Msg::RoutingDone(Err("нельзя".to_owned())));
+        assert_eq!(app.rules_cursor, 0);
+        assert_eq!(app.rules.as_ref().unwrap().rules[0].action, "direct");
     }
 
     #[test]

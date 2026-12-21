@@ -49,8 +49,6 @@ struct Job {
     /// Адреса замера по порядку: основной и запасные.
     addresses: Vec<speedtest::Address>,
     target: NodeTarget,
-    /// Закрепление, которое было до теста; вернётся в конце, при любом исходе.
-    previous: Option<PinTarget>,
     reply: Reply,
     apply_timeout: Duration,
     measure_limit: Duration,
@@ -68,11 +66,11 @@ impl Daemon {
                 return;
             }
         };
-        let previous = stored_pin(&self.store, &self.config);
         let pin = selection::pin_from_id(&node.id).unwrap_or(PinTarget {
             subscription: node.subscription.clone(),
             node: node.name.clone(),
         });
+        self.speedtest_previous_selection = self.selector.current_id().map(str::to_owned);
         self.selector.set_pin(Some(pin));
         self.next_select = Instant::now();
         self.speedtest_active = true;
@@ -86,7 +84,6 @@ impl Daemon {
                 id: node.id,
                 tag: node.tag,
             },
-            previous,
             reply,
             apply_timeout: APPLY_TIMEOUT,
             measure_limit: MEASURE_LIMIT,
@@ -95,15 +92,39 @@ impl Daemon {
         tokio::spawn(run(job));
     }
 
-    /// Возвращает закрепление, которое было до теста, сохраняет удачный замер и
-    /// подтверждает это задаче теста.
+    /// Возвращает закрепление из текущих настроек и сохранённого файла, сохраняет
+    /// удачный замер и подтверждает это задаче теста. Переданное из задачи `pin` не
+    /// используется: за время теста закрепление могли поменять через reload.
     pub(super) fn finish_speedtest(
         &mut self,
-        pin: Option<PinTarget>,
+        _pin: Option<PinTarget>,
         measured: Option<SpeedSample>,
         ack: oneshot::Sender<()>,
     ) {
         self.speedtest_active = false;
+        let pin = stored_pin(&self.store, &self.config);
+        if measured.is_none() && pin.is_none() {
+            if let Some(previous) = self.speedtest_previous_selection.take() {
+                let now = selection::now();
+                let present = self
+                    .selector
+                    .snapshot(now)
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == previous);
+                if present
+                    && self.selector.current_id() != Some(previous.as_str())
+                    && let Some(target) = selection::pin_from_id(&previous)
+                {
+                    // Возвращаем прежний выбранный узел без ручного закрепления:
+                    // следующий шаг выбора не должен оставлять узел теста.
+                    self.selector.set_pin(Some(target));
+                    let _ = self.selector.step(now, &[]);
+                }
+            }
+        } else {
+            self.speedtest_previous_selection = None;
+        }
         self.selector.set_pin(pin);
         if let Some(sample) = measured {
             self.record_speed(sample);
@@ -152,7 +173,6 @@ async fn run(job: Job) {
         request,
         addresses,
         target,
-        previous,
         reply,
         apply_timeout,
         measure_limit,
@@ -188,7 +208,7 @@ async fn run(job: Job) {
         .as_ref()
         .ok()
         .and_then(|result| speed_sample(&target, result));
-    restore(&shared, previous, measured).await;
+    restore(&shared, measured).await;
     shared.end_speedtest();
     let answer = match outcome {
         Ok(result) => {
@@ -227,16 +247,27 @@ async fn measure(
         proxy_authorization: Some(speedtest::proxy_authorization(&inbound.credentials)),
         ..Client::default()
     };
-    let mut pool = addresses;
+    let mut start = 0usize;
     let mut runs = Vec::new();
     let mut used = None;
     for (index, streams) in speedtest::runs(request.streams).into_iter().enumerate() {
         let share = speedtest::share(request.size, streams);
-        let (run, position) =
-            measure_run(shared, &base, pool, index + 1, streams, share, limit, stop).await?;
-        // Следующий замер сначала пробует тот адрес, с которого пошёл этот.
-        pool = &pool[position..];
-        used = pool.first().cloned();
+        let (run, position) = measure_run(
+            shared,
+            &base,
+            addresses,
+            start,
+            index + 1,
+            streams,
+            share,
+            limit,
+            stop,
+        )
+        .await?;
+        // Следующий замер сначала пробует тот адрес, с которого пошёл этот, но
+        // сохраняет весь список: прежние адреса остаются запасными по кругу.
+        start = position;
+        used = addresses.get(position).cloned();
         runs.push(run);
     }
     let address = used.context("нет адреса для замера")?;
@@ -256,13 +287,15 @@ enum Attempt {
     Retry(String),
 }
 
-/// Один замер: все потоки параллельно. Если адрес подвёл, замер повторяется с запасным, но
-/// не дольше `limit`. Возвращает замер и место адреса, с которого он пошёл, в `addresses`.
+/// Один замер: все потоки параллельно. Если адрес подвёл, замер повторяется с запасным,
+/// начиная с `start` и далее по кругу, но не дольше `limit`. Возвращает замер и место
+/// адреса, с которого он пошёл, в `addresses`.
 #[allow(clippy::too_many_arguments)]
 async fn measure_run(
     shared: &Shared,
     base: &Client,
     addresses: &[speedtest::Address],
+    start: usize,
     index: usize,
     streams: u8,
     share: u64,
@@ -272,7 +305,11 @@ async fn measure_run(
     shared.speedtest_step(index, 0);
     let deadline = Instant::now() + limit;
     let mut reason = "нет адресов для замера".to_owned();
-    for (position, address) in addresses.iter().enumerate() {
+    for offset in 0..addresses.len() {
+        let position = (start + offset) % addresses.len();
+        let Some(address) = addresses.get(position) else {
+            continue;
+        };
         if job_stop.load(Ordering::Relaxed) {
             bail!("тест отменён");
         }
@@ -381,10 +418,22 @@ async fn attempt(
     if let Some(text) = failure {
         return Ok(Attempt::Retry(text));
     }
-    if address.builtin && samples.iter().any(|sample| sample.short) {
+    // Короткий ответ или обрыв с частью тела не даёт полноценного замера: встроенный
+    // адрес уступает запасному, а свой без MIN_BYTES считается сбоем.
+    let incomplete = samples
+        .iter()
+        .any(|sample| sample.short || sample.bytes < share);
+    if address.builtin && incomplete {
         return Ok(Attempt::Retry("файл короче замера".to_owned()));
     }
-    Ok(Attempt::Done(speedtest::summarize(streams, &samples)))
+    let run = speedtest::summarize(streams, &samples);
+    if incomplete && run.bytes < speedtest::MIN_BYTES {
+        return Ok(Attempt::Retry(format!(
+            "замер короче {} КиБ",
+            speedtest::MIN_BYTES / 1024
+        )));
+    }
+    Ok(Attempt::Done(run))
 }
 
 /// Ждёт, пока xray применит узел: иначе замер пошёл бы через прежний узел.
@@ -440,10 +489,11 @@ fn mbps_to_bps(mbps: f64) -> Option<u64> {
 }
 
 /// Отправляет демону команду вернуть закрепление и сохранить замер, ждёт подтверждения.
-async fn restore(shared: &Shared, previous: Option<PinTarget>, measured: Option<SpeedSample>) {
+/// Само закрепление демон берёт из текущих настроек и сохранённого файла.
+async fn restore(shared: &Shared, measured: Option<SpeedSample>) {
     let (ack, acked) = oneshot::channel();
     if shared.command(Command::SpeedtestRestore {
-        pin: previous,
+        pin: None,
         measured,
         ack,
     }) {
@@ -600,10 +650,6 @@ mod tests {
     async fn a_failed_test_still_gives_the_pin_back() {
         let (shared, mut commands) = Shared::new(status());
         assert!(shared.begin_speedtest(1));
-        let previous = Some(PinTarget {
-            subscription: "main".to_owned(),
-            node: "NL-2".to_owned(),
-        });
         let (reply, answer) = oneshot::channel();
         tokio::spawn(run(Job {
             shared: Arc::clone(&shared),
@@ -614,16 +660,14 @@ mod tests {
             request: request(Some(1), None),
             addresses: speedtest::addresses(None),
             target: target(),
-            previous: previous.clone(),
             reply,
             apply_timeout: Duration::from_millis(50),
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
         }));
-        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
-        assert_eq!(pin, previous);
         let _ = ack.send(());
         let refusal = answer.await.unwrap().unwrap_err();
         assert!(
@@ -648,16 +692,14 @@ mod tests {
             request: request(Some(1), Some("http://203.0.113.7:8080/file")),
             addresses: speedtest::addresses(Some("http://203.0.113.7:8080/file")),
             target: target(),
-            previous: None,
             reply,
             apply_timeout: Duration::from_secs(5),
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
         }));
-        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
-        assert_eq!(pin, None);
         let _ = ack.send(());
         let result = answer.await.unwrap().unwrap();
         assert_eq!(result.node, "main/NL-1");
@@ -689,7 +731,6 @@ mod tests {
                 fallback("http://203.0.113.7:8080/free"),
             ],
             target: target(),
-            previous: None,
             reply,
             apply_timeout: Duration::from_secs(5),
             measure_limit: MEASURE_LIMIT,
@@ -702,6 +743,73 @@ mod tests {
         let result = answer.await.unwrap().unwrap();
         assert_eq!(result.runs[0].bytes, 4);
         assert!(result.url.ends_with("…free"), "{}", result.url);
+    }
+
+    #[tokio::test]
+    async fn a_fallback_measure_keeps_the_full_list_and_wraps_from_its_start() {
+        let (shared, _commands) = Shared::new(status());
+        shared.set_xray_pin(Some("node-001-main".to_owned()));
+        assert!(shared.begin_speedtest(1));
+        let port = fake_proxy(&[
+            ("/first", Served::Body("0123456789")),
+            ("/second", Served::Status("429 Too Many Requests")),
+        ]);
+        let proxy = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let base = Client {
+            proxy: Some(proxy),
+            total_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(5),
+            ..Client::default()
+        };
+        let addresses = vec![
+            fallback("http://203.0.113.7:8080/first"),
+            fallback("http://203.0.113.7:8080/second"),
+        ];
+        let stop = AtomicBool::new(false);
+        let (run, position) =
+            measure_run(&shared, &base, &addresses, 1, 1, 1, 4, MEASURE_LIMIT, &stop)
+                .await
+                .unwrap();
+        assert_eq!(position, 0, "после отказа второго адрес вернулся к первому");
+        assert_eq!(run.bytes, 4);
+        shared.end_speedtest();
+    }
+
+    #[tokio::test]
+    async fn a_custom_short_answer_below_min_bytes_is_an_error() {
+        let (shared, mut commands) = Shared::new(status());
+        shared.set_xray_pin(Some("node-001-main".to_owned()));
+        assert!(shared.begin_speedtest(1));
+        let port = fake_proxy(&[("/short", Served::Body("0123456789"))]);
+        let (reply, answer) = oneshot::channel();
+        tokio::spawn(run(Job {
+            shared: Arc::clone(&shared),
+            inbound: SpeedtestInbound {
+                port,
+                ..speedtest::test_inbound()
+            },
+            request: SpeedtestRequest {
+                node: None,
+                size: 1_000_000,
+                streams: Some(1),
+                url: None,
+            },
+            addresses: vec![custom("http://203.0.113.7:8080/short")],
+            target: target(),
+            reply,
+            apply_timeout: Duration::from_secs(5),
+            measure_limit: MEASURE_LIMIT,
+            cancel: Arc::new(Notify::new()),
+        }));
+        let Some(Command::SpeedtestRestore { ack, .. }) = commands.recv().await else {
+            panic!("закрепление не возвращено");
+        };
+        let _ = ack.send(());
+        let refusal = answer.await.unwrap().unwrap_err();
+        assert!(
+            matches!(refusal, Refusal::Unavailable(ref text) if text.contains("короче")),
+            "{refusal:?}"
+        );
     }
 
     #[tokio::test]
@@ -725,7 +833,6 @@ mod tests {
             },
             addresses: vec![custom("http://203.0.113.7:8080/slow")],
             target: target(),
-            previous: None,
             reply,
             apply_timeout: Duration::from_secs(5),
             measure_limit: Duration::from_secs(1),
@@ -762,7 +869,6 @@ mod tests {
             },
             addresses: vec![custom("http://203.0.113.7:8080/silent")],
             target: target(),
-            previous: None,
             reply,
             apply_timeout: Duration::from_secs(5),
             measure_limit: Duration::from_millis(300),
@@ -780,10 +886,6 @@ mod tests {
     async fn cancelling_a_test_gives_the_pin_back_at_once() {
         let (shared, mut commands) = Shared::new(status());
         assert!(shared.begin_speedtest(1));
-        let previous = Some(PinTarget {
-            subscription: "main".to_owned(),
-            node: "NL-2".to_owned(),
-        });
         let (reply, answer) = oneshot::channel();
         tokio::spawn(run(Job {
             shared: Arc::clone(&shared),
@@ -791,17 +893,15 @@ mod tests {
             request: request(Some(1), None),
             addresses: speedtest::addresses(None),
             target: target(),
-            previous: previous.clone(),
             reply,
             apply_timeout: Duration::from_secs(60),
             measure_limit: MEASURE_LIMIT,
             cancel: shared.speedtest_cancel_handle().unwrap_or_default(),
         }));
         assert!(shared.cancel_speedtest());
-        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
-        assert_eq!(pin, previous);
         let _ = ack.send(());
         let refusal = answer.await.unwrap().unwrap_err();
         assert!(
@@ -892,10 +992,6 @@ mod tests {
         shared.set_xray_pin(Some("node-001-main".to_owned()));
         assert!(shared.begin_speedtest(1));
         let port = fake_proxy(&[("/stall", Served::Stall(1000))]);
-        let previous = Some(PinTarget {
-            subscription: "main".to_owned(),
-            node: "NL-2".to_owned(),
-        });
         let (reply, answer) = oneshot::channel();
         tokio::spawn(run(Job {
             shared: Arc::clone(&shared),
@@ -911,7 +1007,6 @@ mod tests {
             },
             addresses: vec![custom("http://203.0.113.7:8080/stall")],
             target: target(),
-            previous: previous.clone(),
             reply,
             apply_timeout: Duration::from_secs(5),
             measure_limit: Duration::from_secs(5),
@@ -920,10 +1015,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let started = Instant::now();
         assert!(shared.cancel_speedtest());
-        let Some(Command::SpeedtestRestore { pin, ack, .. }) = commands.recv().await else {
+        let Some(Command::SpeedtestRestore { ack, .. }) = commands.recv().await else {
             panic!("закрепление не возвращено");
         };
-        assert_eq!(pin, previous);
         let _ = ack.send(());
         let refusal = answer.await.unwrap().unwrap_err();
         assert!(

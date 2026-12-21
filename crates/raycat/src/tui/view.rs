@@ -1096,8 +1096,25 @@ fn rules_popup(canvas: &mut Canvas<'_>, app: &mut App) {
     let rules = app.rules.as_ref().map(|rules| rules.rules.clone());
     let error = app.rules_error.clone();
     let loading = app.rules_loading;
-    match (rules, error) {
-        (Some(rules), _) if !rules.is_empty() => {
+    match (loading, error, rules) {
+        (true, _, _) => {
+            inner.put(0, 0, "Загрузка правил…", inner_width, Tone::Dim);
+        }
+        (false, Some(error), _) => {
+            for (row, line) in wrap(&error, inner_width, body_rows).into_iter().enumerate() {
+                inner.put(0, row, &line, inner_width, Tone::Red);
+            }
+            if body_rows > 2 {
+                inner.put(
+                    0,
+                    body_rows - 1,
+                    "r — повторить загрузку",
+                    inner_width,
+                    Tone::Yellow,
+                );
+            }
+        }
+        (false, None, Some(rules)) if !rules.is_empty() => {
             app.rules_cursor = app.rules_cursor.min(rules.len() - 1);
             if app.rules_cursor < app.rules_offset {
                 app.rules_offset = app.rules_cursor;
@@ -1128,35 +1145,23 @@ fn rules_popup(canvas: &mut Canvas<'_>, app: &mut App) {
                 }
             }
         }
-        (_, Some(error)) => {
-            for (row, line) in wrap(&error, inner_width, body_rows).into_iter().enumerate() {
-                inner.put(0, row, &line, inner_width, Tone::Red);
-            }
-            if body_rows > 2 {
-                inner.put(
-                    0,
-                    body_rows - 1,
-                    "r — повторить загрузку",
-                    inner_width,
-                    Tone::Yellow,
-                );
-            }
+        (false, None, Some(_)) => {
+            inner.put(
+                0,
+                0,
+                "Своих правил нет. Нажмите a, чтобы добавить.",
+                inner_width,
+                Tone::Dim,
+            );
         }
-        (Some(rules), None) if rules.is_empty() => {
-            let text = if loading {
-                "Загрузка правил…"
-            } else {
-                "Своих правил нет. Нажмите a, чтобы добавить."
-            };
-            inner.put(0, 0, text, inner_width, Tone::Dim);
-        }
-        _ => {
-            let text = if loading {
-                "Загрузка правил…"
-            } else {
-                "Правила ещё не загружены. Нажмите r."
-            };
-            inner.put(0, 0, text, inner_width, Tone::Dim);
+        (false, None, None) => {
+            inner.put(
+                0,
+                0,
+                "Правила ещё не загружены. Нажмите r.",
+                inner_width,
+                Tone::Dim,
+            );
         }
     }
     if footer_row >= body_rows {
@@ -2286,6 +2291,23 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("демон не ответил"), "{text}");
         assert!(text.contains("r — повторить загрузку"), "{text}");
+
+        app.rules = Some(raycat_proto::RoutingRules {
+            rules: vec![raycat_proto::RoutingRuleSpec {
+                action: "direct".to_owned(),
+                domains: vec!["stale.example".to_owned()],
+                ips: Vec::new(),
+            }],
+        });
+        app.rules_error = Some("сеть пропала".to_owned());
+        let lines = screen(&mut app, 100, 24);
+        let text = lines.join("\n");
+        assert!(text.contains("сеть пропала"), "{text}");
+        assert!(text.contains("r — повторить загрузку"), "{text}");
+        assert!(
+            !text.contains("stale.example"),
+            "устаревшие правила не должны прятать ошибку: {text}"
+        );
     }
 
     #[test]

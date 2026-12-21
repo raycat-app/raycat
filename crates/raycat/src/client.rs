@@ -19,6 +19,9 @@ use tokio::net::UnixStream;
 use crate::util::sanitize;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Демон ждёт команду до 150 с, а применение настроек может ждать guard и netfilter:
+/// изменение не должно обрываться на клиенте раньше, чем демон применит его.
+const MUTATION_TIMEOUT: Duration = Duration::from_secs(180);
 /// Демон ждёт обновление подписки до 150 с.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Тест скорости: два замера по минуте и ожидание узла.
@@ -105,6 +108,11 @@ impl Client {
         Self { socket, timeout }
     }
 
+    /// Тайм-аут изменяющих запросов: не меньше времени ожидания команды демоном.
+    fn mutation_timeout(&self) -> Duration {
+        self.timeout.max(MUTATION_TIMEOUT)
+    }
+
     pub(crate) async fn status(&self) -> Result<Status, ClientError> {
         self.call("GET", "/v1/status", None, self.timeout).await
     }
@@ -117,12 +125,13 @@ impl Client {
         let body = json_body(&PinRequest {
             node: node.to_owned(),
         })?;
-        self.call("POST", "/v1/pin", Some(&body), self.timeout)
+        self.call("POST", "/v1/pin", Some(&body), self.mutation_timeout())
             .await
     }
 
     pub(crate) async fn unpin(&self) -> Result<Pinned, ClientError> {
-        self.call("DELETE", "/v1/pin", None, self.timeout).await
+        self.call("DELETE", "/v1/pin", None, self.mutation_timeout())
+            .await
     }
 
     /// Обновляет подписку или все сразу и ждёт результата.
@@ -159,13 +168,19 @@ impl Client {
         patch: &SettingsPatch,
     ) -> Result<Reloaded, ClientError> {
         let body = json_body(patch)?;
-        self.call("PATCH", "/v1/settings", Some(&body), self.timeout)
-            .await
+        self.call(
+            "PATCH",
+            "/v1/settings",
+            Some(&body),
+            self.mutation_timeout(),
+        )
+        .await
     }
 
     /// Перечитывает файл настроек (`POST /v1/reload`).
     pub(crate) async fn reload(&self) -> Result<Reloaded, ClientError> {
-        self.call("POST", "/v1/reload", None, self.timeout).await
+        self.call("POST", "/v1/reload", None, self.mutation_timeout())
+            .await
     }
 
     pub(crate) async fn add_subscription(
@@ -173,8 +188,13 @@ impl Client {
         request: &SubscriptionAdd,
     ) -> Result<Reloaded, ClientError> {
         let body = json_body(request)?;
-        self.call("POST", "/v1/subscriptions", Some(&body), self.timeout)
-            .await
+        self.call(
+            "POST",
+            "/v1/subscriptions",
+            Some(&body),
+            self.mutation_timeout(),
+        )
+        .await
     }
 
     pub(crate) async fn edit_subscription(
@@ -182,8 +202,13 @@ impl Client {
         request: &SubscriptionEdit,
     ) -> Result<Reloaded, ClientError> {
         let body = json_body(request)?;
-        self.call("PATCH", "/v1/subscriptions", Some(&body), self.timeout)
-            .await
+        self.call(
+            "PATCH",
+            "/v1/subscriptions",
+            Some(&body),
+            self.mutation_timeout(),
+        )
+        .await
     }
 
     pub(crate) async fn remove_subscription(
@@ -191,8 +216,13 @@ impl Client {
         request: &SubscriptionRef,
     ) -> Result<Reloaded, ClientError> {
         let body = json_body(request)?;
-        self.call("DELETE", "/v1/subscriptions", Some(&body), self.timeout)
-            .await
+        self.call(
+            "DELETE",
+            "/v1/subscriptions",
+            Some(&body),
+            self.mutation_timeout(),
+        )
+        .await
     }
 
     pub(crate) async fn routing_rules(&self) -> Result<RoutingRules, ClientError> {
@@ -204,13 +234,13 @@ impl Client {
         rules: &RoutingRules,
     ) -> Result<Reloaded, ClientError> {
         let body = json_body(rules)?;
-        self.call("PUT", "/v1/routing", Some(&body), self.timeout)
+        self.call("PUT", "/v1/routing", Some(&body), self.mutation_timeout())
             .await
     }
 
     /// Прерывает идущий тест скорости; `false`, если теста нет.
     pub(crate) async fn speedtest_cancel(&self) -> Result<bool, ClientError> {
-        self.call("DELETE", "/v1/speedtest", None, self.timeout)
+        self.call("DELETE", "/v1/speedtest", None, self.mutation_timeout())
             .await
     }
 
@@ -832,6 +862,27 @@ mod tests {
         let client = Client::with_timeout(socket, Duration::from_millis(100));
         let error = client.status().await.unwrap_err();
         assert!(matches!(error, ClientError::TimedOut), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_mutation_waits_longer_than_the_short_read_timeout() {
+        let temp = TempDir::new("client-mutation-timeout");
+        let socket = temp.path().join("raycat.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let held = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(held);
+        });
+        let client = Client::with_timeout(socket, Duration::from_millis(100));
+        assert!(client.mutation_timeout() > Duration::from_secs(150));
+        let task = tokio::spawn(async move { client.reload().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "изменение не должно обрываться по короткому тайм-ауту чтения"
+        );
+        task.abort();
     }
 
     #[tokio::test]

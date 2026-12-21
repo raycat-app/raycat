@@ -312,6 +312,10 @@ fn lock_netfilter() -> Result<NetfilterLock> {
 
 impl Daemon {
     async fn install_gateway(&mut self, rules: &Rules) -> Result<()> {
+        #[cfg(test)]
+        if self.gateway_test == GatewayTest::Stub {
+            return Ok(());
+        }
         let rules = rules.clone();
         self.netfilter
             .run(
@@ -323,6 +327,10 @@ impl Daemon {
     }
 
     async fn replace_gateway(&mut self, old: &Rules, new: &Rules) -> Result<()> {
+        #[cfg(test)]
+        if self.gateway_test == GatewayTest::Stub {
+            return Ok(());
+        }
         let (old, new) = (old.clone(), new.clone());
         self.netfilter
             .run(
@@ -334,6 +342,10 @@ impl Daemon {
     }
 
     async fn remove_gateway(&mut self, rules: &Rules) -> Result<()> {
+        #[cfg(test)]
+        if self.gateway_test == GatewayTest::Stub {
+            return Ok(());
+        }
         let rules = rules.clone();
         self.netfilter
             .run(
@@ -416,6 +428,16 @@ enum Restart {
     At(Instant),
 }
 
+/// Тестовый режим операций с правилами перехвата в `Daemon`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewayTest {
+    /// Обычный вызов `nft`/`ip`.
+    System,
+    /// Операции считаются успешными без вызова `nft`/`ip`.
+    Stub,
+}
+
 struct Daemon {
     config: Config,
     /// Файл настроек: его перечитывают `POST /v1/reload` и `PATCH /v1/settings`.
@@ -429,6 +451,8 @@ struct Daemon {
     speedtest: SpeedtestInbound,
     /// Тест скорости идёт: закрепление узла меняется только им и не записывается на диск.
     speedtest_active: bool,
+    /// Узел, выбранный до временного закрепления теста: вернётся после неудачного теста.
+    speedtest_previous_selection: Option<String>,
     subs: Vec<Sub>,
     process: Process,
     /// Конфиг, который записан для xray, и число узлов в нём.
@@ -447,6 +471,9 @@ struct Daemon {
     /// Тест: замена правил перехвата отказывает с этим текстом, как если бы netfilter молчал.
     #[cfg(test)]
     rules_refusal: Option<&'static str>,
+    /// Тест: операции netfilter считаются успешными без вызова `nft`/`ip`.
+    #[cfg(test)]
+    gateway_test: GatewayTest,
     next_guard: Instant,
     /// Когда в следующий раз пересчитать автоматическую локальную сеть.
     next_lan_check: Instant,
@@ -575,6 +602,7 @@ impl Daemon {
             api_socket,
             speedtest,
             speedtest_active: false,
+            speedtest_previous_selection: None,
             subs,
             process,
             applied: None,
@@ -587,6 +615,8 @@ impl Daemon {
             _netfilter_lock: netfilter_lock,
             #[cfg(test)]
             rules_refusal: None,
+            #[cfg(test)]
+            gateway_test: GatewayTest::System,
             next_guard: now + gateway::GUARD_INTERVAL,
             next_lan_check: now + gateway::LAN_REFRESH_INTERVAL,
             lan_refresh_interval: gateway::LAN_REFRESH_INTERVAL,
@@ -734,6 +764,10 @@ impl Daemon {
             let first = self.applied.is_none();
             // Теги узлов в запущенном xray теперь не те: выбор ждёт его перезапуска.
             self.xray_current = false;
+            // Старый тег в балансировщике относится к прежнему конфигу: тест скорости
+            // не должен принять его за применение нового узла.
+            self.pinned_in_xray = None;
+            self.shared.set_xray_pin(None);
             self.applied = Some(plan.json);
             self.applied_nodes = plan.nodes;
             if first {
@@ -3152,6 +3186,194 @@ mod tests {
         });
         assert_eq!(daemon.gateway, Some(late_rules));
     }
+    #[test]
+    fn apply_config_reconcile_failure_rolls_back_runtime_and_gateway() {
+        let temp = TempDir::new("apply-rollback");
+        let mut daemon = daemon_with(
+            &["a", "b"],
+            "[mode]\ntype = \"gateway\"\nkill_switch = true\n",
+            &temp,
+        );
+        daemon.gateway_test = GatewayTest::Stub;
+        daemon.load_caches();
+        daemon.finished("a", applied(ONE));
+        daemon.finished("b", applied(TWO));
+        daemon.restart = Restart::Idle;
+        daemon.shared.set_xray_pin(Some("node-old".to_owned()));
+        daemon.pinned_in_xray = Some("node-old".to_owned());
+        let before_config = daemon.config.clone();
+        let before_gateway = daemon.gateway.clone();
+        let before_applied = daemon.applied.clone();
+        let before_settings = daemon.selector.settings().clone();
+        let before_next_select = daemon.next_select;
+        let before_pin = daemon.shared.xray_pin();
+        let before_order: Vec<String> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.name().to_owned())
+            .collect();
+        let before_sources: Vec<_> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.config().clone())
+            .collect();
+        let before_nodes = daemon.node_details.clone();
+
+        let xray_file = temp.path().join("xray.json");
+        std::fs::remove_file(&xray_file).unwrap();
+        std::fs::create_dir(&xray_file).unwrap();
+
+        let mut text = subs_text(&["b", "a"]);
+        text = text.replacen(
+            "priority = [\"Two\"]\n",
+            "priority = [\"Two\"]\ndeny = [\"One\"]\n",
+            1,
+        );
+        text.push_str(
+            "[selection]\nfailures = 9\n\n[mode]\ntype = \"gateway\"\nkill_switch = false\n",
+        );
+        let next = Config::from_toml_str(&text, &Env::new()).unwrap();
+        let error = run(daemon.apply_config(&next)).unwrap_err();
+        assert!(
+            matches!(&error, Refusal::Unavailable(text) if text.contains("не удалось записать конфиг xray")),
+            "{error:?}"
+        );
+
+        assert_eq!(daemon.config, before_config);
+        assert_eq!(daemon.gateway, before_gateway);
+        assert_eq!(daemon.applied, before_applied);
+        assert_eq!(daemon.selector.settings(), &before_settings);
+        assert_eq!(daemon.next_select, before_next_select);
+        assert_eq!(daemon.restart, Restart::Idle);
+        assert_eq!(daemon.node_details, before_nodes);
+        assert_eq!(daemon.shared.xray_pin(), before_pin);
+        assert_eq!(daemon.pinned_in_xray.as_deref(), Some("node-old"));
+        let order: Vec<String> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.name().to_owned())
+            .collect();
+        assert_eq!(order, before_order);
+        let sources: Vec<_> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.config().clone())
+            .collect();
+        assert_eq!(sources, before_sources);
+    }
+
+    #[test]
+    fn patch_reports_saved_but_not_applied_and_keeps_previous_runtime() {
+        let temp = TempDir::new("patch-rollback");
+        let (mut daemon, path) = file_daemon(&temp, &config_text("", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.restart = Restart::Idle;
+        let before_config = daemon.config.clone();
+        let before_applied = daemon.applied.clone();
+        let before_settings = daemon.selector.settings().clone();
+        let xray_file = temp.path().join("xray.json");
+        std::fs::remove_file(&xray_file).unwrap();
+        std::fs::create_dir(&xray_file).unwrap();
+
+        let deny = SettingChange {
+            table: None,
+            subscription: Some("a".to_owned()),
+            key: "deny".to_owned(),
+            value: SettingValue::Texts(vec!["Two".to_owned()]),
+        };
+        let error = run(daemon.patch(patch(vec![deny], false))).unwrap_err();
+        let Refusal::Unavailable(text) = error else {
+            panic!("ожидался отказ Unavailable");
+        };
+        assert!(text.starts_with("сохранено, но не применено:"), "{text}");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("deny = [\"Two\"]")
+        );
+        assert_eq!(daemon.config, before_config);
+        assert_eq!(daemon.applied, before_applied);
+        assert_eq!(daemon.selector.settings(), &before_settings);
+        assert_eq!(daemon.restart, Restart::Idle);
+    }
+
+    #[test]
+    fn finishing_a_speedtest_uses_the_current_pin_not_the_captured_one() {
+        let temp = TempDir::new("speedtest-pin-finish");
+        let (mut daemon, _path) =
+            file_daemon(&temp, &config_text("", "[selection]\npin = \"a/Two\"\n"));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.speedtest_active = true;
+        let temporary = PinTarget {
+            subscription: "a".to_owned(),
+            node: "One".to_owned(),
+        };
+        daemon.selector.set_pin(Some(temporary.clone()));
+        let next = parsed(&config_text("", "[selection]\npin = \"a/One\"\n"));
+        run(daemon.apply_config(&next)).unwrap();
+        assert_eq!(daemon.selector.settings().pin, Some(temporary));
+
+        let stale = Some(PinTarget {
+            subscription: "a".to_owned(),
+            node: "Two".to_owned(),
+        });
+        let (ack, mut done) = oneshot::channel();
+        daemon.finish_speedtest(stale, None, ack);
+        assert!(done.try_recv().is_ok());
+        assert_eq!(
+            daemon.selector.settings().pin,
+            Some(PinTarget {
+                subscription: "a".to_owned(),
+                node: "One".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_speedtest_returns_to_the_previously_selected_node() {
+        let temp = TempDir::new("speedtest-previous-selection");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        let previous = daemon
+            .selector
+            .step(selection::now(), &[])
+            .selected_id
+            .unwrap();
+        assert_eq!(previous, "a/Two");
+        daemon.speedtest_active = true;
+        daemon.speedtest_previous_selection = Some(previous.clone());
+        daemon.selector.set_pin(Some(PinTarget {
+            subscription: "a".to_owned(),
+            node: "One".to_owned(),
+        }));
+        let _ = daemon.selector.step(selection::now(), &[]);
+        assert_eq!(daemon.selector.current_id(), Some("a/One"));
+
+        let (ack, mut done) = oneshot::channel();
+        daemon.finish_speedtest(None, None, ack);
+        assert!(done.try_recv().is_ok());
+        assert_eq!(daemon.selector.settings().pin, None);
+        assert_eq!(daemon.selector.current_id(), Some(previous.as_str()));
+    }
+
+    #[test]
+    fn a_config_change_clears_the_stale_xray_pin() {
+        let temp = TempDir::new("reconcile-clears-xray-pin");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.shared.set_xray_pin(Some("node-001-main".to_owned()));
+        daemon.pinned_in_xray = Some("node-001-main".to_owned());
+        let reloaded =
+            run(daemon.apply_config(&parsed(&config_text("deny = [\"Two\"]\n", "")))).unwrap();
+        assert!(reloaded.xray_restart);
+        assert_eq!(daemon.shared.xray_pin(), None);
+        assert_eq!(daemon.pinned_in_xray, None);
+    }
+
     #[test]
     fn apply_config_reuses_lan_rules_when_the_lan_section_did_not_change() {
         let temp = TempDir::new("lan-reuse");

@@ -359,6 +359,11 @@ async fn session(socket: PathBuf, setup: Setup) -> Result<()> {
             Wake::Quit => app.quit = true,
         }
     }
+    if let Some(handle) = runner.speed.take() {
+        handle.abort();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(1), runner.client.speedtest_cancel()).await;
+    }
     Ok(())
 }
 
