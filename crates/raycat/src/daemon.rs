@@ -2050,6 +2050,138 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_is_added_edited_and_removed_through_the_file() {
+        let temp = TempDir::new("sub-crud");
+        let text = config_text("", "");
+        let (mut daemon, path) = file_daemon(&temp, &text);
+        let edited = run(daemon.edit_subscription(raycat_proto::SubscriptionEdit {
+            name: "a".to_owned(),
+            url: Some("https://new.example.com/sub/token7777".to_owned()),
+            app: None,
+            platform: None,
+        }))
+        .unwrap();
+        assert!(!edited.changed);
+        assert_eq!(
+            edited.restart_required,
+            ["subscription.a: url, app, platform, seed"]
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("token7777"));
+        assert!(!written.contains("token1234"));
+
+        let added = run(daemon.add_subscription(raycat_proto::SubscriptionAdd {
+            name: "backup".to_owned(),
+            url: "https://b.example.com/sub/token9999".to_owned(),
+            app: "happ".to_owned(),
+            platform: "windows".to_owned(),
+        }))
+        .unwrap();
+        assert!(!added.changed);
+        assert_eq!(added.restart_required, ["subscription (состав)"]);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("name = \"backup\""));
+        assert!(written.contains("token9999"));
+        assert_eq!(daemon.config.subscriptions.len(), 1);
+
+        let removed = run(daemon.remove_subscription(raycat_proto::SubscriptionRef {
+            name: "backup".to_owned(),
+        }))
+        .unwrap();
+        // В файле всё ещё новая ссылка подписки «a»: она применится после перезапуска.
+        assert_eq!(
+            removed.restart_required,
+            ["subscription.a: url, app, platform, seed"]
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("name = \"backup\""));
+        assert!(written.contains("name = \"a\""));
+
+        let before = std::fs::read_to_string(&path).unwrap();
+        let error = run(daemon.remove_subscription(raycat_proto::SubscriptionRef {
+            name: "a".to_owned(),
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Refusal::Invalid(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn invalid_subscription_edits_are_refused_without_touching_the_file() {
+        let temp = TempDir::new("sub-invalid");
+        let text = config_text("", "");
+        let (mut daemon, path) = file_daemon(&temp, &text);
+        let error = run(daemon.edit_subscription(raycat_proto::SubscriptionEdit {
+            name: "a".to_owned(),
+            url: Some("https://new.example.com/sub/token7777".to_owned()),
+            app: Some("incy".to_owned()),
+            platform: Some("windows".to_owned()),
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Refusal::Invalid(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let error = run(daemon.add_subscription(raycat_proto::SubscriptionAdd {
+            name: "a".to_owned(),
+            url: "https://b.example.com/sub/token9999".to_owned(),
+            app: "happ".to_owned(),
+            platform: "windows".to_owned(),
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Refusal::Invalid(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn routing_rules_are_read_and_replaced_live() {
+        let temp = TempDir::new("routing-rules");
+        let extra = "\n[routing]\nru_direct = true\n\n[[routing.rule]]\ndomains = [\"example.com\"]\naction = \"direct\"\n";
+        let mut daemon = daemon_with(&["a"], extra, &temp);
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, config_text("", extra)).unwrap();
+        daemon.file = ConfigFile {
+            path: Some(path.clone()),
+            env: Env::new(),
+            root: false,
+        };
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        assert_eq!(daemon.routing_rules().rules.len(), 1);
+        assert_eq!(daemon.routing_rules().rules[0].action, "direct");
+        let reloaded = run(daemon.set_routing_rules(raycat_proto::RoutingRules {
+            rules: vec![
+                raycat_proto::RoutingRuleSpec {
+                    action: "direct".to_owned(),
+                    domains: vec!["example.com".to_owned()],
+                    ips: Vec::new(),
+                },
+                raycat_proto::RoutingRuleSpec {
+                    action: "proxy".to_owned(),
+                    domains: vec!["*.example.org".to_owned()],
+                    ips: vec!["10.0.0.0/8".to_owned()],
+                },
+            ],
+        }))
+        .unwrap();
+        assert!(reloaded.changed);
+        assert!(reloaded.xray_restart);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("*.example.org"));
+        assert!(written.contains("10.0.0.0/8"));
+        assert_eq!(daemon.config.routing.rules.len(), 2);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let error = run(daemon.set_routing_rules(raycat_proto::RoutingRules {
+            rules: vec![raycat_proto::RoutingRuleSpec {
+                action: "direct".to_owned(),
+                domains: vec!["плохой".to_owned()],
+                ips: Vec::new(),
+            }],
+        }))
+        .unwrap_err();
+        assert!(matches!(error, Refusal::Invalid(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
     fn settings_say_where_each_value_comes_from() {
         let temp = TempDir::new("settings-view");
         let path = temp.path().join("config.toml");

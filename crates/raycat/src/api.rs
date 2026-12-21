@@ -24,8 +24,9 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use raycat_proto::{
-    ErrorBody, Event, Nodes, PinRequest, Pinned, Reloaded, SettingsPatch, SettingsView,
-    SpeedtestProgress, SpeedtestRequest, SpeedtestResult, Status, UpdateRequest, Updates,
+    ErrorBody, Event, Nodes, PinRequest, Pinned, Reloaded, RoutingRules, SettingsPatch,
+    SettingsView, SpeedtestProgress, SpeedtestRequest, SpeedtestResult, Status, SubscriptionAdd,
+    SubscriptionEdit, SubscriptionRef, UpdateRequest, Updates,
 };
 use raycat_select::PinTarget;
 use raycat_xray_api::{OutboundTraffic, XrayApi};
@@ -86,6 +87,27 @@ pub(crate) enum Command {
     /// Текущие значения настроек (`GET /v1/settings`).
     Settings {
         reply: oneshot::Sender<Result<SettingsView, Refusal>>,
+    },
+    AddSubscription {
+        request: SubscriptionAdd,
+        reply: oneshot::Sender<Result<Reloaded, Refusal>>,
+    },
+    EditSubscription {
+        request: SubscriptionEdit,
+        reply: oneshot::Sender<Result<Reloaded, Refusal>>,
+    },
+    RemoveSubscription {
+        request: SubscriptionRef,
+        reply: oneshot::Sender<Result<Reloaded, Refusal>>,
+    },
+    /// Свои правила маршрутизации (`GET /v1/routing`).
+    RoutingRules {
+        reply: oneshot::Sender<Result<RoutingRules, Refusal>>,
+    },
+    /// Заменить свои правила маршрутизации (`PUT /v1/routing`).
+    SetRoutingRules {
+        rules: RoutingRules,
+        reply: oneshot::Sender<Result<Reloaded, Refusal>>,
     },
 }
 
@@ -268,6 +290,13 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/reload", post(reload))
         .route("/v1/settings", get(settings).patch(patch_settings))
         .route(
+            "/v1/subscriptions",
+            post(add_subscription)
+                .patch(edit_subscription)
+                .delete(remove_subscription),
+        )
+        .route("/v1/routing", get(routing_rules).put(set_routing_rules))
+        .route(
             "/v1/speedtest",
             post(run_speedtest)
                 .get(speedtest_status)
@@ -432,6 +461,50 @@ async fn patch_settings(
 /// `GET /v1/settings`: значения, которые можно менять через API, и откуда они взяты.
 async fn settings(State(shared): State<Arc<Shared>>) -> Result<Json<SettingsView>, ApiError> {
     ask(&shared, |reply| Command::Settings { reply }).await
+}
+
+async fn add_subscription(
+    State(shared): State<Arc<Shared>>,
+    body: Bytes,
+) -> Result<Json<Reloaded>, ApiError> {
+    let request: SubscriptionAdd = parse(&body)?;
+    ask(&shared, |reply| Command::AddSubscription { request, reply }).await
+}
+
+async fn edit_subscription(
+    State(shared): State<Arc<Shared>>,
+    body: Bytes,
+) -> Result<Json<Reloaded>, ApiError> {
+    let request: SubscriptionEdit = parse(&body)?;
+    ask(&shared, |reply| Command::EditSubscription {
+        request,
+        reply,
+    })
+    .await
+}
+
+async fn remove_subscription(
+    State(shared): State<Arc<Shared>>,
+    body: Bytes,
+) -> Result<Json<Reloaded>, ApiError> {
+    let request: SubscriptionRef = parse(&body)?;
+    ask(&shared, |reply| Command::RemoveSubscription {
+        request,
+        reply,
+    })
+    .await
+}
+
+async fn routing_rules(State(shared): State<Arc<Shared>>) -> Result<Json<RoutingRules>, ApiError> {
+    ask(&shared, |reply| Command::RoutingRules { reply }).await
+}
+
+async fn set_routing_rules(
+    State(shared): State<Arc<Shared>>,
+    body: Bytes,
+) -> Result<Json<Reloaded>, ApiError> {
+    let rules: RoutingRules = parse(&body)?;
+    ask(&shared, |reply| Command::SetRoutingRules { rules, reply }).await
 }
 
 /// Отмена теста скорости: `true`, если тест шёл и его прерывают; `false` — теста нет.
@@ -716,6 +789,69 @@ mod tests {
         }
     }
 
+    fn added_subscription_reply(request: &SubscriptionAdd) -> Result<Reloaded, Refusal> {
+        if request.name.is_empty() {
+            Err(Refusal::Invalid("имя подписки пустое".to_owned()))
+        } else {
+            Ok(Reloaded {
+                changed: false,
+                xray_restart: false,
+                restart_required: vec![format!(
+                    "subscription.{}: url, app, platform",
+                    request.name
+                )],
+            })
+        }
+    }
+
+    fn edited_subscription_reply(request: &SubscriptionEdit) -> Result<Reloaded, Refusal> {
+        if request.name == "nope" {
+            Err(Refusal::NotFound(
+                "подписки «nope» нет в настройках".to_owned(),
+            ))
+        } else {
+            Ok(Reloaded {
+                changed: false,
+                xray_restart: false,
+                restart_required: vec![format!("subscription.{}: url", request.name)],
+            })
+        }
+    }
+
+    fn removed_subscription_reply(request: &SubscriptionRef) -> Result<Reloaded, Refusal> {
+        if request.name == "main" {
+            Err(Refusal::Invalid("нужна хотя бы одна подписка".to_owned()))
+        } else {
+            Ok(Reloaded {
+                changed: false,
+                xray_restart: false,
+                restart_required: vec!["subscription (состав)".to_owned()],
+            })
+        }
+    }
+
+    fn routing_rules_reply() -> RoutingRules {
+        RoutingRules {
+            rules: vec![raycat_proto::RoutingRuleSpec {
+                action: "direct".to_owned(),
+                domains: vec!["example.com".to_owned()],
+                ips: Vec::new(),
+            }],
+        }
+    }
+
+    fn set_routing_rules_reply(rules: &RoutingRules) -> Result<Reloaded, Refusal> {
+        if rules.rules.is_empty() {
+            Err(Refusal::Invalid("нет правил".to_owned()))
+        } else {
+            Ok(Reloaded {
+                changed: true,
+                xray_restart: true,
+                restart_required: Vec::new(),
+            })
+        }
+    }
+
     /// Фейковое состояние демона: команды выполняет небольшая задача.
     struct Fixture {
         _temp: TempDir,
@@ -775,6 +911,21 @@ mod tests {
                         let _ = ack.send(());
                     }
                     Command::Reload { .. } | Command::Patch { .. } | Command::Settings { .. } => {}
+                    Command::AddSubscription { request, reply } => {
+                        let _ = reply.send(added_subscription_reply(&request));
+                    }
+                    Command::EditSubscription { request, reply } => {
+                        let _ = reply.send(edited_subscription_reply(&request));
+                    }
+                    Command::RemoveSubscription { request, reply } => {
+                        let _ = reply.send(removed_subscription_reply(&request));
+                    }
+                    Command::RoutingRules { reply } => {
+                        let _ = reply.send(Ok(routing_rules_reply()));
+                    }
+                    Command::SetRoutingRules { rules, reply } => {
+                        let _ = reply.send(set_routing_rules_reply(&rules));
+                    }
                 }
             }
         });
@@ -975,6 +1126,88 @@ mod tests {
         .await;
         assert_eq!(code, 404);
         assert!(answer["error"].as_str().unwrap().contains("nope"));
+    }
+
+    #[tokio::test]
+    async fn subscriptions_and_routing_go_through_the_daemon() {
+        let fixture = fixture();
+        let (code, body) = json(
+            &fixture.socket,
+            "POST",
+            "/v1/subscriptions",
+            r#"{"name":"backup","url":"https://b.example.com/sub/x","app":"incy","platform":"android"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            body["restart_required"][0],
+            "subscription.backup: url, app, platform"
+        );
+        let (code, body) = json(
+            &fixture.socket,
+            "POST",
+            "/v1/subscriptions",
+            r#"{"name":"","url":"https://b.example.com/sub/x","app":"happ","platform":"windows"}"#,
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body["error"].as_str().unwrap().contains("имя подписки"));
+
+        let (code, body) = json(
+            &fixture.socket,
+            "PATCH",
+            "/v1/subscriptions",
+            r#"{"name":"main","url":"https://new.example.com/sub/y"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["restart_required"][0], "subscription.main: url");
+        let (code, body) = json(
+            &fixture.socket,
+            "PATCH",
+            "/v1/subscriptions",
+            r#"{"name":"nope","app":"happ"}"#,
+        )
+        .await;
+        assert_eq!(code, 404);
+        assert!(body["error"].as_str().unwrap().contains("nope"));
+
+        let (code, body) = json(
+            &fixture.socket,
+            "DELETE",
+            "/v1/subscriptions",
+            r#"{"name":"main"}"#,
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body["error"].as_str().unwrap().contains("хотя бы одна"));
+        let (code, body) = json(
+            &fixture.socket,
+            "DELETE",
+            "/v1/subscriptions",
+            r#"{"name":"backup"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["restart_required"][0], "subscription (состав)");
+
+        let (code, body) = json(&fixture.socket, "GET", "/v1/routing", "").await;
+        assert_eq!(code, 200);
+        assert_eq!(body["rules"][0]["action"], "direct");
+        assert_eq!(body["rules"][0]["domains"][0], "example.com");
+        let (code, body) = json(
+            &fixture.socket,
+            "PUT",
+            "/v1/routing",
+            r#"{"rules":[{"action":"proxy","domains":["*.example.org"],"ips":["10.0.0.0/8"]}]}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["changed"], true);
+        assert_eq!(body["xray_restart"], true);
+        let (code, body) = json(&fixture.socket, "PUT", "/v1/routing", r#"{"rules":[]}"#).await;
+        assert_eq!(code, 400);
+        assert!(body["error"].as_str().unwrap().contains("нет правил"));
     }
 
     #[tokio::test]

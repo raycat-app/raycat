@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use raycat_config::edit::{self, Change, Target};
-use raycat_config::{Config, Env, LogLevel, Mode, Subscription, format_duration};
+use raycat_config::{Action, Config, Env, LogLevel, Mode, Subscription, format_duration};
 use raycat_proto::{
-    Reloaded, SettingChange, SettingItem, SettingValue, SettingsPatch, SettingsView, XHTTP_PROVIDER,
+    Reloaded, RoutingRuleSpec, RoutingRules, SettingChange, SettingItem, SettingValue,
+    SettingsPatch, SettingsView, SubscriptionAdd, SubscriptionEdit, SubscriptionRef,
+    XHTTP_PROVIDER,
 };
 use tokio::time::Instant;
 use toml_edit::Value;
@@ -514,6 +516,116 @@ impl Daemon {
         }
         edit::write(&target, &edited).map_err(|error| Refusal::Unavailable(error.to_string()))?;
         self.apply_config(&next).await.map_err(unapplied)
+    }
+
+    async fn save_edited(
+        &mut self,
+        target: &Path,
+        edited: &str,
+        next: Config,
+    ) -> Result<Reloaded, Refusal> {
+        edit::write(target, edited).map_err(|error| Refusal::Unavailable(error.to_string()))?;
+        self.apply_config(&next).await.map_err(unapplied)
+    }
+
+    pub(super) async fn add_subscription(
+        &mut self,
+        request: SubscriptionAdd,
+    ) -> Result<Reloaded, Refusal> {
+        let (target, source) = self.file.text()?;
+        let edited = edit::add_subscription(
+            &source,
+            &request.name,
+            &request.url,
+            &request.app,
+            &request.platform,
+        )
+        .map_err(|error| Refusal::Invalid(error.to_string()))?;
+        let next = self.file.parse(&edited)?;
+        self.save_edited(&target, &edited, next).await
+    }
+
+    pub(super) async fn edit_subscription(
+        &mut self,
+        request: SubscriptionEdit,
+    ) -> Result<Reloaded, Refusal> {
+        let url = request.url.as_deref().filter(|url| !url.trim().is_empty());
+        if url.is_none() && request.app.is_none() && request.platform.is_none() {
+            return Err(Refusal::Invalid("нечего менять в подписке".to_owned()));
+        }
+        let (target, source) = self.file.text()?;
+        let edited = edit::edit_subscription(
+            &source,
+            &request.name,
+            url,
+            request.app.as_deref(),
+            request.platform.as_deref(),
+        )
+        .map_err(|error| Refusal::Invalid(error.to_string()))?;
+        let next = self.file.parse(&edited)?;
+        self.save_edited(&target, &edited, next).await
+    }
+
+    pub(super) async fn remove_subscription(
+        &mut self,
+        request: SubscriptionRef,
+    ) -> Result<Reloaded, Refusal> {
+        let (target, source) = self.file.text()?;
+        let edited = edit::remove_subscription(&source, &request.name)
+            .map_err(|error| Refusal::Invalid(error.to_string()))?;
+        let next = self.file.parse(&edited)?;
+        self.save_edited(&target, &edited, next).await
+    }
+
+    pub(super) fn routing_rules(&self) -> RoutingRules {
+        RoutingRules {
+            rules: self
+                .config
+                .routing
+                .rules
+                .iter()
+                .map(|rule| RoutingRuleSpec {
+                    action: match rule.action {
+                        Action::Direct => "direct",
+                        Action::Proxy => "proxy",
+                        Action::Block => "block",
+                    }
+                    .to_owned(),
+                    domains: rule
+                        .domains
+                        .iter()
+                        .map(|domain| {
+                            if domain.subdomains {
+                                format!("*.{}", domain.name)
+                            } else {
+                                domain.name.clone()
+                            }
+                        })
+                        .collect(),
+                    ips: rule.ips.iter().map(ToString::to_string).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) async fn set_routing_rules(
+        &mut self,
+        rules: RoutingRules,
+    ) -> Result<Reloaded, Refusal> {
+        let rules: Vec<edit::RuleEdit> = rules
+            .rules
+            .into_iter()
+            .map(|rule| edit::RuleEdit {
+                action: rule.action,
+                domains: rule.domains,
+                ips: rule.ips,
+            })
+            .collect();
+        let (target, source) = self.file.text()?;
+        let edited = edit::set_rules(&source, &rules)
+            .map_err(|error| Refusal::Invalid(error.to_string()))?;
+        let next = self.file.parse(&edited)?;
+        self.save_edited(&target, &edited, next).await
     }
 
     /// Что сделал бы `apply_config(next)`, без записи и применения.

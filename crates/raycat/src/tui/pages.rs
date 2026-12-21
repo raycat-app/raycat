@@ -80,6 +80,7 @@ const SECTIONS: [(&str, &[Setting]); 2] = [
             Setting::ReturnDelay,
             Setting::Xhttp,
             Setting::LogLevel,
+            Setting::Rules,
         ],
     ),
     ("Интерфейс", &[Setting::Names, Setting::Colors]),
@@ -1897,6 +1898,7 @@ fn list_value(setting: Setting, shown: &Shown) -> (String, Tone) {
 fn action_hint(setting: Setting) -> &'static str {
     match setting {
         Setting::LogLevel => "Enter — следующий уровень",
+        Setting::Rules => "Enter — открыть редактор",
         _ if is_switch(setting) || setting.is_view() => "Пробел — переключить",
         _ => "Enter — изменить",
     }

@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use raycat_proto::{
-    ErrorBody, Event, Nodes, PinRequest, Pinned, Reloaded, SettingsPatch, SettingsView,
-    SpeedtestProgress, SpeedtestRequest, SpeedtestResult, Status, UpdateRequest, Updates,
+    ErrorBody, Event, Nodes, PinRequest, Pinned, Reloaded, RoutingRules, SettingsPatch,
+    SettingsView, SpeedtestProgress, SpeedtestRequest, SpeedtestResult, Status, SubscriptionAdd,
+    SubscriptionEdit, SubscriptionRef, UpdateRequest, Updates,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -165,6 +166,46 @@ impl Client {
     /// Перечитывает файл настроек (`POST /v1/reload`).
     pub(crate) async fn reload(&self) -> Result<Reloaded, ClientError> {
         self.call("POST", "/v1/reload", None, self.timeout).await
+    }
+
+    pub(crate) async fn add_subscription(
+        &self,
+        request: &SubscriptionAdd,
+    ) -> Result<Reloaded, ClientError> {
+        let body = json_body(request)?;
+        self.call("POST", "/v1/subscriptions", Some(&body), self.timeout)
+            .await
+    }
+
+    pub(crate) async fn edit_subscription(
+        &self,
+        request: &SubscriptionEdit,
+    ) -> Result<Reloaded, ClientError> {
+        let body = json_body(request)?;
+        self.call("PATCH", "/v1/subscriptions", Some(&body), self.timeout)
+            .await
+    }
+
+    pub(crate) async fn remove_subscription(
+        &self,
+        request: &SubscriptionRef,
+    ) -> Result<Reloaded, ClientError> {
+        let body = json_body(request)?;
+        self.call("DELETE", "/v1/subscriptions", Some(&body), self.timeout)
+            .await
+    }
+
+    pub(crate) async fn routing_rules(&self) -> Result<RoutingRules, ClientError> {
+        self.call("GET", "/v1/routing", None, self.timeout).await
+    }
+
+    pub(crate) async fn set_routing_rules(
+        &self,
+        rules: &RoutingRules,
+    ) -> Result<Reloaded, ClientError> {
+        let body = json_body(rules)?;
+        self.call("PUT", "/v1/routing", Some(&body), self.timeout)
+            .await
     }
 
     /// Прерывает идущий тест скорости; `false`, если теста нет.
@@ -660,6 +701,62 @@ mod tests {
         assert!(requests[0].starts_with("POST /v1/update HTTP/1.1\r\n"));
         assert!(requests[0].ends_with(r#"{"subscription":null}"#));
         assert!(requests[1].ends_with(r#"{"subscription":"main"}"#));
+    }
+
+    #[tokio::test]
+    async fn subscription_and_routing_calls_use_the_expected_methods() {
+        let reloaded = r#"{"changed":false,"xray_restart":false,"restart_required":["subscription.main: url"]}"#;
+        let fake = fake(move |request| {
+            if request.starts_with("GET /v1/routing") {
+                reply(
+                    "200 OK",
+                    r#"{"rules":[{"action":"direct","domains":["example.com"],"ips":[]}]}"#,
+                )
+            } else {
+                reply("200 OK", reloaded)
+            }
+        });
+        let client = fake.client();
+        client
+            .add_subscription(&SubscriptionAdd {
+                name: "main".to_owned(),
+                url: "https://a.example.com/x".to_owned(),
+                app: "happ".to_owned(),
+                platform: "windows".to_owned(),
+            })
+            .await
+            .unwrap();
+        client
+            .edit_subscription(&SubscriptionEdit {
+                name: "main".to_owned(),
+                url: Some("https://b.example.com/y".to_owned()),
+                app: None,
+                platform: Some("android".to_owned()),
+            })
+            .await
+            .unwrap();
+        client
+            .remove_subscription(&SubscriptionRef {
+                name: "main".to_owned(),
+            })
+            .await
+            .unwrap();
+        let rules = client.routing_rules().await.unwrap();
+        assert_eq!(rules.rules[0].domains, ["example.com"]);
+        client.set_routing_rules(&rules).await.unwrap();
+        let requests = fake.requests();
+        assert!(requests[0].starts_with("POST /v1/subscriptions HTTP/1.1\r\n"));
+        assert!(requests[0].ends_with(
+            r#"{"name":"main","url":"https://a.example.com/x","app":"happ","platform":"windows"}"#
+        ));
+        assert!(requests[1].starts_with("PATCH /v1/subscriptions HTTP/1.1\r\n"));
+        assert!(requests[1].ends_with(
+            r#"{"name":"main","url":"https://b.example.com/y","app":null,"platform":"android"}"#
+        ));
+        assert!(requests[2].starts_with("DELETE /v1/subscriptions HTTP/1.1\r\n"));
+        assert!(requests[2].ends_with(r#"{"name":"main"}"#));
+        assert!(requests[3].starts_with("GET /v1/routing HTTP/1.1\r\n"));
+        assert!(requests[4].starts_with("PUT /v1/routing HTTP/1.1\r\n"));
     }
 
     #[tokio::test]
