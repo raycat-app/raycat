@@ -2,9 +2,11 @@
 //! machine-id, не берёт блокировку правил и ничего не меняет в nftables. Работает даже
 //! с битым файлом настроек: проверки состояния, демона и окружения идут независимо.
 
+use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -163,8 +165,17 @@ impl Probes for SystemProbes {
 
     fn xray_config(&self, bin: &Path, config: &Path) -> Result<(), String> {
         // Наружу отдаём только факт отказа: вывод xray может содержать адреса и ключи.
-        xray::test_config(bin, config)
-            .map_err(|_| "xray run -test отклонил кэшированный конфиг".to_owned())
+        match xray::test_config(bin, config) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let text = format!("{error:#}");
+                if text.starts_with("xray отклонил конфиг") {
+                    Err("xray run -test отклонил кэшированный конфиг".to_owned())
+                } else {
+                    Err("не удалось запустить xray: проверьте путь и права на запуск".to_owned())
+                }
+            }
+        }
     }
 
     fn rules_installed(&self, rules: &Rules) -> bool {
@@ -184,15 +195,16 @@ impl Probes for SystemProbes {
     }
 }
 
-/// Файл xray от обычного пользователя: существует, обычный файл и исполняемый.
-/// Root-политику проверяет `xray::check_bin`, она к чужому файлу неприменима.
+/// Файл xray от обычного пользователя: существует, обычный файл и исполняемый
+/// для текущего процесса. Root-политику проверяет `xray::check_bin`, она к чужому
+/// файлу неприменима.
 fn user_xray_binary(path: &Path) -> Result<(), String> {
     let meta = fs::metadata(path)
         .map_err(|error| format!("не удалось прочитать {}: {error}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} не является обычным файлом", path.display()));
     }
-    if meta.permissions().mode() & 0o111 == 0 {
+    if !has_execute_access(path) {
         return Err(format!(
             "{} не исполняется: нет права на запуск",
             path.display()
@@ -201,10 +213,19 @@ fn user_xray_binary(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(unsafe_code)]
+fn has_execute_access(path: &Path) -> bool {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` — корректная NUL-терминированная строка; `faccessat` не
+    // удерживает переданный указатель после возврата.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
 /// Скрывает ссылки в тексте от демона или провайдера и управляющие символы.
 fn scrub(text: &str, config: Option<&Config>) -> String {
-    let clean = sanitize(text);
-    let no_links = mask_links(&clean);
+    let masked = mask_links(text);
     match config {
         Some(config) => {
             let urls: Vec<&str> = config
@@ -212,9 +233,9 @@ fn scrub(text: &str, config: Option<&Config>) -> String {
                 .iter()
                 .map(|subscription| subscription.url.expose())
                 .collect();
-            sanitize(&raycat_subscription::redact_in(&no_links, &urls))
+            sanitize(&raycat_subscription::redact_in(&masked, &urls))
         }
-        None => no_links,
+        None => sanitize(&masked),
     }
 }
 
@@ -326,21 +347,79 @@ fn config_permission_check(path: &Path, root: bool) -> Vec<Check> {
             )];
         }
     };
+    if meta.file_type().is_symlink() && !root {
+        return vec![config_symlink_check(path)];
+    }
     vec![config_meta_check(path, &meta, root)]
+}
+
+/// Не-root читатель следует по ссылке, поэтому проверяем её цель и её права,
+/// а не сам факт символической ссылки.
+fn config_symlink_check(path: &Path) -> Check {
+    let name = "config.permissions";
+    let title = "Права файла настроек";
+    match fs::metadata(path) {
+        Ok(target) => {
+            let mut check = config_meta_check(path, &target, false);
+            if check.status == CheckStatus::Ok {
+                let mode = target.permissions().mode() & 0o777;
+                check.message = format!(
+                    "{}: символическая ссылка ведёт на обычный файл с правами {mode:03o}",
+                    path.display()
+                );
+            }
+            check
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Check::new(
+            "config",
+            name,
+            title,
+            CheckStatus::Warn,
+            format!(
+                "файл настроек {} — символическая ссылка, цель не найдена: {error}",
+                path.display()
+            ),
+        )
+        .with_hint("исправьте ссылку или укажите существующий файл настроек"),
+        Err(error) => Check::new(
+            "config",
+            name,
+            title,
+            CheckStatus::Warn,
+            format!(
+                "не удалось проверить цель ссылки {}: {error}",
+                path.display()
+            ),
+        )
+        .with_hint("запустите через sudo: sudo raycat doctor"),
+    }
 }
 
 fn config_meta_check(path: &Path, meta: &fs::Metadata, root: bool) -> Check {
     let name = "config.permissions";
     let title = "Права файла настроек";
     if meta.file_type().is_symlink() {
+        if root {
+            return Check::new(
+                "config",
+                name,
+                title,
+                CheckStatus::Fail,
+                format!("файл настроек {} — символическая ссылка", path.display()),
+            )
+            .with_hint("root-демон не ходит по ссылкам; используйте обычный файл с правами 600");
+        }
         return Check::new(
             "config",
             name,
             title,
-            CheckStatus::Fail,
-            format!("файл настроек {} — символическая ссылка", path.display()),
+            CheckStatus::Warn,
+            format!(
+                "файл настроек {} — символическая ссылка; проверьте цель и её права",
+                path.display()
+            ),
         )
-        .with_hint("root-демон не ходит по ссылкам; используйте обычный файл с правами 600");
+        .with_hint("используйте обычный файл с правами 600 или проверьте цель ссылки");
     }
     if !meta.is_file() {
         return Check::new(
@@ -474,35 +553,45 @@ fn state_path_checks(path: &Path, root: bool) -> (Vec<Check>, bool) {
         "state.directory",
         "Каталог состояния",
     );
-    if dir_check.status != CheckStatus::Ok {
+    if dir_check.status == CheckStatus::Fail {
         return (vec![dir_check], false);
     }
     if !root && meta.uid() == 0 {
-        return (
-            vec![
-                dir_check,
-                Check::new(
-                    "state",
-                    "state.subscriptions",
-                    "Каталог подписок",
-                    CheckStatus::Ok,
-                    "каталог состояния принадлежит root и закрыт; содержимое проверит sudo raycat doctor",
-                ),
-                Check::new(
-                    "state",
-                    "state.machine_id",
-                    "Файл machine-id",
-                    CheckStatus::Ok,
-                    "каталог состояния принадлежит root и закрыт; файл проверит sudo raycat doctor",
-                ),
-            ],
-            true,
-        );
+        let mut checks = vec![dir_check];
+        checks.extend(root_owned_state_checks());
+        return (checks, true);
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o500 != 0o500 {
+        return (vec![dir_check], false);
     }
     let mut checks = vec![dir_check];
     checks.extend(subscriptions_check(path, root));
     checks.push(machine_id_check(path));
     (checks, true)
+}
+
+/// Содержимое каталога состояния, принадлежащего root, без root не проверить:
+/// это предупреждение с подсказкой повторить диагностику через sudo.
+fn root_owned_state_checks() -> Vec<Check> {
+    vec![
+        Check::new(
+            "state",
+            "state.subscriptions",
+            "Каталог подписок",
+            CheckStatus::Warn,
+            "каталог состояния принадлежит root и закрыт; содержимое проверит sudo raycat doctor",
+        )
+        .with_hint("запустите через sudo: sudo raycat doctor"),
+        Check::new(
+            "state",
+            "state.machine_id",
+            "Файл machine-id",
+            CheckStatus::Warn,
+            "каталог состояния принадлежит root и закрыт; файл проверит sudo raycat doctor",
+        )
+        .with_hint("запустите через sudo: sudo raycat doctor"),
+    ]
 }
 
 fn state_meta(path: &Path) -> Result<fs::Metadata, Check> {
@@ -1160,13 +1249,21 @@ fn cached_xray_check(
             ),
         },
         Err(error) => {
-            let mut message = format!(
-                "кэшированный конфиг xray не прошёл проверку: {}",
-                scrub(&error, Some(config))
-            );
+            let safe_error = scrub(&error, Some(config));
+            let launch_failure = error.starts_with("не удалось запустить xray");
+            let mut message = if launch_failure {
+                format!("не удалось проверить конфиг через xray: {safe_error}")
+            } else {
+                format!("кэшированный конфиг xray не прошёл проверку: {safe_error}")
+            };
             if let Some(problem) = mode_problem {
                 message = format!("{problem}; {message}");
             }
+            let hint = if launch_failure {
+                "проверьте xray.path и права на запуск xray; затем перезапустите службу"
+            } else {
+                "пересоберите конфиг: sudo raycat check; затем перезапустите службу"
+            };
             Check::new(
                 "xray",
                 "xray.config",
@@ -1174,7 +1271,7 @@ fn cached_xray_check(
                 CheckStatus::Fail,
                 message,
             )
-            .with_hint("пересоберите конфиг: sudo raycat check; затем перезапустите службу")
+            .with_hint(hint)
         }
     }
 }
@@ -1883,12 +1980,130 @@ mod tests {
         fs::write(&plain, "#!/bin/sh\n").unwrap();
         let error = user_xray_binary(&plain).unwrap_err();
         assert!(error.contains("не исполняется"), "{error}");
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o010)).unwrap();
+        if !paths::is_root() {
+            let error = user_xray_binary(&plain).unwrap_err();
+            assert!(error.contains("не исполняется"), "{error}");
+        }
         fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(user_xray_binary(&plain).is_ok());
         let dir = temp.path().join("dir");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(user_xray_binary(&dir).is_err());
+    }
+
+    #[test]
+    fn symlinked_config_fails_only_for_root() {
+        let fixture = Fixture::new("doctor-symlink-config", "");
+        let link = fixture.temp.path().join("link.toml");
+        symlink(&fixture.config, &link).unwrap();
+
+        let report = collect(Some(&link), &fixture.env, false, &FakeProbes::default());
+        assert_eq!(check(&report, "config.load").status, CheckStatus::Ok);
+        let permissions = check(&report, "config.permissions");
+        assert_eq!(permissions.status, CheckStatus::Ok, "{permissions:?}");
+        assert!(
+            permissions.message.contains("символическая ссылка"),
+            "{permissions:?}"
+        );
+
+        let report = collect(Some(&link), &fixture.env, true, &FakeProbes::default());
+        let permissions = check(&report, "config.permissions");
+        assert_eq!(permissions.status, CheckStatus::Fail);
+        assert!(
+            permissions.message.contains("символическая ссылка"),
+            "{permissions:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_state_mode_is_warned_but_contents_are_inspected() {
+        let fixture = Fixture::new("doctor-state-0500", "");
+        fs::write(fixture.state.join("machine-id"), "not-an-id").unwrap();
+        fs::set_permissions(&fixture.state, fs::Permissions::from_mode(0o500)).unwrap();
+        let report = fixture.collect(&FakeProbes::default());
+        let directory = check(&report, "state.directory");
+        assert_eq!(directory.status, CheckStatus::Warn, "{directory:?}");
+        assert_eq!(
+            check(&report, "state.subscriptions").status,
+            CheckStatus::Ok
+        );
+        assert_eq!(check(&report, "state.machine_id").status, CheckStatus::Fail);
+        fs::set_permissions(&fixture.state, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn root_owned_state_contents_are_warnings_with_sudo_hint() {
+        let checks = root_owned_state_checks();
+        assert_eq!(checks.len(), 2);
+        for check in checks {
+            assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+            assert!(
+                check
+                    .hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.contains("sudo raycat doctor")),
+                "{check:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xray_launch_failure_differs_from_config_rejection() {
+        let fixture = Fixture::new("doctor-xray-launch", "");
+        let launch = FakeProbes {
+            xray_test: Err(
+                "не удалось запустить xray: проверьте путь и права на запуск".to_owned(),
+            ),
+            ..FakeProbes::default()
+        };
+        let report = fixture.collect(&launch);
+        let launch_check = check(&report, "xray.config");
+        assert_eq!(launch_check.status, CheckStatus::Fail);
+        assert!(
+            launch_check
+                .message
+                .contains("не удалось проверить конфиг через xray"),
+            "{launch_check:?}"
+        );
+        assert!(
+            launch_check
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("права на запуск")),
+            "{launch_check:?}"
+        );
+
+        let rejected = FakeProbes {
+            xray_test: Err("xray run -test отклонил кэшированный конфиг".to_owned()),
+            ..FakeProbes::default()
+        };
+        let report = fixture.collect(&rejected);
+        let rejected_check = check(&report, "xray.config");
+        assert!(
+            rejected_check.message.contains("не прошёл проверку"),
+            "{rejected_check:?}"
+        );
+        assert!(
+            rejected_check
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("пересоберите конфиг")),
+            "{rejected_check:?}"
+        );
+    }
+
+    #[test]
+    fn scrub_masks_uppercase_links_and_control_sequences() {
+        let text = scrub(
+            "ошибка HTTPS://panel.example.com/sub/SECRET\nLEAK\u{1b}[31mMORE",
+            None,
+        );
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("LEAK"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
+        assert!(!text.chars().any(char::is_control), "{text}");
     }
 
     #[test]

@@ -512,7 +512,7 @@ pub(crate) fn show_help(sub: &ArgMatches) -> Result<()> {
         None => root.print_help()?,
         Some(name) => match root.find_subcommand_mut(name) {
             Some(found) => found.print_help()?,
-            None => bail!("неизвестная команда «{name}»"),
+            None => bail!("неизвестная команда «{}»", safe_value(name)),
         },
     }
     Ok(())
@@ -522,14 +522,14 @@ pub(crate) fn show_help(sub: &ArgMatches) -> Result<()> {
 pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<String> {
     let problem = match error.kind() {
         ErrorKind::InvalidSubcommand => {
-            let name = joined(error, ContextKind::InvalidSubcommand);
-            let similar = list(error, ContextKind::SuggestedSubcommand);
+            let name = safe_value(&joined(error, ContextKind::InvalidSubcommand));
+            let similar = safe_list(&list(error, ContextKind::SuggestedSubcommand));
             with_similar(format!("неизвестная команда «{name}»"), &similar)
         }
         ErrorKind::UnknownArgument => {
-            let arg = joined(error, ContextKind::InvalidArg);
+            let arg = safe_value(&joined(error, ContextKind::InvalidArg));
             if arg.starts_with('-') {
-                let similar = list(error, ContextKind::SuggestedArg);
+                let similar = safe_list(&list(error, ContextKind::SuggestedArg));
                 with_similar(format!("неизвестный параметр «{arg}»"), &similar)
             } else {
                 format!("лишний аргумент «{arg}»")
@@ -538,13 +538,13 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
         ErrorKind::TooManyValues => {
             format!(
                 "лишний аргумент «{}»",
-                joined(error, ContextKind::InvalidValue)
+                safe_value(&joined(error, ContextKind::InvalidValue))
             )
         }
         ErrorKind::InvalidValue => {
-            let arg = joined(error, ContextKind::InvalidArg);
+            let arg = safe_value(&joined(error, ContextKind::InvalidArg));
             let value = safe_value(&joined(error, ContextKind::InvalidValue));
-            let valid = list(error, ContextKind::ValidValue);
+            let valid = safe_list(&list(error, ContextKind::ValidValue));
             if value.is_empty() {
                 format!("не указано значение для «{arg}»")
             } else if valid.is_empty() {
@@ -557,7 +557,7 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
             }
         }
         ErrorKind::ValueValidation => {
-            let arg = joined(error, ContextKind::InvalidArg);
+            let arg = safe_value(&joined(error, ContextKind::InvalidArg));
             let value = safe_value(&joined(error, ContextKind::InvalidValue));
             let reason = std::error::Error::source(error)
                 .map(ToString::to_string)
@@ -570,7 +570,7 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
             }
         }
         ErrorKind::MissingRequiredArgument => {
-            let missing = list(error, ContextKind::InvalidArg);
+            let missing = safe_list(&list(error, ContextKind::InvalidArg));
             let (verb, noun) = if missing.len() > 1 {
                 ("указаны", "обязательные аргументы")
             } else {
@@ -580,8 +580,8 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
         }
         ErrorKind::MissingSubcommand => "не указана команда".to_owned(),
         ErrorKind::ArgumentConflict => {
-            let arg = joined(error, ContextKind::InvalidArg);
-            let prior = joined(error, ContextKind::PriorArg);
+            let arg = safe_value(&joined(error, ContextKind::InvalidArg));
+            let prior = safe_value(&joined(error, ContextKind::PriorArg));
             format!("нельзя указывать вместе «{arg}» и «{prior}»")
         }
         _ => return None,
@@ -589,9 +589,14 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
     Some(format!("ошибка: {problem}\nСправка: {}", help_hint(args)))
 }
 
-/// Значение в сообщении об ошибке: ссылки маскируются, управляющие символы убираются.
+/// Значение в сообщении об ошибке: ссылки маскируются целиком до замены
+/// управляющих символов, затем управляющие символы убираются.
 fn safe_value(text: &str) -> String {
-    mask_links(&sanitize(text))
+    sanitize(&mask_links(text))
+}
+
+fn safe_list(items: &[String]) -> Vec<String> {
+    items.iter().map(|item| safe_value(item)).collect()
 }
 
 fn with_similar(problem: String, similar: &[String]) -> String {
@@ -775,6 +780,45 @@ mod tests {
         let words: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let text = parse_error_text(&error, &words).unwrap();
         assert!(!text.contains("SECRETTOKEN9999"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
+    }
+
+    #[test]
+    fn secrets_are_hidden_in_every_user_facing_parse_error() {
+        for args in [
+            vec![
+                "raycat",
+                "doctor",
+                "HTTPS://panel.example.com/sub/SECRETTOKEN9999",
+            ],
+            vec!["raycat", "HTTPS://panel.example.com/sub/SECRETTOKEN9999"],
+            vec![
+                "raycat",
+                "route",
+                "https://panel.example.com/sub/SECRETTOKEN9999\nLEAK",
+            ],
+            vec![
+                "raycat",
+                "doctor",
+                "HTTPS://panel.example.com/sub/SECRETTOKEN9999\u{1b}[31mLEAK",
+            ],
+            vec!["raycat", "health", "http://a.example/SECRETTOKEN9999"],
+        ] {
+            let error = command().try_get_matches_from(&args).unwrap_err();
+            let words: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let text = parse_error_text(&error, &words).unwrap();
+            assert!(!text.contains("SECRETTOKEN9999"), "{args:?}: {text}");
+            assert!(!text.contains("LEAK"), "{args:?}: {text}");
+            assert!(text.contains("<ссылка скрыта>"), "{args:?}: {text}");
+        }
+
+        let matches = command()
+            .try_get_matches_from(["raycat", "help", "HTTPS://panel.example.com/sub/SECRET"])
+            .unwrap();
+        let text = show_help(matches.subcommand().unwrap().1)
+            .unwrap_err()
+            .to_string();
+        assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("<ссылка скрыта>"), "{text}");
     }
 

@@ -26,11 +26,15 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::log::warn;
-use crate::util::fnv1a;
+use crate::util::{fnv1a, now_unix};
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 const MACHINE_ID_FILE: &str = "machine-id";
+/// Верхняя граница размера файлов кэша подписок и закрепления при чтении.
+const MAX_STATE_FILE: u64 = 1024 * 1024;
+const MAX_CACHED_BODY: u64 = 8 * 1024 * 1024;
+const MAX_PIN_FILE: u64 = 64 * 1024;
 
 /// Что известно о подписке между запусками.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +119,10 @@ impl Store {
 
     fn load_with(&self, name: &str, warn_corrupt: bool) -> (SubState, Option<Vec<u8>>) {
         let dir = self.subscription_dir(name);
-        let state = fs::read(dir.join("state.json")).map_or_else(
+        if !self.cache_dirs_safe(&dir) {
+            return (SubState::default(), None);
+        }
+        let state = read_bounded(&dir.join("state.json"), MAX_STATE_FILE).map_or_else(
             |_| SubState::default(),
             |bytes| {
                 serde_json::from_slice(&bytes).unwrap_or_else(|_| {
@@ -127,11 +134,24 @@ impl Store {
             },
         );
         let body = if state.fetched_at > 0 {
-            fs::read(dir.join("body")).ok()
+            read_bounded(&dir.join("body"), MAX_CACHED_BODY).ok()
         } else {
             None
         };
         (state, body)
+    }
+
+    /// Кэш читается только из настоящих каталогов состояния, а не по ссылкам.
+    fn cache_dirs_safe(&self, dir: &Path) -> bool {
+        let subscriptions = self.root.join("subscriptions");
+        [self.root.as_path(), subscriptions.as_path(), dir]
+            .iter()
+            .all(|path| {
+                matches!(
+                    fs::symlink_metadata(path),
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+                )
+            })
     }
 
     pub(crate) fn save_body(&self, name: &str, body: &[u8]) -> Result<()> {
@@ -153,7 +173,7 @@ impl Store {
     pub(crate) fn update_next_update(&self, name: &str, next_update: u64) -> Result<()> {
         let dir = self.subscription_dir(name);
         let path = dir.join("state.json");
-        let bytes = match fs::read(&path) {
+        let bytes = match read_bounded(&path, MAX_STATE_FILE) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
@@ -172,7 +192,7 @@ impl Store {
 
     /// Закрепление, сделанное через API.
     pub(crate) fn load_pin(&self) -> StoredPin {
-        let Ok(bytes) = fs::read(self.path(PIN_FILE)) else {
+        let Ok(bytes) = read_bounded(&self.path(PIN_FILE), MAX_PIN_FILE) else {
             return StoredPin::Absent;
         };
         match serde_json::from_slice::<PinFile>(&bytes) {
@@ -196,18 +216,34 @@ impl Store {
     /// Последние замеры скорости по стабильному id узла. Повреждённый файл
     /// игнорируется: замеры — подсказка для выбора, а не состояние подписки.
     pub(crate) fn load_speeds(&self) -> BTreeMap<String, StoredSpeed> {
-        let Ok(bytes) = fs::read(self.path(SPEEDS_FILE)) else {
+        let Ok(bytes) = read_bounded(&self.path(SPEEDS_FILE), MAX_SPEEDS_FILE) else {
             return BTreeMap::new();
         };
-        if let Ok(file) = serde_json::from_slice::<SpeedsFile>(&bytes) {
-            file.nodes
-                .into_iter()
-                .filter(|(id, speed)| !id.is_empty() && speed.valid())
-                .collect()
-        } else {
+        let Ok(file) = serde_json::from_slice::<SpeedsFile>(&bytes) else {
             warn!("файл замеров скорости {SPEEDS_FILE} повреждён и игнорируется");
-            BTreeMap::new()
+            return BTreeMap::new();
+        };
+        let now = now_unix();
+        let mut nodes: BTreeMap<String, StoredSpeed> = file
+            .nodes
+            .into_iter()
+            .filter(|(id, speed)| {
+                !id.is_empty() && id.chars().count() <= MAX_SPEED_KEY_CHARS && speed.valid(now)
+            })
+            .collect();
+        if nodes.len() > MAX_SPEED_RECORDS {
+            let mut ordered: Vec<(String, StoredSpeed)> = nodes.into_iter().collect();
+            ordered.sort_by(|left, right| {
+                right
+                    .1
+                    .measured_at
+                    .cmp(&left.1.measured_at)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            ordered.truncate(MAX_SPEED_RECORDS);
+            nodes = ordered.into_iter().collect();
         }
+        nodes
     }
 
     /// Записывает один замер, сохраняя остальные и ограничивая файл самыми свежими.
@@ -235,6 +271,12 @@ impl Store {
 const PIN_FILE: &str = "pin.json";
 const SPEEDS_FILE: &str = "speeds.json";
 const MAX_SPEED_RECORDS: usize = 4_096;
+const MAX_SPEEDS_FILE: u64 = 1024 * 1024;
+const MAX_SPEED_KEY_CHARS: usize = 512;
+/// 100 Гбит/с: заведомо выше бытовых и тестовых линий, но отсекает мусор.
+const MAX_SPEED_BITS_PER_SEC: u64 = 100_000_000_000;
+/// Допустимое расхождение часов при проверке времени замера.
+const SPEED_FUTURE_SKEW_SECS: u64 = 300;
 
 /// Замер скорости узла: биты в секунду и Unix-время замера.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,8 +286,11 @@ pub(crate) struct StoredSpeed {
 }
 
 impl StoredSpeed {
-    fn valid(&self) -> bool {
-        self.bits_per_sec > 0 && self.measured_at > 0
+    fn valid(&self, now: u64) -> bool {
+        self.bits_per_sec > 0
+            && self.bits_per_sec <= MAX_SPEED_BITS_PER_SEC
+            && self.measured_at > 0
+            && self.measured_at <= now.saturating_add(SPEED_FUTURE_SKEW_SECS)
     }
 }
 
@@ -437,6 +482,38 @@ fn temp_path(path: &Path) -> Result<PathBuf> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )))
+}
+
+/// Читает обычный файл целиком, но не больше `max` байт и без перехода по
+/// символической ссылке. Размер проверяется и по метаданным, и по фактически
+/// прочитанным байтам, чтобы файл не мог вырасти между проверкой и чтением.
+fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} не является обычным файлом", path.display()),
+        ));
+    }
+    if meta.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} слишком большой", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} слишком большой", path.display()),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn write_temp(tmp: &Path, data: &[u8]) -> io::Result<()> {
@@ -794,6 +871,111 @@ mod tests {
         assert!(loaded.contains_key("main/new"));
         assert!(!loaded.contains_key("main/N0"));
         assert!(loaded.contains_key("main/N1"));
+    }
+
+    #[test]
+    fn cache_reads_reject_symlinks_and_oversized_files() {
+        let temp = TempDir::new("cache-bounds");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let state = SubState {
+            source: "abc".to_owned(),
+            status: 200,
+            fetched_at: 1_000,
+            ..SubState::default()
+        };
+        store.save_state("s", &state).unwrap();
+        store.save_body("s", b"ss://body").unwrap();
+        assert_eq!(store.peek("s").1.as_deref(), Some(b"ss://body".as_slice()));
+
+        let dir = temp.path().join("subscriptions").join(key("s"));
+        let body = dir.join("body");
+        let file = File::create(&body).unwrap();
+        file.set_len(MAX_CACHED_BODY + 1).unwrap();
+        let (loaded, bytes) = store.peek("s");
+        assert_eq!(loaded, state);
+        assert!(bytes.is_none());
+
+        let target = temp.path().join("target-body");
+        fs::write(&target, b"ss://secret").unwrap();
+        fs::remove_file(&body).unwrap();
+        std::os::unix::fs::symlink(&target, &body).unwrap();
+        let (_, bytes) = store.peek("s");
+        assert!(bytes.is_none());
+
+        let state_path = dir.join("state.json");
+        let real_state = temp.path().join("real-state.json");
+        fs::write(&real_state, serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::remove_file(&state_path).unwrap();
+        std::os::unix::fs::symlink(&real_state, &state_path).unwrap();
+        let (loaded, bytes) = store.peek("s");
+        assert_eq!(loaded, SubState::default());
+        assert!(bytes.is_none());
+
+        fs::remove_file(&state_path).unwrap();
+        let file = File::create(&state_path).unwrap();
+        file.set_len(MAX_STATE_FILE + 1).unwrap();
+        assert_eq!(store.peek("s"), (SubState::default(), None));
+    }
+
+    #[test]
+    fn speed_storage_bounds_file_size_entries_and_values() {
+        let temp = TempDir::new("speeds-bounds");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let path = temp.path().join("speeds.json");
+
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_SPEEDS_FILE + 1).unwrap();
+        assert!(store.load_speeds().is_empty());
+
+        let mut nodes = BTreeMap::new();
+        for index in 0..(MAX_SPEED_RECORDS + 200) {
+            nodes.insert(
+                format!("main/N{index}"),
+                StoredSpeed {
+                    bits_per_sec: 1_000_000,
+                    measured_at: 1_000 + index as u64,
+                },
+            );
+        }
+        fs::write(&path, serde_json::to_vec(&SpeedsFile { nodes }).unwrap()).unwrap();
+        let loaded = store.load_speeds();
+        assert_eq!(loaded.len(), MAX_SPEED_RECORDS);
+        assert!(loaded.contains_key(&format!("main/N{}", MAX_SPEED_RECORDS + 199)));
+        assert!(!loaded.contains_key("main/N0"));
+
+        let now = now_unix();
+        let mut nodes = BTreeMap::new();
+        for (id, bits_per_sec, measured_at) in [
+            ("main/good", 1_000_000, now),
+            ("main/skew", 1_000_000, now + 60),
+            ("main/future", 1_000_000, now + 3_600),
+            ("main/absurd", u64::MAX, now),
+            ("main/zero", 0, now),
+            ("main/old", 1_000_000, 0),
+        ] {
+            nodes.insert(
+                id.to_owned(),
+                StoredSpeed {
+                    bits_per_sec,
+                    measured_at,
+                },
+            );
+        }
+        nodes.insert(
+            "x".repeat(MAX_SPEED_KEY_CHARS + 1),
+            StoredSpeed {
+                bits_per_sec: 1_000_000,
+                measured_at: now,
+            },
+        );
+        fs::write(&path, serde_json::to_vec(&SpeedsFile { nodes }).unwrap()).unwrap();
+        let loaded = store.load_speeds();
+        assert!(loaded.contains_key("main/good"));
+        assert!(loaded.contains_key("main/skew"));
+        for rejected in ["main/future", "main/absurd", "main/zero", "main/old"] {
+            assert!(!loaded.contains_key(rejected), "{rejected}");
+        }
+        assert_eq!(loaded.len(), 2);
     }
 
     #[test]

@@ -131,17 +131,27 @@ pub(crate) fn sanitize(text: &str) -> String {
         .collect()
 }
 
+/// Находит начало `http://` или `https://` без учёта регистра ASCII.
+fn find_link_scheme(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    (0..bytes.len()).find(|&index| {
+        let rest = &bytes[index..];
+        rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"http://")
+            || rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://")
+    })
+}
+
 /// Заменяет любые `http(s)://…` целиком: ссылка подписки — пароль, её нельзя
 /// показывать даже в тексте ошибки или названии профиля провайдера.
+///
+/// Управляющие символы внутри ссылки не обрывают её: иначе после [`sanitize`]
+/// перевод строки стал бы пробелом и хвост ссылки утёк бы в вывод. Поэтому вызывать
+/// нужно до замены управляющих символов.
 pub(crate) fn mask_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        let next = [rest.find("http://"), rest.find("https://")]
-            .into_iter()
-            .flatten()
-            .min();
-        let Some(start) = next else {
+        let Some(start) = find_link_scheme(rest) else {
             out.push_str(rest);
             break;
         };
@@ -151,8 +161,7 @@ pub(crate) fn mask_links(text: &str) -> String {
         let end = tail
             .char_indices()
             .find(|(_, c)| {
-                c.is_whitespace()
-                    || c.is_control()
+                (c.is_whitespace() && !c.is_control())
                     || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
             })
             .map_or(tail.len(), |(index, _)| index);
@@ -190,6 +199,22 @@ mod tests {
         assert_eq!(
             mask_links("(http://a.example/x) и https://b.example/y"),
             "(<ссылка скрыта>) и <ссылка скрыта>"
+        );
+        assert_eq!(
+            mask_links("HTTPS://a.example/SECRET и HtTp://b.example/x"),
+            "<ссылка скрыта> и <ссылка скрыта>"
+        );
+        assert_eq!(
+            mask_links("ошибка https://panel.example.com/sub/sec\nret?token=1 хвост"),
+            "ошибка <ссылка скрыта> хвост"
+        );
+        assert_eq!(
+            sanitize(&mask_links("https://a.example/SECRET\nLEAK\u{1b}[31mMORE")),
+            "<ссылка скрыта>"
+        );
+        assert_eq!(
+            mask_links("текст HTTPS://a.example/SECRET\nдальше"),
+            "текст <ссылка скрыта>"
         );
     }
 

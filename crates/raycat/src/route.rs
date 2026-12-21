@@ -2,6 +2,7 @@
 //! офлайн: правила xray повторяются в том же порядке и с той же семантикой, что и при
 //! сборке конфига, кэш подписок читается только на чтение, демон не обязателен.
 
+use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -23,6 +24,22 @@ use crate::plan;
 use crate::store::Store;
 use crate::updater;
 use crate::util::{mask_links, sanitize};
+
+fn subscription_urls(config: &Config) -> Vec<&str> {
+    config
+        .subscriptions
+        .iter()
+        .map(|subscription| subscription.url.expose())
+        .collect()
+}
+
+/// Ссылки и части ссылок скрываются до замены управляющих символов: иначе
+/// перевод строки внутри ссылки превратился бы в пробел и открыл её хвост.
+fn scrub_text(text: &str, urls: &[&str]) -> String {
+    let masked = mask_links(text);
+    let redacted = raycat_subscription::redact_in(&masked, urls);
+    sanitize(&redacted)
+}
 
 /// Порядок слоёв маршрутизации: он же порядок правил в собранном конфиге xray.
 pub(crate) const ORDER: [&str; 6] = [
@@ -66,10 +83,7 @@ impl Target {
             return Err("некорректный IP-адрес: ожидается IPv4 или IPv6".to_owned());
         }
         if let Some(problem) = domain_name_problem(&lower) {
-            return Err(format!(
-                "некорректная цель: {}",
-                mask_links(&sanitize(&problem))
-            ));
+            return Err(format!("некорректная цель: {}", scrub_text(&problem, &[])));
         }
         Ok(Self::Domain(lower))
     }
@@ -201,19 +215,25 @@ impl ProviderLayer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_profile(profile: &RoutingProfile) -> Self {
+        Self::from_profile_with(profile, &[])
+    }
+
+    fn from_profile_with(profile: &RoutingProfile, urls: &[&str]) -> Self {
         let (report, rules) = plan::translate(profile);
         let profile = if report.name.trim().is_empty() {
             "без названия".to_owned()
         } else {
-            mask_links(&sanitize(&report.name))
+            scrub_text(&report.name, urls)
         };
         let note = profile_note(
             profile.as_str(),
             report.applied,
             report.skipped.len(),
             rules.len(),
-        );
+        )
+        .map(|note| scrub_text(&note, urls));
         Self {
             enabled: true,
             profile: Some(profile),
@@ -279,7 +299,7 @@ pub(crate) fn provider_layer(config: &Config, env: &Env, root: bool) -> Provider
             "правила провайдера недоступны: в кэше подписок нет профиля маршрутизации{hint}"
         ));
     };
-    ProviderLayer::from_profile(profile)
+    ProviderLayer::from_profile_with(profile, &subscription_urls(config))
 }
 
 /// Дополнительные выходы (`[[exit]]`) для выбора по IP-адресу источника.
@@ -313,6 +333,151 @@ fn match_exit(source: Option<IpAddr>, exits: &[ExitRoute]) -> Option<(usize, &Ex
             .find(|net| net.contains_ip(source))
             .map(|net| (index, exit, net))
     })
+}
+
+/// Выходы, разделённые по доступности в собранном конфиге.
+struct ExitResolution {
+    available: Vec<ExitRoute>,
+    unavailable: Vec<ExitRoute>,
+}
+
+fn resolve_exits(config: &Config, env: &Env, root: bool) -> ExitResolution {
+    let all = exit_routes(config);
+    if all.is_empty() {
+        return ExitResolution {
+            available: Vec::new(),
+            unavailable: Vec::new(),
+        };
+    }
+    let Ok(state) = paths::state_dir(env, root) else {
+        return ExitResolution {
+            available: Vec::new(),
+            unavailable: all,
+        };
+    };
+    let store = Store::read_only(state);
+    let available_flags = compiled_exits(config, &store);
+    let mut resolution = ExitResolution {
+        available: Vec::new(),
+        unavailable: Vec::new(),
+    };
+    for (index, exit) in all.into_iter().enumerate() {
+        if available_flags.get(index).copied().unwrap_or(false) {
+            resolution.available.push(exit);
+        } else {
+            resolution.unavailable.push(exit);
+        }
+    }
+    resolution
+}
+
+/// Проверяет выходы тем же компилятором xray, что и демон: выход без доступных
+/// узлов не получает балансировщик и правила, поэтому его нужно пропустить.
+fn compiled_exits(config: &Config, store: &Store) -> Vec<bool> {
+    let count = config.exits.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let subscriptions: Vec<raycat_xray::Subscription> = config
+        .subscriptions
+        .iter()
+        .map(|subscription| {
+            let nodes = updater::cached_nodes(store, subscription)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|node| subscription.allows(&node.name))
+                .collect();
+            raycat_xray::Subscription {
+                id: subscription.name.clone(),
+                nodes,
+            }
+        })
+        .collect();
+    if subscriptions
+        .iter()
+        .all(|subscription| subscription.nodes.is_empty())
+    {
+        return vec![false; count];
+    }
+    let mode = match config.mode {
+        Mode::Proxy { listen } => raycat_xray::Mode::Proxy { listen, auth: None },
+        Mode::Gateway { .. } => raycat_xray::Mode::Gateway {
+            tproxy_port: raycat_netfilter::DEFAULT_TPROXY_PORT,
+            mark: plan::own_mark(config).unwrap_or(0),
+        },
+    };
+    let mut settings = raycat_xray::Settings::new(mode, PathBuf::from("/run/raycat/xray-api.sock"));
+    settings.dns.resolvers.clone_from(&config.dns.resolvers);
+    settings.exits = config
+        .exits
+        .iter()
+        .map(|exit| raycat_xray::Exit {
+            listen: exit.listen,
+            sources: if matches!(config.mode, Mode::Gateway { .. }) {
+                exit.sources
+                    .iter()
+                    .map(|net| raycat_xray::Subnet {
+                        addr: net.addr(),
+                        prefix: net.prefix(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            target: match &exit.target {
+                raycat_config::ExitTarget::Subscription(name) => {
+                    raycat_xray::ExitTarget::Subscription(name.clone())
+                }
+                raycat_config::ExitTarget::Node { subscription, node } => {
+                    raycat_xray::ExitTarget::Node {
+                        subscription: subscription.clone(),
+                        node: node.clone(),
+                    }
+                }
+            },
+        })
+        .collect();
+    let Ok(compiled) = raycat_xray::compile(&subscriptions, &settings) else {
+        return vec![false; count];
+    };
+    let mut available = vec![false; count];
+    if let Some(balancers) = compiled
+        .config
+        .get("routing")
+        .and_then(|routing| routing.get("balancers"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for (index, slot) in available.iter_mut().enumerate() {
+            let tag = format!("exit-{index}");
+            *slot = balancers.iter().any(|balancer| {
+                balancer.get("tag").and_then(serde_json::Value::as_str) == Some(tag.as_str())
+            });
+        }
+    }
+    available
+}
+
+fn note_unavailable_exit(
+    config: &Config,
+    decision: &mut Decision,
+    source: Option<IpAddr>,
+    unavailable: &[ExitRoute],
+) {
+    if decision.layer != "default" {
+        return;
+    }
+    let Some((_index, exit, _net)) = match_exit(source, unavailable) else {
+        return;
+    };
+    let urls = subscription_urls(config);
+    let name = exit
+        .name
+        .as_deref()
+        .map_or_else(|| "без имени".to_owned(), |name| scrub_text(name, &urls));
+    let _ = write!(
+        decision.reason,
+        "; выход «{name}» не действует: в кэше подписок нет его узлов"
+    );
 }
 
 /// Итог разбора маршрута.
@@ -393,6 +558,20 @@ pub(crate) fn decide(
     provider: &ProviderLayer,
     exits: &[ExitRoute],
 ) -> Decision {
+    let urls = subscription_urls(config);
+    let mut decision = decide_inner(config, target, source, provider, exits, &urls);
+    scrub_decision(&mut decision, &urls);
+    decision
+}
+
+fn decide_inner(
+    config: &Config,
+    target: &Target,
+    source: Option<IpAddr>,
+    provider: &ProviderLayer,
+    exits: &[ExitRoute],
+    urls: &[&str],
+) -> Decision {
     let status = provider.status();
 
     if let Target::Ip(ip) = target
@@ -451,7 +630,7 @@ pub(crate) fn decide(
         let name = exit
             .name
             .as_deref()
-            .map(sanitize)
+            .map(|name| scrub_text(name, urls))
             .filter(|name| !name.is_empty());
         let shown = name.clone().unwrap_or_else(|| "без имени".to_owned());
         let matcher = format_cidr(net);
@@ -626,13 +805,32 @@ fn current_node(config: &Config, env: &Env) -> Option<String> {
 }
 
 fn display_node(config: &Config, id: &str) -> String {
-    let masked = mask_links(&sanitize(id));
-    let urls: Vec<&str> = config
-        .subscriptions
-        .iter()
-        .map(|subscription| subscription.url.expose())
-        .collect();
-    sanitize(&raycat_subscription::redact_in(&masked, &urls))
+    scrub_text(id, &subscription_urls(config))
+}
+
+fn scrub_decision(decision: &mut Decision, urls: &[&str]) {
+    decision.target = scrub_text(&decision.target, urls);
+    decision.source = decision
+        .source
+        .as_deref()
+        .map(|text| scrub_text(text, urls));
+    decision.via = scrub_text(&decision.via, urls);
+    decision.matcher = decision
+        .matcher
+        .as_deref()
+        .map(|text| scrub_text(text, urls));
+    decision.reason = scrub_text(&decision.reason, urls);
+    decision.node = decision.node.as_deref().map(|text| scrub_text(text, urls));
+    decision.provider.profile = decision
+        .provider
+        .profile
+        .as_deref()
+        .map(|text| scrub_text(text, urls));
+    decision.provider.note = decision
+        .provider
+        .note
+        .as_deref()
+        .map(|text| scrub_text(text, urls));
 }
 
 fn layer_title(decision: &Decision) -> String {
@@ -699,11 +897,14 @@ pub(crate) fn run(sub: &ArgMatches, env: &Env) -> Result<()> {
         env,
         std::path::Path::exists,
     );
-    let config = Config::load(file.as_deref(), env, paths::is_root())?;
-    let provider = provider_layer(&config, env, paths::is_root());
-    let exits = exit_routes(&config);
-    let mut decision = decide(&config, &target, source, &provider, &exits);
+    let root = paths::is_root();
+    let config = Config::load(file.as_deref(), env, root)?;
+    let provider = provider_layer(&config, env, root);
+    let exits = resolve_exits(&config, env, root);
+    let mut decision = decide(&config, &target, source, &provider, &exits.available);
+    note_unavailable_exit(&config, &mut decision, source, &exits.unavailable);
     decision.node = current_node(&config, env);
+    scrub_decision(&mut decision, &subscription_urls(&config));
     let output = if sub.get_flag("json") {
         serde_json::to_string_pretty(&decision).context("не удалось собрать JSON")?
     } else {
@@ -1261,6 +1462,111 @@ mod tests {
         );
         assert!(!node.contains("secretToken1234"), "{node}");
         assert!(!node.contains("topsecret"), "{node}");
+        let node = display_node(&config, "main/HTTPS://a.example.com/sub/token1234\nLEAK");
+        assert!(!node.contains("token1234"), "{node}");
+        assert!(!node.contains("LEAK"), "{node}");
+    }
+
+    #[test]
+    fn provider_and_decision_fields_hide_subscription_secrets() {
+        let config = config_with("[routing]\nprovider = true\n");
+        let secret = config.subscriptions[0].url.expose().to_owned();
+        let profile = RoutingProfile {
+            name: format!("провайдер {secret}\nLEAK и token1234"),
+            direct_sites: list(&["example.org"]),
+            ..RoutingProfile::default()
+        };
+        let layer = ProviderLayer::from_profile_with(&profile, &subscription_urls(&config));
+        let decision = decide(&config, &target("example.org"), None, &layer, &[]);
+        assert_eq!(decision.layer, "provider");
+        let human = render_human(&decision);
+        let json = serde_json::to_string_pretty(&decision).unwrap();
+        for text in [&human, &json] {
+            assert!(!text.contains("token1234"), "{text}");
+            assert!(!text.contains("LEAK"), "{text}");
+            assert!(!text.contains(&secret), "{text}");
+        }
+        let status = layer.status();
+        let profile_text = status.profile.unwrap_or_default();
+        assert!(!profile_text.contains("token1234"), "{profile_text}");
+        assert!(!profile_text.contains("LEAK"), "{profile_text}");
+    }
+
+    fn write_cached_subscription(config: &Config, state_dir: &std::path::Path) {
+        let store = crate::store::Store::open(state_dir.to_path_buf()).unwrap();
+        let subscription = &config.subscriptions[0];
+        let source = format!(
+            "{:016x}",
+            crate::util::fnv1a(
+                format!(
+                    "{}\0{}\0{}",
+                    subscription.url.expose(),
+                    subscription.app.as_str(),
+                    subscription.platform.as_str()
+                )
+                .as_bytes()
+            )
+        );
+        let state = crate::store::SubState {
+            source,
+            status: 200,
+            headers: Vec::new(),
+            fetched_at: 1_000,
+            ..crate::store::SubState::default()
+        };
+        store
+            .save_body(
+                &subscription.name,
+                b"ss://aes-128-gcm:secret@203.0.113.5:8388#One\n",
+            )
+            .unwrap();
+        store.save_state(&subscription.name, &state).unwrap();
+    }
+
+    #[test]
+    fn exit_without_compiled_nodes_is_skipped_and_reported() {
+        let config = Config::from_toml_str(
+            "[[subscription]]\nname = \"main\"\nurl = \"https://a.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n[mode]\ntype = \"gateway\"\nkill_switch = false\n[[exit]]\nname = \"ok\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nsubscription = \"main\"\n[[exit]]\nname = \"gone\"\nlisten = \"127.0.0.1:7892\"\nsources = [\"192.168.2.50/32\"]\nnode = \"main/Nope\"\n",
+            &Env::new(),
+        )
+        .unwrap();
+        let temp = crate::testing::TempDir::new("route-exits");
+        write_cached_subscription(&config, temp.path());
+        let env: Env = [(
+            "RAYCAT_STATE_DIR".to_owned(),
+            temp.path().display().to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let exits = resolve_exits(&config, &env, false);
+        assert_eq!(exits.available.len(), 1);
+        assert_eq!(exits.available[0].name.as_deref(), Some("ok"));
+        assert_eq!(exits.unavailable.len(), 1);
+        assert_eq!(exits.unavailable[0].name.as_deref(), Some("gone"));
+
+        let ok_source: IpAddr = "192.168.1.50".parse().unwrap();
+        let ok = decide(
+            &config,
+            &target("example.org"),
+            Some(ok_source),
+            &ProviderLayer::disabled(),
+            &exits.available,
+        );
+        assert_eq!(ok.layer, "exit");
+        assert_eq!(ok.via, "exit:ok");
+
+        let gone_source: IpAddr = "192.168.2.50".parse().unwrap();
+        let mut gone = decide(
+            &config,
+            &target("example.org"),
+            Some(gone_source),
+            &ProviderLayer::disabled(),
+            &exits.available,
+        );
+        assert_eq!(gone.layer, "default");
+        note_unavailable_exit(&config, &mut gone, Some(gone_source), &exits.unavailable);
+        assert!(gone.reason.contains("gone"), "{}", gone.reason);
+        assert!(gone.reason.contains("не действует"), "{}", gone.reason);
     }
 
     #[test]

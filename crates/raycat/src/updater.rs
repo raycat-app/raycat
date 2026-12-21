@@ -473,19 +473,26 @@ fn checked_addresses(
     Ok(addrs)
 }
 
-/// Профиль маршрутизации из кэша подписки без создания каталогов, machine-id и
-/// запросов. Годится только последний рабочий ответ для той же ссылки/приложения.
-pub(crate) fn cached_routing(store: &Store, subscription: &Subscription) -> Option<Routing> {
+/// Разбор последнего рабочего ответа подписки из кэша без побочных эффектов.
+fn cached_analysis(store: &Store, subscription: &Subscription) -> Option<Analysis> {
     let (state, body) = store.peek(&subscription.name);
     let bytes = body.as_deref()?;
     if state.source != fingerprint(subscription) {
         return None;
     }
     let analysis = analyze(state.status, &state.headers, bytes);
-    if analysis.problem.is_some() {
-        return None;
-    }
-    analysis.info.routing
+    analysis.problem.is_none().then_some(analysis)
+}
+
+/// Профиль маршрутизации из кэша подписки без создания каталогов, machine-id и
+/// запросов. Годится только последний рабочий ответ для той же ссылки/приложения.
+pub(crate) fn cached_routing(store: &Store, subscription: &Subscription) -> Option<Routing> {
+    cached_analysis(store, subscription)?.info.routing
+}
+
+/// Узлы последнего рабочего ответа подписки из кэша: для диагностики выходов.
+pub(crate) fn cached_nodes(store: &Store, subscription: &Subscription) -> Option<Vec<Node>> {
+    cached_analysis(store, subscription).map(|analysis| analysis.nodes)
 }
 
 pub(crate) struct Cached {
