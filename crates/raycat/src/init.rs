@@ -1271,6 +1271,47 @@ mod tests {
     }
 
     #[test]
+    fn user_init_preserves_symlink_and_refuses_dangling_target() {
+        let temp = TempDir::new("init-user-links");
+        let dir = temp.path().join("config");
+        fs::create_dir(&dir).unwrap();
+        let text = render(&answers(
+            AppChoice::Happ,
+            PlatformChoice::Windows,
+            ModeChoice::Proxy,
+        ));
+        let real = dir.join("real.toml");
+        fs::write(&real, "old\n").unwrap();
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let backup = save_with_root(&link, &text, &Env::new(), false).unwrap();
+        assert!(backup.is_some());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), text);
+        assert_eq!(fs::read_to_string(backup.unwrap()).unwrap(), "old\n");
+
+        let dangling = dir.join("dangling.toml");
+        let missing = dir.join("missing.toml");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        let error = save_with_root(&dangling, &text, &Env::new(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("не удалось записать"), "{error}");
+        assert!(!missing.exists());
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
     fn root_init_refuses_a_symlinked_subscription_file() {
         let temp = TempDir::new("init-root-link-flag");
         let dir = temp.path().join("etc");

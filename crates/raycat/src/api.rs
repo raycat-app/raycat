@@ -386,7 +386,14 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
     serde_json::from_slice(body).map_err(|error| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
-            scrub(&format!("тело запроса не разобрано: {error}"), &[]),
+            scrub(
+                &format!(
+                    "тело запроса не разобрано: строка {}, столбец {}",
+                    error.line(),
+                    error.column()
+                ),
+                &[],
+            ),
         )
     })
 }

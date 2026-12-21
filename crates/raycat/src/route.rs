@@ -378,6 +378,7 @@ fn compiled_exits(config: &Config, store: &Store) -> Vec<bool> {
     if count == 0 {
         return Vec::new();
     }
+    let urls = subscription_urls(config);
     let subscriptions: Vec<raycat_xray::Subscription> = config
         .subscriptions
         .iter()
@@ -385,6 +386,10 @@ fn compiled_exits(config: &Config, store: &Store) -> Vec<bool> {
             let nodes = updater::cached_nodes(store, subscription)
                 .unwrap_or_default()
                 .into_iter()
+                .map(|mut node| {
+                    node.name = scrub_text(&node.name, &urls);
+                    node
+                })
                 .filter(|node| subscription.allows(&node.name))
                 .collect();
             raycat_xray::Subscription {
@@ -1493,6 +1498,14 @@ mod tests {
     }
 
     fn write_cached_subscription(config: &Config, state_dir: &std::path::Path) {
+        write_cached_subscription_body(
+            config,
+            state_dir,
+            b"ss://aes-128-gcm:secret@203.0.113.5:8388#One\n",
+        );
+    }
+
+    fn write_cached_subscription_body(config: &Config, state_dir: &std::path::Path, body: &[u8]) {
         let store = crate::store::Store::open(state_dir.to_path_buf()).unwrap();
         let subscription = &config.subscriptions[0];
         let source = format!(
@@ -1514,12 +1527,7 @@ mod tests {
             fetched_at: 1_000,
             ..crate::store::SubState::default()
         };
-        store
-            .save_body(
-                &subscription.name,
-                b"ss://aes-128-gcm:secret@203.0.113.5:8388#One\n",
-            )
-            .unwrap();
+        store.save_body(&subscription.name, body).unwrap();
         store.save_state(&subscription.name, &state).unwrap();
     }
 
@@ -1567,6 +1575,51 @@ mod tests {
         note_unavailable_exit(&config, &mut gone, Some(gone_source), &exits.unavailable);
         assert!(gone.reason.contains("gone"), "{}", gone.reason);
         assert!(gone.reason.contains("не действует"), "{}", gone.reason);
+    }
+
+    #[test]
+    fn exit_resolution_matches_scrubbed_node_names_and_deny_masks() {
+        let config = Config::from_toml_str(
+            "[[subscription]]\nname = \"main\"\nurl = \"https://a.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n[mode]\ntype = \"gateway\"\nkill_switch = false\n[[exit]]\nname = \"secret\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nnode = \"main/Node-…1234\"\n",
+            &Env::new(),
+        )
+        .unwrap();
+        let temp = crate::testing::TempDir::new("route-exits-scrubbed");
+        write_cached_subscription_body(
+            &config,
+            temp.path(),
+            b"ss://aes-128-gcm:secret@203.0.113.5:8388#Node-token1234\n",
+        );
+        let env: Env = [(
+            "RAYCAT_STATE_DIR".to_owned(),
+            temp.path().display().to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let exits = resolve_exits(&config, &env, false);
+        assert_eq!(exits.available.len(), 1);
+        assert_eq!(exits.available[0].name.as_deref(), Some("secret"));
+
+        let denied = Config::from_toml_str(
+            "[[subscription]]\nname = \"main\"\nurl = \"https://a.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\ndeny = [\"Node-…1234\"]\n[mode]\ntype = \"gateway\"\nkill_switch = false\n[[exit]]\nname = \"secret\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"192.168.1.50/32\"]\nnode = \"main/Node-…1234\"\n",
+            &Env::new(),
+        )
+        .unwrap();
+        let denied_temp = crate::testing::TempDir::new("route-exits-denied");
+        write_cached_subscription_body(
+            &denied,
+            denied_temp.path(),
+            b"ss://aes-128-gcm:secret@203.0.113.5:8388#Node-token1234\n",
+        );
+        let denied_env: Env = [(
+            "RAYCAT_STATE_DIR".to_owned(),
+            denied_temp.path().display().to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let denied_exits = resolve_exits(&denied, &denied_env, false);
+        assert_eq!(denied_exits.available.len(), 0);
+        assert_eq!(denied_exits.unavailable.len(), 1);
     }
 
     #[test]

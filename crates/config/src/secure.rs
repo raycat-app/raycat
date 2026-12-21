@@ -225,6 +225,12 @@ pub fn read_private(path: &Path, root: bool, limit: u64) -> Result<Vec<u8>, Stri
             ));
         }
     };
+    if !metadata.is_file() {
+        return Err(format!(
+            "не удалось прочитать {}: не является обычным файлом",
+            path.display()
+        ));
+    }
     if root && let Some(message) = private_file_problem(path, metadata.permissions().mode()) {
         return Err(format!(
             "не удалось прочитать {}: {message}",
@@ -684,6 +690,8 @@ mod tests {
         let (_, meta) = open_checked(&path, false).unwrap();
         assert!(!meta.is_file());
         let error = read_private(&path, true, 100).unwrap_err();
+        assert!(error.contains("не является обычным файлом"), "{error}");
+        let error = read_private(&path, false, 100).unwrap_err();
         assert!(error.contains("не является обычным файлом"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }

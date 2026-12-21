@@ -1826,8 +1826,9 @@ mod tests {
         let Outcome::Applied(analysis) = done.outcome else {
             panic!("ответ не применён");
         };
-        assert_eq!(analysis.nodes[0].name, "Node-…abc");
-        assert_eq!(source.cached(&store).unwrap().nodes[0].name, "Node-…abc");
+        assert_eq!(analysis.nodes[0].name, "Node-…");
+        assert_eq!(source.cached(&store).unwrap().nodes[0].name, "Node-…");
+        assert!(!analysis.nodes[0].name.contains("abc"));
     }
 
     #[test]

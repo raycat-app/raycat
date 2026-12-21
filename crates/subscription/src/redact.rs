@@ -21,16 +21,43 @@ pub fn redact(url: &str) -> String {
 pub fn redact_in(text: &str, urls: &[&str]) -> String {
     let mut found: Vec<String> = urls.iter().copied().flat_map(secrets).collect();
     // Сначала длинные: короткий секрет может входить в длинный.
-    found.sort_by_key(|secret| std::cmp::Reverse(secret.chars().count()));
+    found.sort_by(|left, right| {
+        right
+            .chars()
+            .count()
+            .cmp(&left.chars().count())
+            .then_with(|| left.cmp(right))
+    });
+    found.retain(|secret| !secret.is_empty());
     found.dedup();
-    let mut out = text.to_owned();
-    for secret in found {
-        if secret.is_empty() {
-            continue;
+    // Один проход по исходному тексту: вставленная маска не должна заменяться повторно.
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        if let Some(secret) = found
+            .iter()
+            .find(|secret| rest.starts_with(secret.as_str()))
+        {
+            out.push_str(&mask_secret(secret));
+            index += secret.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            index += ch.len_utf8();
+        } else {
+            break;
         }
-        out = out.replace(&secret, &format!("…{}", tail(&secret)));
     }
     out
+}
+
+/// Короткий секрет не оставляет даже четырёх символов: иначе он попал бы в маску целиком.
+fn mask_secret(secret: &str) -> String {
+    if secret.chars().count() <= TAIL {
+        "…".to_owned()
+    } else {
+        format!("…{}", tail(secret))
+    }
 }
 
 fn tail(text: &str) -> String {
@@ -217,6 +244,18 @@ mod tests {
         assert_eq!(
             redact_in("raw ab%63d%65fghijk dec abcdefghijk", &[encoded]),
             "raw …hijk dec …hijk"
+        );
+    }
+
+    #[test]
+    fn short_secrets_are_fully_masked_and_replacements_are_not_rescanned() {
+        let urls = ["https://sub.example.com/sub/x?token=abc"];
+        assert_eq!(redact_in("token=abc и abcdef", &urls), "token=… и …def");
+        assert_eq!(redact_in("abcabc", &urls), "……");
+        let nested = ["https://sub.example.com/sub/abcd?token=abcd"];
+        assert_eq!(
+            redact_in("abcd; https://sub.example.com/sub/abcd?token=abcd", &nested),
+            "…; https://sub.example.com/sub/…?token=…"
         );
     }
 }

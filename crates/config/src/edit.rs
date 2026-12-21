@@ -811,7 +811,7 @@ fn write_private_user(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         file.sync_all().map_err(fail)?;
         rename_atomic(&tmp, &target).map_err(fail)?;
         drop(file);
-        let dir = target.parent().unwrap_or_else(|| Path::new("."));
+        let dir = parent_dir(&target);
         fs::File::open(dir)
             .and_then(|dir| dir.sync_all())
             .map_err(fail)
@@ -1008,8 +1008,15 @@ fn temp_component(target: Option<&OsStr>) -> String {
     format!(".{name}.{}.{random:016x}.{counter}.tmp", std::process::id())
 }
 
+/// Каталог для временного файла и fsync: у голого `config.toml` `parent()` — пустой путь.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn temp_name(target: &Path) -> PathBuf {
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let dir = parent_dir(target);
     dir.join(temp_component(target.file_name()))
 }
 
@@ -1076,7 +1083,7 @@ fn replace(
     let fail = |error: io::Error| classify(target, &error);
     rename_atomic(tmp, target).map_err(fail)?;
     drop(file);
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let dir = parent_dir(target);
     fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(fail)
@@ -1591,6 +1598,12 @@ mod tests {
         assert!(matches!(error, Error::ReadOnly(_)), "{error}");
         assert_eq!(fs::read_to_string(&existing).unwrap(), "updated = 1\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bare_relative_file_syncs_the_current_directory() {
+        assert_eq!(parent_dir(Path::new("config.toml")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("dir/config.toml")), Path::new("dir"));
     }
 
     #[cfg(unix)]
