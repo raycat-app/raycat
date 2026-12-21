@@ -319,7 +319,7 @@ pub(super) struct Edit {
 pub(super) enum ConfirmKind {
     Edit(Edit),
     DeleteSubscription(String),
-    SaveRules(RoutingRules),
+    SaveRules { rules: RoutingRules, done: String },
 }
 
 /// Вопрос перед сохранением: Enter применяет изменение, Esc отменяет.
@@ -589,6 +589,13 @@ pub(super) struct Snapshot {
     pub(super) at: Instant,
 }
 
+/// Итог успешного `PATCH /v1/settings`: изменение применено, а свежий вид настроек
+/// мог не загрузиться — тогда форма остаётся прежней с предупреждением.
+pub(super) struct ApplyOutcome {
+    pub(super) reloaded: Reloaded,
+    pub(super) view: Result<SettingsView, String>,
+}
+
 pub(super) enum Msg {
     /// Поток событий открыт.
     Connected,
@@ -615,10 +622,10 @@ pub(super) enum Msg {
         edit: Edit,
         result: Result<Reloaded, String>,
     },
-    /// Итог сохранения: новые настройки демона и итог перечитывания.
+    /// Итог сохранения: изменение применено или нет; свежие настройки — отдельно.
     Applied {
         edit: Edit,
-        result: Result<(Reloaded, SettingsView), String>,
+        result: Result<ApplyOutcome, String>,
     },
 }
 
@@ -1169,6 +1176,8 @@ pub(super) struct App {
     pub(super) rule_form: Option<RuleForm>,
     /// Какие правила отправлены и ждут ответа.
     pending_rules: Option<RoutingRules>,
+    /// Что записать в журнал после успешного сохранения этих правил.
+    pending_rules_done: Option<String>,
     /// Куда встанет курсор подписки после подтверждённого сохранения порядка.
     sub_move: Option<usize>,
     /// Куда встанет курсор правила после успешного сохранения порядка.
@@ -1344,6 +1353,7 @@ impl App {
             rules_rows: 10,
             rule_form: None,
             pending_rules: None,
+            pending_rules_done: None,
             sub_move: None,
             rule_move: None,
             log: VecDeque::new(),
@@ -2464,6 +2474,7 @@ impl App {
         match result {
             Ok(view) => {
                 self.settings_state = SettingsState::Ready;
+                self.setting_error = None;
                 self.set_view(view);
                 if let Some(dialog) = self.pending_dialog.take() {
                     match dialog {
@@ -3101,14 +3112,17 @@ impl App {
         None
     }
 
-    fn on_applied(&mut self, edit: &Edit, result: Result<(Reloaded, SettingsView), String>) {
+    fn on_applied(&mut self, edit: &Edit, result: Result<ApplyOutcome, String>) {
         self.saving = None;
         match result {
-            Ok((reloaded, view)) => {
+            Ok(outcome) => {
                 if let Some(to) = self.sub_move.take() {
                     self.sub_cursor = to;
                 }
-                self.on_saved(edit, &reloaded, view);
+                // Демон принял изменение: даже если свежий вид не пришёл, форма
+                // снова готова к правкам, а ошибка обновления — жёлтое предупреждение.
+                self.settings_state = SettingsState::Ready;
+                self.on_saved(edit, &outcome.reloaded, outcome.view);
             }
             Err(error) => {
                 self.sub_move = None;
@@ -3118,11 +3132,26 @@ impl App {
     }
 
     /// Изменение сохранено: форма получает новые значения, журнал и строка состояния — итог.
-    fn on_saved(&mut self, edit: &Edit, reloaded: &Reloaded, view: SettingsView) {
-        self.set_view(view);
+    /// Если свежие настройки не загрузились, сохранение всё равно успешно, а форма просит `r`.
+    fn on_saved(&mut self, edit: &Edit, reloaded: &Reloaded, view: Result<SettingsView, String>) {
         let (text, tone) = saved_message(&edit.done, reloaded);
-        self.push_log(tone, &text);
-        self.notify(tone, &text, RESULT_SECS);
+        match view {
+            Ok(view) => {
+                self.set_view(view);
+                self.setting_error = None;
+                self.push_log(tone, &text);
+                self.notify(tone, &text, RESULT_SECS);
+            }
+            Err(error) => {
+                let (cause, _) = split_lines(&error);
+                let cause = clip(cause);
+                let warning = format!(
+                    "{text}; сохранено, но свежие настройки не загрузились: {cause}; r — обновить"
+                );
+                self.push_log(Tone::Yellow, &warning);
+                self.notify(Tone::Yellow, &warning, RESULT_SECS);
+            }
+        }
     }
 
     /// Ошибка сохранения или проверки: журнал и строка состояния получают весь текст в одну
@@ -3636,10 +3665,15 @@ impl App {
         } else {
             rules.rules.push(spec);
         }
-        self.begin_rules(rules)
+        let done = if editing.is_some() {
+            "Правило изменено"
+        } else {
+            "Правило добавлено"
+        };
+        self.begin_rules(rules, done)
     }
 
-    fn begin_rules(&mut self, rules: RoutingRules) -> Option<Effect> {
+    fn begin_rules(&mut self, rules: RoutingRules, done: &str) -> Option<Effect> {
         if self.saving_blocked() {
             return None;
         }
@@ -3649,6 +3683,7 @@ impl App {
         }
         self.saving = Some(self.now);
         self.pending_rules = Some(rules.clone());
+        self.pending_rules_done = Some(done.to_owned());
         Some(Effect::SetRoutingRules(rules))
     }
 
@@ -3672,7 +3707,10 @@ impl App {
                 action_label(&rule.action),
                 rule_items(rule)
             ),
-            kind: ConfirmKind::SaveRules(next),
+            kind: ConfirmKind::SaveRules {
+                rules: next,
+                done: "Правило удалено".to_owned(),
+            },
         });
     }
 
@@ -3699,7 +3737,12 @@ impl App {
         let mut next = current;
         next.rules.swap(index, target);
         self.rule_move = Some(target);
-        let effect = self.begin_rules(next);
+        let done = if up {
+            "Правило перемещено выше"
+        } else {
+            "Правило перемещено ниже"
+        };
+        let effect = self.begin_rules(next, done);
         if effect.is_none() {
             self.rule_move = None;
         }
@@ -3741,17 +3784,21 @@ impl App {
                     self.rule_form = None;
                     self.input = InputMode::Rules;
                 }
-                let done = match (from_form, editing) {
-                    (true, true) => "Правило изменено",
-                    (true, false) => "Правило добавлено",
-                    (false, _) => "Правила маршрутизации сохранены",
-                };
-                let (text, tone) = saved_message(done, &reloaded);
+                let done = self.pending_rules_done.take().unwrap_or_else(|| {
+                    match (from_form, editing) {
+                        (true, true) => "Правило изменено",
+                        (true, false) => "Правило добавлено",
+                        (false, _) => "Правила маршрутизации сохранены",
+                    }
+                    .to_owned()
+                });
+                let (text, tone) = saved_message(&done, &reloaded);
                 self.push_log(tone, &text);
                 self.notify(tone, &text, RESULT_SECS);
             }
             Err(error) => {
                 self.pending_rules = None;
+                self.pending_rules_done = None;
                 let text = one_line(&error);
                 if let Some(form) = self.rule_form.as_mut() {
                     form.error = Some(clip(&text));
@@ -3784,13 +3831,14 @@ impl App {
             ConfirmKind::DeleteSubscription(name) => {
                 Some(Effect::Subscription(SubscriptionAction::Remove { name }))
             }
-            ConfirmKind::SaveRules(rules) => {
+            ConfirmKind::SaveRules { rules, done } => {
                 if self.pending_rules.is_some() {
                     self.notify(Tone::Yellow, "Правила уже сохраняются", NOTICE_SECS);
                     self.saving = None;
                     return None;
                 }
                 self.pending_rules = Some(rules.clone());
+                self.pending_rules_done = Some(done);
                 Some(Effect::SetRoutingRules(rules))
             }
         }
@@ -5230,7 +5278,10 @@ mod tests {
         };
         app.apply(Msg::Applied {
             edit,
-            result: Ok((reloaded, view)),
+            result: Ok(ApplyOutcome {
+                reloaded,
+                view: Ok(view),
+            }),
         });
         assert!(app.saving.is_none());
         assert_eq!(app.shown(Setting::RuDirect).value, "вкл");
@@ -5270,6 +5321,65 @@ mod tests {
         let notice = app.notice.as_ref().unwrap();
         assert!(notice.text.starts_with("сохранено, но не применено: плохо"));
         assert_eq!(notice.tone, Tone::Red);
+    }
+
+    #[test]
+    fn a_saved_change_reports_success_when_only_the_refresh_failed() {
+        let mut app = settings_app(true);
+        let edit = checked_edit(press(&mut app, KeyCode::Enter));
+        app.settings_state = SettingsState::Failed("прошлая ошибка".to_owned());
+        app.apply(Msg::Applied {
+            edit,
+            result: Ok(ApplyOutcome {
+                reloaded: reloaded(false),
+                view: Err("демон не ответил\nдетали".to_owned()),
+            }),
+        });
+        assert!(app.saving.is_none());
+        assert_eq!(app.settings_state, SettingsState::Ready);
+        let notice = app.notice.as_ref().unwrap();
+        assert_eq!(notice.tone, Tone::Yellow);
+        assert!(
+            notice.text.contains("Россия напрямую: вкл"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains("свежие настройки не загрузились"),
+            "{}",
+            notice.text
+        );
+        assert!(notice.text.contains("r — обновить"), "{}", notice.text);
+        assert!(!notice.text.contains("детали"), "{}", notice.text);
+        assert!(
+            app.log
+                .iter()
+                .any(|entry| entry.text == notice.text && entry.tone == Tone::Yellow),
+            "предупреждение должно попасть в журнал"
+        );
+    }
+
+    #[test]
+    fn fresh_settings_clear_stale_errors_and_a_successful_apply_resets_state() {
+        let mut app = settings_app(true);
+        app.setting_error = Some((Setting::Failures.row(), "старое".to_owned()));
+        app.apply(Msg::Settings(Ok(settings_view(true))));
+        assert!(app.setting_error.is_none());
+        assert_eq!(app.settings_state, SettingsState::Ready);
+
+        let edit = checked_edit(press(&mut app, KeyCode::Enter));
+        app.settings_state = SettingsState::Failed("прошлая ошибка".to_owned());
+        app.setting_error = Some((Setting::RuDirect.row(), "старое".to_owned()));
+        app.apply(Msg::Applied {
+            edit,
+            result: Ok(ApplyOutcome {
+                reloaded: reloaded(false),
+                view: Ok(settings_view(true)),
+            }),
+        });
+        assert_eq!(app.settings_state, SettingsState::Ready);
+        assert!(app.setting_error.is_none());
+        assert!(app.saving.is_none());
     }
 
     #[test]
@@ -5513,7 +5623,10 @@ mod tests {
         };
         app.apply(Msg::Applied {
             edit,
-            result: Ok((reloaded(false), view)),
+            result: Ok(ApplyOutcome {
+                reloaded: reloaded(false),
+                view: Ok(view),
+            }),
         });
         assert_eq!(app.deny, [("main".to_owned(), vec!["NL-1".to_owned()])]);
         assert!(app.saving.is_none());
@@ -5596,7 +5709,10 @@ mod tests {
         assert_eq!(app.sub_cursor, 0);
         app.apply(Msg::Applied {
             edit,
-            result: Ok((reloaded(false), empty_view())),
+            result: Ok(ApplyOutcome {
+                reloaded: reloaded(false),
+                view: Ok(empty_view()),
+            }),
         });
         assert_eq!(app.sub_cursor, 1);
         assert!(app.saving.is_none());
@@ -5841,11 +5957,17 @@ mod tests {
         app.apply(Msg::RoutingDone(Ok(reloaded(false))));
         assert_eq!(app.rules_cursor, 0);
         assert_eq!(app.rules.as_ref().unwrap().rules[0].action, "proxy");
+        let notice = &app.notice.as_ref().unwrap().text;
+        assert!(notice.contains("Правило перемещено выше"), "{notice}");
+        assert!(
+            !notice.contains("Правила маршрутизации сохранены"),
+            "{notice}"
+        );
 
         assert_eq!(press(&mut app, KeyCode::Char('d')), None);
         let confirm = app.confirm.as_ref().unwrap();
         assert!(confirm.question.contains("Удалить правило"));
-        assert!(matches!(&confirm.kind, ConfirmKind::SaveRules(_)));
+        assert!(matches!(&confirm.kind, ConfirmKind::SaveRules { .. }));
         let effect = press(&mut app, KeyCode::Enter);
         assert_eq!(
             effect,
@@ -5855,6 +5977,12 @@ mod tests {
         );
         app.apply(Msg::RoutingDone(Ok(reloaded(false))));
         assert_eq!(app.rules.as_ref().unwrap().rules.len(), 1);
+        let notice = &app.notice.as_ref().unwrap().text;
+        assert!(notice.contains("Правило удалено"), "{notice}");
+        assert!(
+            !notice.contains("Правила маршрутизации сохранены"),
+            "{notice}"
+        );
         assert_eq!(press(&mut app, KeyCode::Esc), None);
         assert_eq!(app.input, InputMode::Normal);
     }
@@ -6018,7 +6146,10 @@ mod tests {
         let replacement = RoutingRules {
             rules: vec![rule("block", &["other.example"], &[])],
         };
-        assert_eq!(app.begin_rules(replacement), None);
+        assert_eq!(
+            app.begin_rules(replacement, "Правила маршрутизации сохранены"),
+            None
+        );
         assert_eq!(app.pending_rules.as_ref(), Some(&sent));
 
         app.apply(Msg::RoutingDone(Ok(reloaded(false))));

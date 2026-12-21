@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -86,13 +86,13 @@ impl Check {
             name,
             title,
             status,
-            message: message.into(),
+            message: sanitize(&message.into()),
             hint: None,
         }
     }
 
     fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
+        self.hint = Some(sanitize(&hint.into()));
         self
     }
 }
@@ -360,15 +360,21 @@ fn config_symlink_check(path: &Path) -> Check {
     let title = "Права файла настроек";
     match fs::metadata(path) {
         Ok(target) => {
-            let mut check = config_meta_check(path, &target, false);
-            if check.status == CheckStatus::Ok {
-                let mode = target.permissions().mode() & 0o777;
-                check.message = format!(
+            let check = config_meta_check(path, &target, false);
+            if check.status != CheckStatus::Ok {
+                return check;
+            }
+            let mode = target.permissions().mode() & 0o777;
+            Check::new(
+                "config",
+                "config.permissions",
+                "Права файла настроек",
+                CheckStatus::Ok,
+                format!(
                     "{}: символическая ссылка ведёт на обычный файл с правами {mode:03o}",
                     path.display()
-                );
-            }
-            check
+                ),
+            )
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Check::new(
             "config",
@@ -754,15 +760,39 @@ fn subscriptions_check(state: &Path, root: bool) -> Vec<Check> {
     )]
 }
 
+/// Открывает обычный файл, не переходя по символической ссылке: между проверкой
+/// метаданных и открытием путь подменить нельзя.
+fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} не является обычным файлом", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Читает не больше `max + 1` байт: по длине результата видно превышение лимита.
+fn read_bounded(file: File, max: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn machine_id_check(state: &Path) -> Check {
     let path = state.join("machine-id");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
+    let title = "Файл machine-id";
+    let file = match open_regular_nofollow(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Check::new(
                 "state",
                 "state.machine_id",
-                "Файл machine-id",
+                title,
                 CheckStatus::Ok,
                 "файла machine-id ещё нет: он создастся при первом запуске демона",
             );
@@ -771,38 +801,53 @@ fn machine_id_check(state: &Path) -> Check {
             return Check::new(
                 "state",
                 "state.machine_id",
-                "Файл machine-id",
+                title,
                 CheckStatus::Warn,
                 format!("нет доступа к файлу {}: {error}", path.display()),
             )
             .with_hint("запустите через sudo: sudo raycat doctor");
         }
+        Err(error)
+            if error.kind() == io::ErrorKind::InvalidInput
+                || error.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Check::new(
+                "state",
+                "state.machine_id",
+                title,
+                CheckStatus::Fail,
+                format!("{} не является обычным файлом", path.display()),
+            )
+            .with_hint("удалите подозрительный файл machine-id: демон создаст новый");
+        }
         Err(error) => {
             return Check::new(
                 "state",
                 "state.machine_id",
-                "Файл machine-id",
+                title,
                 CheckStatus::Warn,
                 format!("не удалось проверить {}: {error}", path.display()),
             );
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Check::new(
-            "state",
-            "state.machine_id",
-            "Файл machine-id",
-            CheckStatus::Fail,
-            format!("{} не является обычным файлом", path.display()),
-        )
-        .with_hint("удалите подозрительный файл machine-id: демон создаст новый");
-    }
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Check::new(
+                "state",
+                "state.machine_id",
+                title,
+                CheckStatus::Warn,
+                format!("не удалось проверить {}: {error}", path.display()),
+            );
+        }
+    };
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Check::new(
             "state",
             "state.machine_id",
-            "Файл machine-id",
+            title,
             CheckStatus::Fail,
             format!(
                 "файл {} доступен группе или остальным (права {mode:03o})",
@@ -815,23 +860,33 @@ fn machine_id_check(state: &Path) -> Check {
         return Check::new(
             "state",
             "state.machine_id",
-            "Файл machine-id",
+            title,
             CheckStatus::Fail,
             "файл machine-id повреждён: он слишком длинный",
         )
         .with_hint("удалите файл machine-id: демон создаст новый идентификатор");
     }
-    let mut bytes = Vec::new();
-    let read = File::open(&path)
-        .and_then(|file| file.take(MAX_MACHINE_ID_FILE + 1).read_to_end(&mut bytes));
-    if let Err(error) = read {
+    let bytes = match read_bounded(file, MAX_MACHINE_ID_FILE) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Check::new(
+                "state",
+                "state.machine_id",
+                title,
+                CheckStatus::Warn,
+                format!("не удалось прочитать {}: {error}", path.display()),
+            );
+        }
+    };
+    if u64::try_from(bytes.len()).is_ok_and(|len| len > MAX_MACHINE_ID_FILE) {
         return Check::new(
             "state",
             "state.machine_id",
-            "Файл machine-id",
-            CheckStatus::Warn,
-            format!("не удалось прочитать {}: {error}", path.display()),
-        );
+            title,
+            CheckStatus::Fail,
+            "файл machine-id повреждён: он слишком длинный",
+        )
+        .with_hint("удалите файл machine-id: демон создаст новый идентификатор");
     }
     let text = String::from_utf8_lossy(&bytes);
     let value = text.trim();
@@ -839,7 +894,7 @@ fn machine_id_check(state: &Path) -> Check {
         Check::new(
             "state",
             "state.machine_id",
-            "Файл machine-id",
+            title,
             CheckStatus::Ok,
             "файл machine-id корректен",
         )
@@ -847,7 +902,7 @@ fn machine_id_check(state: &Path) -> Check {
         Check::new(
             "state",
             "state.machine_id",
-            "Файл machine-id",
+            title,
             CheckStatus::Fail,
             "файл machine-id повреждён: ожидается 32 шестнадцатеричных символа",
         )
@@ -1200,14 +1255,14 @@ fn cached_xray_check(
     };
     let mode = meta.permissions().mode() & 0o777;
     let mode_problem = (mode & 0o077 != 0).then(|| {
-        format!(
+        sanitize(&format!(
             "файл {} доступен группе или остальным (права {mode:03o})",
             path.display()
-        )
+        ))
     });
     if let Err(mut check) = read_cached_xray(path, config) {
         if let Some(problem) = mode_problem {
-            check.message = format!("{problem}; {}", check.message);
+            check.message = sanitize(&format!("{problem}; {}", check.message));
         }
         return check;
     }
@@ -1327,11 +1382,8 @@ fn cached_xray_meta(path: &Path) -> Result<fs::Metadata, Check> {
 
 fn read_cached_xray(path: &Path, config: &Config) -> Result<(), Check> {
     let title = "Кэшированный конфиг xray";
-    let mut bytes = Vec::new();
-    let read =
-        File::open(path).and_then(|file| file.take(MAX_CACHED_XRAY + 1).read_to_end(&mut bytes));
-    if let Err(error) = read {
-        return Err(Check::new(
+    let read_error = |error: &io::Error| {
+        Check::new(
             "xray",
             "xray.config",
             title,
@@ -1340,8 +1392,10 @@ fn read_cached_xray(path: &Path, config: &Config) -> Result<(), Check> {
                 &format!("не удалось прочитать {}: {error}", path.display()),
                 Some(config),
             ),
-        ));
-    }
+        )
+    };
+    let file = open_regular_nofollow(path).map_err(|error| read_error(&error))?;
+    let bytes = read_bounded(file, MAX_CACHED_XRAY).map_err(|error| read_error(&error))?;
     if u64::try_from(bytes.len()).is_ok_and(|len| len > MAX_CACHED_XRAY) {
         return Err(Check::new(
             "xray",
@@ -2369,5 +2423,88 @@ mod tests {
         assert!(status.message.contains("режим прокси"), "{status:?}");
         // В режиме gateway фейковые правила/днс проверяются как установленные.
         assert_eq!(check(&report, "gateway.rules").status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn sensitive_reads_refuse_symlinks_and_stay_bounded() {
+        let temp = TempDir::new("doctor-nofollow");
+        let target = temp.path().join("target");
+        write_private(&target, &format!("{}\n", "a".repeat(32)));
+        let link = temp.path().join("link");
+        symlink(&target, &link).unwrap();
+        assert!(open_regular_nofollow(&link).is_err());
+        let file = open_regular_nofollow(&target).unwrap();
+        assert_eq!(read_bounded(file, MAX_MACHINE_ID_FILE).unwrap().len(), 33);
+
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&target, state.join("machine-id")).unwrap();
+        let check = machine_id_check(&state);
+        assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+        assert!(
+            check.message.contains("не является обычным файлом"),
+            "{check:?}"
+        );
+        assert!(
+            check
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("удалите")),
+            "{check:?}"
+        );
+
+        let config = Config::from_toml_str(&config_text(""), &Env::new()).unwrap();
+        let xray_target = temp.path().join("xray.json");
+        write_private(&xray_target, "{}");
+        let xray_link = temp.path().join("xray-link.json");
+        symlink(&xray_target, &xray_link).unwrap();
+        assert!(read_cached_xray(&xray_link, &config).is_err());
+        let oversized = temp.path().join("oversized.json");
+        File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_CACHED_XRAY + 1)
+            .unwrap();
+        assert!(read_cached_xray(&oversized, &config).is_err());
+    }
+
+    #[test]
+    fn path_control_characters_cannot_reach_terminal_or_json() {
+        let temp = TempDir::new("doctor-control-paths");
+        let config = temp.path().join("config\u{1b}[31m.toml");
+        write_private(&config, &config_text(""));
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+        let state = temp.path().join("state\u{1b}[32m");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let env: Env = [("RAYCAT_STATE_DIR".to_owned(), state.display().to_string())]
+            .into_iter()
+            .collect();
+        let report = collect(Some(&config), &env, false, &FakeProbes::default());
+        assert!(
+            report.checks.iter().any(|check| {
+                check.message.contains("config [31m.toml")
+                    || check
+                        .hint
+                        .as_deref()
+                        .is_some_and(|hint| hint.contains("config [31m.toml"))
+            }),
+            "путь с управляющим символом должен попасть в отчёт очищенным"
+        );
+        for check in &report.checks {
+            assert!(!check.message.contains('\u{1b}'), "{check:?}");
+            assert!(
+                check
+                    .hint
+                    .as_deref()
+                    .is_none_or(|hint| !hint.contains('\u{1b}')),
+                "{check:?}"
+            );
+        }
+        let human = render_human(&report);
+        assert!(!human.contains('\u{1b}'), "{human}");
+        let json = render_json(&report).unwrap();
+        assert!(!json.contains('\u{1b}'), "{json}");
+        assert!(!json.contains("\\u001b"), "{json}");
     }
 }

@@ -249,21 +249,21 @@ impl Store {
     /// Записывает один замер, сохраняя остальные и ограничивая файл самыми свежими.
     pub(crate) fn save_speed(&self, node: &str, speed: StoredSpeed) -> Result<()> {
         let mut nodes = self.load_speeds();
-        nodes.insert(node.to_owned(), speed);
-        if nodes.len() > MAX_SPEED_RECORDS {
-            let mut ordered: Vec<(String, StoredSpeed)> = nodes.into_iter().collect();
-            ordered.sort_by(|left, right| {
-                right
-                    .1
-                    .measured_at
-                    .cmp(&left.1.measured_at)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            ordered.truncate(MAX_SPEED_RECORDS);
-            nodes = ordered.into_iter().collect();
+        // Ключ, который `load_speeds` всё равно отбросит, не должен раздувать файл:
+        // иначе один огромный id сделал бы нечитаемыми все замеры.
+        if !node.is_empty() && node.chars().count() <= MAX_SPEED_KEY_CHARS {
+            nodes.insert(node.to_owned(), speed);
         }
-        let json = serde_json::to_vec_pretty(&SpeedsFile { nodes })
-            .context("не удалось сериализовать замеры скорости")?;
+        let mut ordered: Vec<(String, StoredSpeed)> = nodes.into_iter().collect();
+        ordered.sort_by(|left, right| {
+            right
+                .1
+                .measured_at
+                .cmp(&left.1.measured_at)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        ordered.truncate(MAX_SPEED_RECORDS);
+        let json = bounded_speeds(ordered)?;
         self.write_file(SPEEDS_FILE, &json)
     }
 }
@@ -298,6 +298,30 @@ impl StoredSpeed {
 struct SpeedsFile {
     #[serde(default)]
     nodes: BTreeMap<String, StoredSpeed>,
+}
+
+fn speeds_json(entries: &[(String, StoredSpeed)]) -> Result<Vec<u8>> {
+    let nodes: BTreeMap<String, StoredSpeed> = entries.iter().cloned().collect();
+    serde_json::to_vec_pretty(&SpeedsFile { nodes })
+        .context("не удалось сериализовать замеры скорости")
+}
+
+/// Сериализует самые свежие записи (список уже отсортирован от новых к старым),
+/// отбрасывая хвост, пока pretty-JSON не уложится в `MAX_SPEEDS_FILE`.
+fn bounded_speeds(mut ordered: Vec<(String, StoredSpeed)>) -> Result<Vec<u8>> {
+    let limit = usize::try_from(MAX_SPEEDS_FILE).unwrap_or(usize::MAX);
+    let (mut low, mut high) = (0, ordered.len());
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let json = speeds_json(&ordered[..mid])?;
+        if json.len() <= limit {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    ordered.truncate(low);
+    speeds_json(&ordered)
 }
 
 /// Что сохранено о закреплении узла.
@@ -839,6 +863,99 @@ mod tests {
 
         fs::write(temp.path().join("speeds.json"), "{ not json").unwrap();
         assert!(store.load_speeds().is_empty());
+    }
+
+    #[test]
+    fn speed_storage_keeps_newest_entries_under_the_encoded_file_limit() {
+        let temp = TempDir::new("speeds-encoded-limit");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let path = temp.path().join("speeds.json");
+        let limit = usize::try_from(MAX_SPEEDS_FILE).unwrap();
+        let max_records = u64::try_from(MAX_SPEED_RECORDS).unwrap();
+        let key = |index: u64| {
+            let prefix = format!("main/{index:05}-");
+            format!("{prefix}{}", "x".repeat(MAX_SPEED_KEY_CHARS - prefix.len()))
+        };
+        let build = |count: u64| -> BTreeMap<String, StoredSpeed> {
+            (0..count)
+                .map(|index| {
+                    (
+                        key(index),
+                        StoredSpeed {
+                            bits_per_sec: 1_000_000,
+                            measured_at: 1_000 + index,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let (mut low, mut high) = (0_u64, max_records);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let json = serde_json::to_vec_pretty(&SpeedsFile { nodes: build(mid) }).unwrap();
+            if json.len() <= limit {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let base_count = low;
+        assert!(
+            base_count > 1 && base_count < max_records,
+            "граница должна быть по размеру файла, а не по числу записей: {base_count}"
+        );
+        let base = serde_json::to_vec_pretty(&SpeedsFile {
+            nodes: build(base_count),
+        })
+        .unwrap();
+        assert!(base.len() <= limit, "{}", base.len());
+        fs::write(&path, &base).unwrap();
+
+        let newest = StoredSpeed {
+            bits_per_sec: 2_000_000,
+            measured_at: 1_000 + base_count,
+        };
+        store.save_speed(&key(base_count), newest.clone()).unwrap();
+        let written = fs::read(&path).unwrap();
+        assert!(
+            written.len() <= limit,
+            "файл {} байт превысил лимит {limit}",
+            written.len()
+        );
+        let loaded = store.load_speeds();
+        assert_eq!(loaded.len(), usize::try_from(base_count).unwrap());
+        assert_eq!(loaded.get(&key(base_count)), Some(&newest));
+        assert!(loaded.contains_key(&key(base_count - 1)));
+        assert!(
+            !loaded.contains_key(&key(0)),
+            "самый старый замер должен быть отброшен"
+        );
+    }
+
+    #[test]
+    fn a_single_oversized_speed_key_does_not_break_the_measurements_file() {
+        let temp = TempDir::new("speeds-huge-key");
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        let kept = StoredSpeed {
+            bits_per_sec: 1_000_000,
+            measured_at: 1_000,
+        };
+        store.save_speed("main/ok", kept.clone()).unwrap();
+        let huge = "x".repeat(usize::try_from(MAX_SPEEDS_FILE).unwrap() + 1024);
+        store
+            .save_speed(
+                &huge,
+                StoredSpeed {
+                    bits_per_sec: 2_000_000,
+                    measured_at: 2_000,
+                },
+            )
+            .unwrap();
+        let bytes = fs::read(temp.path().join("speeds.json")).unwrap();
+        assert!(u64::try_from(bytes.len()).unwrap() <= MAX_SPEEDS_FILE);
+        let loaded = store.load_speeds();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("main/ok"), Some(&kept));
     }
 
     #[test]

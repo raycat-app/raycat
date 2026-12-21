@@ -200,8 +200,13 @@ pub(crate) fn effective(old: &Config, new: &Config) -> Config {
     next.warnings.clone_from(&new.warnings);
     next.xray.xhttp_connections = new.xray.xhttp_connections;
     next.mode = match (old.mode, new.mode) {
-        (Mode::Gateway { .. }, Mode::Gateway { kill_switch, lan }) => {
-            Mode::Gateway { kill_switch, lan }
+        (Mode::Gateway { lan: old_lan, .. }, Mode::Gateway { kill_switch, lan }) => {
+            // Переключатель kill_switch применяется на лету, а флаг LAN вместе с [lan]
+            // и выходами ждёт перезапуска режима или состава подписок.
+            Mode::Gateway {
+                kill_switch,
+                lan: if keep_exits_and_lan { old_lan } else { lan },
+            }
         }
         (Mode::Proxy { listen: before }, Mode::Proxy { listen: after }) if before == after => {
             new.mode
@@ -1080,5 +1085,50 @@ mod tests {
         assert_eq!(merged.exits, old_gateway.exits);
         assert_eq!(merged.lan, old_gateway.lan);
         assert_eq!(merged.subscriptions, old_gateway.subscriptions);
+    }
+
+    #[test]
+    fn deferred_composition_keeps_the_old_gateway_lan_flag_in_both_directions() {
+        let old_off = parsed(&format!(
+            "{SUB_A}\n[mode]\ntype = \"gateway\"\nlan = false\nkill_switch = true\n"
+        ));
+        let new_on = parsed(&format!(
+            "{SUB_A}[[subscription]]\nname = \"b\"\nurl = \"https://b.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [\"192.168.20.0/24\"]\nkill_switch = false\n"
+        ));
+        assert!(
+            restart_keys(&old_off, &new_on)
+                .iter()
+                .any(|key| key.contains("состав"))
+        );
+        let merged = effective(&old_off, &new_on);
+        assert_eq!(
+            merged.mode,
+            Mode::Gateway {
+                kill_switch: false,
+                lan: false,
+            },
+            "состав подписок отложен: старый lan остаётся, живой kill_switch применяется"
+        );
+        assert_eq!(merged.lan, old_off.lan);
+        assert_eq!(merged.exits, old_off.exits);
+        assert_eq!(merged.subscriptions, old_off.subscriptions);
+
+        let old_on = parsed(&format!(
+            "{SUB_A}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [\"192.168.10.0/24\"]\nkill_switch = false\n"
+        ));
+        let new_off = parsed(&format!(
+            "{SUB_A}[[subscription]]\nname = \"b\"\nurl = \"https://b.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"gateway\"\nlan = false\nkill_switch = true\n"
+        ));
+        let merged = effective(&old_on, &new_off);
+        assert_eq!(
+            merged.mode,
+            Mode::Gateway {
+                kill_switch: true,
+                lan: true,
+            },
+            "обратное направление: lan=true тоже остаётся до перезапуска"
+        );
+        assert_eq!(merged.lan, old_on.lan);
+        assert_eq!(merged.exits, old_on.exits);
     }
 }
