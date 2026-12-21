@@ -30,7 +30,7 @@ For chosen containers, the whole server or your home network.
 
 raycat obtains a VPN subscription from your provider and maintains a tunnel on a Linux server. Traffic from selected containers, the whole server or devices on your home network is routed through the VPN without configuring individual applications.
 
-The subscription is requested the same way Happ (Windows and Android) and INCY (Android) request it, so raycat also works with providers that only serve their own apps. The tunnel is built on [Xray-core](https://github.com/XTLS/Xray-core). raycat supports backup subscriptions, automatic node selection on failure, excluding nodes by mask and direct access to Russian resources. When no nodes are available, the killswitch blocks traffic outside the VPN.
+The subscription is requested the same way Happ (Windows and Android) and INCY (Android and Desktop) request it, so raycat also works with providers that only serve their own apps. The tunnel is built on [Xray-core](https://github.com/XTLS/Xray-core). raycat supports backup subscriptions, automatic node selection on failure, excluding nodes by mask and direct access to Russian resources. When no nodes are available, the killswitch blocks traffic outside the VPN.
 
 ## Installation
 
@@ -46,7 +46,7 @@ Only containers attached to raycat are routed through the VPN. Other containers 
 [[subscription]]
 url = "https://…"       # the subscription link
 app = "happ"            # the app your provider accepts: happ or incy
-platform = "windows"    # windows or android (android only for incy)
+platform = "windows"    # windows, android or desktop (for incy: android or desktop)
 
 [mode]
 type = "gateway"

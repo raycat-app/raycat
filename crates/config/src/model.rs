@@ -81,6 +81,7 @@ impl App {
 pub enum Platform {
     Windows,
     Android,
+    Desktop,
 }
 
 impl Platform {
@@ -88,6 +89,7 @@ impl Platform {
         match self {
             Self::Windows => "windows",
             Self::Android => "android",
+            Self::Desktop => "desktop",
         }
     }
 }

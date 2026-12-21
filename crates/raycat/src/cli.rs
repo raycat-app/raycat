@@ -234,9 +234,9 @@ fn init_command() -> Command {
         Arg::new("platform")
             .long("platform")
             .value_name("ПЛАТФОРМА")
-            .value_parser(["windows", "android"])
+            .value_parser(["windows", "android", "desktop"])
             .hide_possible_values(true)
-            .help("windows (по умолчанию) или android; для incy только android")
+            .help("windows (по умолчанию), android или desktop; для incy доступны android и desktop")
             .help_heading(OPTIONS),
     )
     .arg(

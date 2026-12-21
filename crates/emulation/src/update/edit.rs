@@ -14,7 +14,7 @@ pub(super) fn set_value(
     if value.is_empty()
         || !value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
     {
         bail!("значение {key} содержит недопустимые символы");
     }

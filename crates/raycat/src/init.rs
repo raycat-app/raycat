@@ -30,7 +30,8 @@ const BACKSPACE: u8 = 0x08;
 const DELETE: u8 = 0x7f;
 const INTERRUPTED_EXIT: i32 = 130;
 const APP_OPTIONS: [&str; 2] = ["Happ", "INCY"];
-const PLATFORM_OPTIONS: [&str; 2] = ["Windows", "Android"];
+const HAPP_PLATFORM_OPTIONS: [&str; 2] = ["Windows", "Android"];
+const INCY_PLATFORM_OPTIONS: [&str; 2] = ["Android", "Desktop"];
 const MODE_OPTIONS: [&str; 3] = [
     "прокси 127.0.0.1:7890",
     "шлюз для всего сервера",
@@ -58,6 +59,7 @@ impl AppChoice {
 enum PlatformChoice {
     Windows,
     Android,
+    Desktop,
 }
 
 impl PlatformChoice {
@@ -65,6 +67,7 @@ impl PlatformChoice {
         match self {
             Self::Windows => "windows",
             Self::Android => "android",
+            Self::Desktop => "desktop",
         }
     }
 }
@@ -117,10 +120,19 @@ impl Flags {
             .get_one::<String>("platform")
             .map(|value| match value.as_str() {
                 "android" => PlatformChoice::Android,
+                "desktop" => PlatformChoice::Desktop,
                 _ => PlatformChoice::Windows,
             });
-        if app == Some(AppChoice::Incy) && platform == Some(PlatformChoice::Windows) {
-            bail!("для incy доступна только платформа android");
+        if let (Some(app), Some(platform)) = (app, platform)
+            && !platform_allowed(app, platform)
+        {
+            bail!(
+                "{}",
+                match app {
+                    AppChoice::Incy => "для incy доступны платформы android и desktop",
+                    AppChoice::Happ => "для happ доступны платформы windows и android",
+                }
+            );
         }
         let mode = combine_mode(
             sub.get_one::<String>("mode").map(String::as_str),
@@ -158,6 +170,19 @@ impl Flags {
     fn argv_warning(&self) -> Option<&'static str> {
         self.subscription.as_ref().map(|_| ARGV_WARNING)
     }
+}
+
+fn platform_allowed(app: AppChoice, platform: PlatformChoice) -> bool {
+    matches!(
+        (app, platform),
+        (
+            AppChoice::Happ,
+            PlatformChoice::Windows | PlatformChoice::Android
+        ) | (
+            AppChoice::Incy,
+            PlatformChoice::Android | PlatformChoice::Desktop
+        )
+    )
 }
 
 fn combine_mode(mode: Option<&str>, lan: bool) -> Result<Option<ModeChoice>> {
@@ -266,7 +291,7 @@ fn non_interactive_note(answers: &Answers, flags: &Flags) -> String {
     );
     if flags.app.is_none() || flags.platform.is_none() || flags.mode.is_none() {
         text.push_str(
-            "\n  Не указанные флагами значения взяты по умолчанию: happ, windows (для incy — android), \
+            "\n  Не указанные флагами значения взяты по умолчанию: happ, windows (для incy — android или desktop), \
              proxy. Укажите --app, --platform и --mode (для сервера обычно --mode gateway) или \
              запустите raycat init --force в терминале.",
         );
@@ -302,7 +327,7 @@ fn from_flags(flags: &Flags, link: Option<String>) -> Result<Answers> {
     };
     let app = flags.app.unwrap_or(AppChoice::Happ);
     let platform = match app {
-        AppChoice::Incy => PlatformChoice::Android,
+        AppChoice::Incy => flags.platform.unwrap_or(PlatformChoice::Android),
         AppChoice::Happ => flags.platform.unwrap_or(PlatformChoice::Windows),
     };
     Ok(Answers {
@@ -335,12 +360,19 @@ fn ask_all<R: BufRead, W: Write>(
         },
     };
     let platform = match (app, flags.platform) {
-        (AppChoice::Incy, _) => PlatformChoice::Android,
-        (AppChoice::Happ, Some(platform)) => platform,
+        (_, Some(platform)) => platform,
         (AppChoice::Happ, None) => {
-            match dialog.choose("Платформа:", &PLATFORM_OPTIONS, 0, Some(PLATFORM_HINT))? {
+            match dialog.choose("Платформа:", &HAPP_PLATFORM_OPTIONS, 0, Some(PLATFORM_HINT))?
+            {
                 0 => PlatformChoice::Windows,
                 _ => PlatformChoice::Android,
+            }
+        }
+        (AppChoice::Incy, None) => {
+            match dialog.choose("Платформа:", &INCY_PLATFORM_OPTIONS, 0, Some(PLATFORM_HINT))?
+            {
+                0 => PlatformChoice::Android,
+                _ => PlatformChoice::Desktop,
             }
         }
     };
@@ -873,18 +905,27 @@ mod tests {
     }
 
     #[test]
-    fn menus_follow_the_answers_and_incy_skips_the_platform() {
-        let mut dialog = scripted("2\n3\n");
+    fn menus_follow_the_answers_and_incy_offers_desktop() {
+        let mut dialog = scripted("2\n2\n3\n");
         let answers = ask_all(&mut dialog, &Flags::default(), Some(URL.to_owned())).unwrap();
         assert_eq!(
             answers,
             self::answers(
                 AppChoice::Incy,
-                PlatformChoice::Android,
+                PlatformChoice::Desktop,
                 ModeChoice::GatewayLan
             )
         );
-        assert!(!output(dialog).contains("Платформа:"));
+        let text = output(dialog);
+        assert!(text.contains("Платформа:"), "{text}");
+        assert!(text.contains("Desktop"), "{text}");
+
+        let mut dialog = scripted("2\n\n\n");
+        let answers = ask_all(&mut dialog, &Flags::default(), Some(URL.to_owned())).unwrap();
+        assert_eq!(
+            answers,
+            self::answers(AppChoice::Incy, PlatformChoice::Android, ModeChoice::Proxy)
+        );
     }
 
     #[test]
@@ -892,6 +933,7 @@ mod tests {
         let mut dialog = scripted("");
         let flags = Flags {
             app: Some(AppChoice::Incy),
+            platform: Some(PlatformChoice::Android),
             mode: Some(ModeChoice::Gateway),
             ..Flags::default()
         };
@@ -929,9 +971,17 @@ mod tests {
     }
 
     #[test]
-    fn incy_with_windows_is_refused_at_the_flags() {
-        let sub = matches(&["init", "--app", "incy", "--platform", "windows"]);
-        assert!(Flags::from_matches(&sub).is_err());
+    fn incompatible_platforms_are_refused_at_the_flags() {
+        for args in [
+            &["init", "--app", "incy", "--platform", "windows"][..],
+            &["init", "--app", "happ", "--platform", "desktop"][..],
+        ] {
+            let sub = matches(args);
+            assert!(Flags::from_matches(&sub).is_err(), "{args:?}");
+        }
+        let sub = matches(&["init", "--app", "incy", "--platform", "desktop"]);
+        let flags = Flags::from_matches(&sub).unwrap();
+        assert_eq!(flags.platform, Some(PlatformChoice::Desktop));
     }
 
     #[test]
@@ -981,6 +1031,13 @@ mod tests {
         };
         let answers = from_flags(&flags, Some(URL.to_owned())).unwrap();
         assert_eq!(answers.platform, PlatformChoice::Android);
+        let flags = Flags {
+            app: Some(AppChoice::Incy),
+            platform: Some(PlatformChoice::Desktop),
+            ..Flags::default()
+        };
+        let answers = from_flags(&flags, Some(URL.to_owned())).unwrap();
+        assert_eq!(answers.platform, PlatformChoice::Desktop);
     }
 
     #[test]

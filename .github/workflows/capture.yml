@@ -21,6 +21,9 @@ on:
       incy_android:
         description: Версия INCY для Android (тег релиза INCY-DEV/incy-platforms, latest или none)
         default: latest
+      incy_desktop:
+        description: Версия INCY Desktop (тег релиза INCY-DEV/incy-platforms, latest или none)
+        default: latest
   workflow_call:
     inputs:
       happ_windows:
@@ -32,6 +35,10 @@ on:
         type: string
         default: none
       incy_android:
+        description: Тег релиза INCY-DEV/incy-platforms или none
+        type: string
+        default: none
+      incy_desktop:
         description: Тег релиза INCY-DEV/incy-platforms или none
         type: string
         default: none
@@ -221,6 +228,56 @@ jobs:
         if: ${{ always() }}
         with:
           name: capture-${{ matrix.scheme }}-android-x86_64-${{ steps.app.outputs.version }}${{ matrix.odd && '-odd-day' || '' }}
+          path: captures
+          if-no-files-found: error
+      - name: Есть ли захват
+        run: ls captures/*.http
+
+  incy-desktop:
+    name: INCY Desktop x64
+    if: ${{ inputs.incy_desktop != 'none' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Xvfb
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends xvfb
+      - name: Портативное приложение
+        id: app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.incy_desktop }}
+        run: |
+          . .github/capture/releases.sh
+          tag=${REQUESTED:-latest}
+          if [ "$tag" = latest ]; then
+            tag=$(latest_stable "INCY-DEV/incy-platforms" "incy-linux-x64-portable.zip")
+          fi
+          [[ "$tag" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "неверная версия: $tag"; exit 1; }
+          gh release download "$tag" -R INCY-DEV/incy-platforms -p "incy-linux-x64-portable.zip"
+          version=$(version_of "$tag")
+          [[ "$version" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "неверная версия приложения: $tag"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          unzip -q incy-linux-x64-portable.zip -d app
+      - name: Сервер захвата
+        run: |
+          python3 .github/capture/capture_server.py --host 127.0.0.1 --port 18080 --out captures > server.log 2>&1 &
+          sleep 1
+      - name: Захват
+        env:
+          APP: app/incy/bin/incy
+          OUT: captures
+        run: bash .github/capture/desktop.sh
+      - if: ${{ always() }}
+        run: cat server.log && cp server.log captures/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: capture-incy-desktop-x64-${{ steps.app.outputs.version }}
           path: captures
           if-no-files-found: error
       - name: Есть ли захват

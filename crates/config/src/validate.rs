@@ -68,7 +68,7 @@ const DEFAULT_XRAY_PATH: &str = "/usr/libexec/raycat/xray";
 const DEFAULT_MEMORY_LIMIT: u64 = 96 << 20;
 
 pub(crate) const APP_VALUES: &[&str] = &["happ", "incy"];
-pub(crate) const PLATFORM_VALUES: &[&str] = &["windows", "android"];
+pub(crate) const PLATFORM_VALUES: &[&str] = &["windows", "android", "desktop"];
 pub(crate) const MODE_VALUES: &[&str] = &["proxy", "gateway"];
 pub(crate) const LEVEL_VALUES: &[&str] = &["error", "warn", "info", "debug"];
 const ACTION_VALUES: &[&str] = &["direct", "proxy", "block"];
@@ -99,6 +99,7 @@ pub(crate) fn parse_platform(value: &str) -> Option<Platform> {
     match value.trim().to_ascii_lowercase().as_str() {
         "windows" => Some(Platform::Windows),
         "android" => Some(Platform::Android),
+        "desktop" => Some(Platform::Desktop),
         _ => None,
     }
 }
@@ -324,8 +325,20 @@ fn subscription(
         PLATFORM_VALUES,
         p,
     );
-    if let (Some(App::Incy), Some(Platform::Windows)) = (app, platform) {
-        p.add(at("platform"), "для incy доступна только платформа android");
+    match (app, platform) {
+        (Some(App::Incy), Some(Platform::Windows)) => {
+            p.add(
+                at("platform"),
+                "для incy доступны платформы android и desktop",
+            );
+        }
+        (Some(App::Happ), Some(Platform::Desktop)) => {
+            p.add(
+                at("platform"),
+                "для happ доступны платформы windows и android",
+            );
+        }
+        _ => {}
     }
     let seed = secret_text(&at("seed"), raw.seed.as_deref(), p);
     let update_interval = raw
