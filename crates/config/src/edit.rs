@@ -801,16 +801,17 @@ pub fn write_private(path: &Path, bytes: &[u8], root: bool) -> Result<(), Error>
 }
 
 fn write_private_user(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let (tmp, mut file) = create_tmp(path).map_err(|error| classify(path, &error))?;
-    let fail = |error: io::Error| classify(path, &error);
+    let target = private_target_user(path)?;
+    let (tmp, mut file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
+    let fail = |error: io::Error| classify(&target, &error);
     let result = (|| {
         file.write_all(bytes).map_err(fail)?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(fail)?;
         file.sync_all().map_err(fail)?;
-        rename_atomic(&tmp, path).map_err(fail)?;
+        rename_atomic(&tmp, &target).map_err(fail)?;
         drop(file);
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let dir = target.parent().unwrap_or_else(|| Path::new("."));
         fs::File::open(dir)
             .and_then(|dir| dir.sync_all())
             .map_err(fail)
@@ -819,6 +820,18 @@ fn write_private_user(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Существующий файл (в том числе цель символической ссылки) пишется по раскрытому
+/// пути: проверяются права и отдельное монтирование, временный файл создаётся рядом
+/// с настоящим файлом, а ссылка остаётся на месте. Висячая ссылка — ошибка, а не
+/// новый файл на её месте.
+fn private_target_user(path: &Path) -> Result<PathBuf, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => writable_target(path).map(|(target, _)| target),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(classify(path, &error)),
+    }
 }
 
 fn write_private_root(path: &Path, bytes: &[u8]) -> Result<(), Error> {
@@ -1496,6 +1509,87 @@ mod tests {
             fs::metadata(&user_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_user_private_write_preserves_symlinks_and_checks_the_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = scratch("user-private-write");
+        let real_dir = dir.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let real = real_dir.join("real.toml");
+        fs::write(&real, "old = 1\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("config.toml");
+        symlink(&real, &link).unwrap();
+
+        write_private(&link, b"new = 2\n", false).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new = 2\n");
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::read_dir(&real_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o400)).unwrap();
+        let error = write_private(&link, b"bad = 1\n", false).unwrap_err();
+        assert!(matches!(error, Error::ReadOnly(_)), "{error}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new = 2\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let dangling = dir.join("dangling.toml");
+        let missing = dir.join("missing.toml");
+        symlink(&missing, &dangling).unwrap();
+        let error = write_private(&dangling, b"bad = 1\n", false).unwrap_err();
+        assert!(matches!(error, Error::Io(_)), "{error}");
+        assert!(!missing.exists());
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let new_path = dir.join("new.toml");
+        write_private(&new_path, b"fresh = 1\n", false).unwrap();
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), "fresh = 1\n");
+        assert_eq!(
+            fs::metadata(&new_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let existing = dir.join("existing.toml");
+        fs::write(&existing, "old = 1\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&existing, b"updated = 1\n", false).unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "updated = 1\n");
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o400)).unwrap();
+        let error = write_private(&existing, b"bad = 2\n", false).unwrap_err();
+        assert!(matches!(error, Error::ReadOnly(_)), "{error}");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "updated = 1\n");
         let _ = fs::remove_dir_all(&dir);
     }
 

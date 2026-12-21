@@ -91,7 +91,7 @@ impl Store {
     /// и больше не меняется.
     pub(crate) fn machine_id(&self) -> Result<String> {
         let path = self.path(MACHINE_ID_FILE);
-        match fs::read_to_string(&path) {
+        match read_machine_id_text(&path) {
             Ok(text) if !text.trim().is_empty() => checked_machine_id(&text, &path),
             // Пустой файл — возможная гонка с другим создателем: коротко ждём дозаписи.
             Ok(_) => read_machine_id_retry(&path),
@@ -343,12 +343,28 @@ struct PinFile {
 const MACHINE_ID_READ_ATTEMPTS: usize = 20;
 const MACHINE_ID_READ_RETRY: Duration = Duration::from_millis(10);
 
+fn read_machine_id_text(path: &Path) -> io::Result<String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} не является обычным файлом", path.display()),
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// Читает machine-id, переживая короткую гонку с создателем: файл может появиться
 /// пустым (старая версия писала прямо в целевой путь) или ещё не быть видимым.
 fn read_machine_id_retry(path: &Path) -> Result<String> {
     let mut last_error = None;
     for attempt in 0..MACHINE_ID_READ_ATTEMPTS {
-        match fs::read_to_string(path) {
+        match read_machine_id_text(path) {
             Ok(text) if !text.trim().is_empty() => return checked_machine_id(&text, path),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => last_error = Some(error),
@@ -514,7 +530,7 @@ fn temp_path(path: &Path) -> Result<PathBuf> {
 fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -1093,6 +1109,37 @@ mod tests {
             assert!(!loaded.contains_key(rejected), "{rejected}");
         }
         assert_eq!(loaded.len(), 2);
+    }
+
+    #[allow(unsafe_code)]
+    fn make_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` — валидная NUL-терминированная строка; mkfifo создаёт файл по пути.
+        let result = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "mkfifo: {}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn fifo_reads_are_refused_without_blocking() {
+        let temp = TempDir::new("store-fifo");
+        let fifo = temp.path().join("fifo");
+        make_fifo(&fifo);
+        let error = read_bounded(&fifo, MAX_STATE_FILE).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("не является обычным файлом"),
+            "{error}"
+        );
+
+        let store = Store::open(temp.path().to_path_buf()).unwrap();
+        make_fifo(&store.path(MACHINE_ID_FILE));
+        let error = store.machine_id().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("не является обычным файлом"),
+            "{error:#}"
+        );
     }
 
     #[test]

@@ -761,11 +761,12 @@ fn subscriptions_check(state: &Path, root: bool) -> Vec<Check> {
 }
 
 /// Открывает обычный файл, не переходя по символической ссылке: между проверкой
-/// метаданных и открытием путь подменить нельзя.
+/// метаданных и открытием путь подменить нельзя. `O_NONBLOCK` не даёт открытию FIFO
+/// или устройства подвесить doctor до проверки типа.
 fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -2508,5 +2509,37 @@ mod tests {
         let json = render_json(&report).unwrap();
         assert!(!json.contains('\u{1b}'), "{json}");
         assert!(!json.contains("\\u001b"), "{json}");
+    }
+
+    #[allow(unsafe_code)]
+    fn make_fifo(path: &Path) {
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` — валидная NUL-терминированная строка; mkfifo создаёт файл по пути.
+        let result = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "mkfifo: {}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn fifo_is_refused_without_blocking_in_reads() {
+        let temp = TempDir::new("doctor-fifo");
+        let fifo = temp.path().join("fifo");
+        make_fifo(&fifo);
+        let error = open_regular_nofollow(&fifo).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("не является обычным файлом"),
+            "{error}"
+        );
+
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        make_fifo(&state.join("machine-id"));
+        let check = machine_id_check(&state);
+        assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+        assert!(
+            check.message.contains("не является обычным файлом"),
+            "{check:?}"
+        );
     }
 }

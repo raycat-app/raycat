@@ -6,7 +6,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
@@ -21,7 +21,12 @@ pub(crate) enum OpenError {
 /// где чужой элемент нельзя удалить или переименовать).
 pub(crate) fn open_checked(path: &Path, root: bool) -> Result<(File, Metadata), OpenError> {
     if !root {
-        let file = File::open(path).map_err(OpenError::Io)?;
+        // O_NONBLOCK не даёт открытию FIFO или устройства заблокировать процесс до проверки.
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(OpenError::Io)?;
         let meta = file.metadata().map_err(OpenError::Io)?;
         return Ok((file, meta));
     }
@@ -436,7 +441,9 @@ fn open_dir_at(dir: &File, name: &OsStr, display: &Path) -> Result<File, OpenErr
 }
 
 fn open_file_at(dir: &File, name: &OsStr, display: &Path) -> Result<File, OpenError> {
-    openat(dir, name, libc::O_RDONLY).map_err(|error| map_open_error(&error, display))
+    // O_NONBLOCK: FIFO и устройства открываются сразу и затем отклоняются проверкой типа.
+    openat(dir, name, libc::O_RDONLY | libc::O_NONBLOCK)
+        .map_err(|error| map_open_error(&error, display))
 }
 
 fn map_open_error(error: &io::Error, display: &Path) -> OpenError {
@@ -657,6 +664,27 @@ mod tests {
             Err(OpenError::Insecure(_))
         ));
         assert!(!dir.join("elsewhere").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[allow(unsafe_code)]
+    fn make_fifo(path: &Path) {
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` — валидная NUL-терминированная строка; mkfifo создаёт файл по пути.
+        let result = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "mkfifo: {}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn a_fifo_is_opened_nonblocking_and_rejected_as_not_regular() {
+        let dir = scratch("fifo");
+        let path = dir.join("pipe");
+        make_fifo(&path);
+
+        let (_, meta) = open_checked(&path, false).unwrap();
+        assert!(!meta.is_file());
+        let error = read_private(&path, true, 100).unwrap_err();
+        assert!(error.contains("не является обычным файлом"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

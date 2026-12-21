@@ -729,9 +729,13 @@ fn listen(raw: &Raw, p: &mut Problems) -> SocketAddr {
     parsed(&field, value, parse_listen, LISTEN_HINT, p).unwrap_or(DEFAULT_LISTEN)
 }
 
-/// Интерфейс и подсети проверяются и применяются только в шлюзе с `lan = true`.
+/// Интерфейс и содержимое подсетей проверяются и применяются только в шлюзе с
+/// `lan = true`. Количество подсетей сверяется со схемой всегда, когда поле задано.
 fn lan(raw: &Raw, mode: &Mode, p: &mut Problems) -> Lan {
     if !matches!(mode, Mode::Gateway { lan: true, .. }) {
+        if let Some(list) = raw.mode.lan_subnets.as_deref() {
+            lan_subnets_count(list, p);
+        }
         return Lan::default();
     }
     let interface = match raw.mode.lan_interface.as_deref() {
@@ -897,12 +901,20 @@ fn warnings(raw: &Raw, mode: &Mode) -> Vec<String> {
     list
 }
 
-fn lan_subnets(list: &[String], p: &mut Problems) -> Vec<Cidr> {
+fn lan_subnets_count(list: &[String], p: &mut Problems) -> bool {
     if list.is_empty() || list.len() > MAX_LAN_SUBNETS {
         p.add(
             "mode.lan_subnets",
             format!("нужно от 1 до {MAX_LAN_SUBNETS} подсетей"),
         );
+        false
+    } else {
+        true
+    }
+}
+
+fn lan_subnets(list: &[String], p: &mut Problems) -> Vec<Cidr> {
+    if !lan_subnets_count(list, p) {
         return Vec::new();
     }
     list.iter()

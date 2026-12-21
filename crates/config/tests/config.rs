@@ -417,6 +417,46 @@ fn lan_details_are_not_checked_without_the_lan_gateway() {
 }
 
 #[test]
+fn lan_subnets_count_matches_the_schema_in_every_mode() {
+    let subnets = |count: usize| {
+        (0..count)
+            .map(|index| format!("\"10.0.{index}.0/24\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for count in [0usize, 33] {
+        let proxy = format!("{OK_SUB}\n[mode]\nlan_subnets = [{}]\n", subnets(count));
+        let list = problems(&proxy);
+        assert!(has(&list, "mode.lan_subnets"), "{count}: {list:?}");
+        let gateway = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = false\nlan_subnets = [{}]\n",
+            subnets(count)
+        );
+        let list = problems(&gateway);
+        assert!(has(&list, "mode.lan_subnets"), "{count}: {list:?}");
+        let active = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [{}]\n",
+            subnets(count)
+        );
+        let list = problems(&active);
+        assert!(has(&list, "mode.lan_subnets"), "{count}: {list:?}");
+    }
+    for count in [1usize, 32] {
+        let active = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [{}]\n",
+            subnets(count)
+        );
+        let config = parse(&active);
+        assert_eq!(config.lan.subnets.len(), count);
+    }
+    let proxy = format!("{OK_SUB}\n[mode]\nlan_subnets = [\"10.0.0.0/24\"]\n");
+    assert_eq!(
+        parse(&proxy).warnings,
+        ["mode.lan_subnets действует только при mode.lan = true"]
+    );
+}
+
+#[test]
 fn proxy_warns_about_gateway_keys() {
     let text = format!("{OK_SUB}\n[mode]\nkill_switch = false\nlan = true\n");
     let config = parse(&text);
