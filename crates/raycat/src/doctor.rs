@@ -154,7 +154,11 @@ impl Probes for SystemProbes {
     }
 
     fn xray_binary(&self, path: &Path) -> Result<(), String> {
-        xray::check_bin(path, paths::is_root()).map_err(|error| format!("{error:#}"))
+        if paths::is_root() {
+            xray::check_bin(path, true).map_err(|error| format!("{error:#}"))
+        } else {
+            user_xray_binary(path)
+        }
     }
 
     fn xray_config(&self, bin: &Path, config: &Path) -> Result<(), String> {
@@ -178,6 +182,23 @@ impl Probes for SystemProbes {
     fn udp_buffers(&self) -> Option<String> {
         tuning::udp_buffers_warning()
     }
+}
+
+/// Файл xray от обычного пользователя: существует, обычный файл и исполняемый.
+/// Root-политику проверяет `xray::check_bin`, она к чужому файлу неприменима.
+fn user_xray_binary(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|error| format!("не удалось прочитать {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} не является обычным файлом", path.display()));
+    }
+    if meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!(
+            "{} не исполняется: нет права на запуск",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Скрывает ссылки в тексте от демона или провайдера и управляющие символы.
@@ -225,7 +246,7 @@ fn config_checks(file: Option<&Path>, env: &Env, root: bool) -> (Vec<Check>, Opt
                     "config.load",
                     "Загрузка настроек",
                     CheckStatus::Fail,
-                    format!("{error}"),
+                    scrub(&error.to_string(), None),
                 )
                 .with_hint("исправьте файл настроек и повторите raycat doctor"),
             );
@@ -400,37 +421,50 @@ fn state_checks(env: &Env, root: bool) -> (Vec<Check>, Option<PathBuf>) {
             return (vec![check], None);
         }
     };
-    (state_path_checks(&path, root), Some(path))
+    let (checks, inspectable) = state_path_checks(&path, root);
+    (checks, inspectable.then_some(path))
 }
 
-fn state_path_checks(path: &Path, root: bool) -> Vec<Check> {
+/// Возвращает проверки и признак того, что в каталог состояния можно заглянуть:
+/// символическая ссылка, файл вместо каталога или неверные права запрещают это.
+fn state_path_checks(path: &Path, root: bool) -> (Vec<Check>, bool) {
+    let container_ok = match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() && !meta.file_type().is_symlink(),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    };
     let meta = match state_meta(path) {
         Ok(meta) => meta,
-        Err(check) => return vec![check],
+        Err(check) => return (vec![check], container_ok),
     };
     if meta.file_type().is_symlink() {
-        return vec![
-            Check::new(
+        return (
+            vec![
+                Check::new(
+                    "state",
+                    "state.directory",
+                    "Каталог состояния",
+                    CheckStatus::Fail,
+                    format!(
+                        "каталог состояния {} — символическая ссылка",
+                        path.display()
+                    ),
+                )
+                .with_hint("каталог состояния не должен быть ссылкой; укажите настоящий каталог"),
+            ],
+            false,
+        );
+    }
+    if !meta.is_dir() {
+        return (
+            vec![Check::new(
                 "state",
                 "state.directory",
                 "Каталог состояния",
                 CheckStatus::Fail,
-                format!(
-                    "каталог состояния {} — символическая ссылка",
-                    path.display()
-                ),
-            )
-            .with_hint("каталог состояния не должен быть ссылкой; укажите настоящий каталог"),
-        ];
-    }
-    if !meta.is_dir() {
-        return vec![Check::new(
-            "state",
-            "state.directory",
-            "Каталог состояния",
-            CheckStatus::Fail,
-            format!("{} существует и не является каталогом", path.display()),
-        )];
+                format!("{} существует и не является каталогом", path.display()),
+            )],
+            false,
+        );
     }
     let dir_check = private_dir_check(
         path,
@@ -441,31 +475,34 @@ fn state_path_checks(path: &Path, root: bool) -> Vec<Check> {
         "Каталог состояния",
     );
     if dir_check.status != CheckStatus::Ok {
-        return vec![dir_check];
+        return (vec![dir_check], false);
     }
     if !root && meta.uid() == 0 {
-        return vec![
-            dir_check,
-            Check::new(
-                "state",
-                "state.subscriptions",
-                "Каталог подписок",
-                CheckStatus::Ok,
-                "каталог состояния принадлежит root и закрыт; содержимое проверит sudo raycat doctor",
-            ),
-            Check::new(
-                "state",
-                "state.machine_id",
-                "Файл machine-id",
-                CheckStatus::Ok,
-                "каталог состояния принадлежит root и закрыт; файл проверит sudo raycat doctor",
-            ),
-        ];
+        return (
+            vec![
+                dir_check,
+                Check::new(
+                    "state",
+                    "state.subscriptions",
+                    "Каталог подписок",
+                    CheckStatus::Ok,
+                    "каталог состояния принадлежит root и закрыт; содержимое проверит sudo raycat doctor",
+                ),
+                Check::new(
+                    "state",
+                    "state.machine_id",
+                    "Файл machine-id",
+                    CheckStatus::Ok,
+                    "каталог состояния принадлежит root и закрыт; файл проверит sudo raycat doctor",
+                ),
+            ],
+            true,
+        );
     }
     let mut checks = vec![dir_check];
     checks.extend(subscriptions_check(path, root));
     checks.push(machine_id_check(path));
-    checks
+    (checks, true)
 }
 
 fn state_meta(path: &Path) -> Result<fs::Metadata, Check> {
@@ -1829,6 +1866,29 @@ mod tests {
             directory.message.contains("символическая ссылка"),
             "{directory:?}"
         );
+        let cached = check(&report, "xray.config");
+        assert_eq!(cached.status, CheckStatus::Warn);
+        assert!(
+            cached.message.contains("каталог состояния не определён"),
+            "{cached:?}"
+        );
+    }
+
+    #[test]
+    fn a_user_xray_file_must_exist_be_regular_and_executable() {
+        let temp = TempDir::new("doctor-user-xray");
+        let missing = temp.path().join("missing");
+        assert!(user_xray_binary(&missing).is_err());
+        let plain = temp.path().join("xray");
+        fs::write(&plain, "#!/bin/sh\n").unwrap();
+        let error = user_xray_binary(&plain).unwrap_err();
+        assert!(error.contains("не исполняется"), "{error}");
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(user_xray_binary(&plain).is_ok());
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(user_xray_binary(&dir).is_err());
     }
 
     #[test]

@@ -50,10 +50,7 @@ impl Target {
             return Err("укажите домен или IP-адрес".to_owned());
         }
         if raw.chars().any(char::is_control) || raw.chars().any(char::is_whitespace) {
-            return Err(format!(
-                "некорректная цель «{}»: пробелы и управляющие символы недопустимы",
-                sanitize(raw)
-            ));
+            return Err("некорректная цель: пробелы и управляющие символы недопустимы".to_owned());
         }
         if let Ok(ip) = raw.parse::<IpAddr>() {
             return Ok(Self::Ip(ip));
@@ -66,10 +63,13 @@ impl Target {
             .all(|byte| byte.is_ascii_digit() || byte == b'.')
             && lower.split('.').count() == 4
         {
-            return Err(format!("некорректный IP-адрес «{}»", sanitize(raw)));
+            return Err("некорректный IP-адрес: ожидается IPv4 или IPv6".to_owned());
         }
         if let Some(problem) = domain_name_problem(&lower) {
-            return Err(format!("некорректная цель «{}»: {problem}", sanitize(raw)));
+            return Err(format!(
+                "некорректная цель: {}",
+                mask_links(&sanitize(&problem))
+            ));
         }
         Ok(Self::Domain(lower))
     }
@@ -94,10 +94,9 @@ pub(crate) fn parse_target(text: &str) -> Result<Target, String> {
 }
 
 pub(crate) fn parse_source(text: &str) -> Result<IpAddr, String> {
-    let value = text.trim();
-    value
+    text.trim()
         .parse::<IpAddr>()
-        .map_err(|_| format!("некорректный IP-адрес источника «{}»", sanitize(value)))
+        .map_err(|_| "некорректный IP-адрес источника: ожидается IPv4 или IPv6".to_owned())
 }
 
 /// Слой, который принял решение.
@@ -271,9 +270,14 @@ pub(crate) fn provider_layer(config: &Config, env: &Env, root: bool) -> Provider
         .map(|subscription| updater::cached_routing(&store, subscription))
         .collect();
     let Some(profile) = plan::provider_profile(config, routings.iter().map(Option::as_ref)) else {
-        return ProviderLayer::unavailable(
-            "правила провайдера недоступны: в кэше подписок нет профиля маршрутизации".to_owned(),
-        );
+        let hint = if root {
+            ""
+        } else {
+            "; если служба запущена от root, повторите с sudo"
+        };
+        return ProviderLayer::unavailable(format!(
+            "правила провайдера недоступны: в кэше подписок нет профиля маршрутизации{hint}"
+        ));
     };
     ProviderLayer::from_profile(profile)
 }
@@ -593,7 +597,7 @@ fn ru_direct_match(target: &Target) -> Option<(String, String)> {
 }
 
 /// Необязательный текущий узел из API демона; недоступность демона не ошибка.
-fn current_node(env: &Env) -> Option<String> {
+fn current_node(config: &Config, env: &Env) -> Option<String> {
     let socket = paths::client_socket(env, paths::is_root()).ok()?;
     let client = Client::with_timeout(socket, CLIENT_TIMEOUT);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -604,7 +608,17 @@ fn current_node(env: &Env) -> Option<String> {
         .block_on(async { tokio::time::timeout(CLIENT_TIMEOUT, client.status()).await })
         .ok()?
         .ok()?;
-    status.node.map(|node| sanitize(&node.id))
+    status.node.map(|node| display_node(config, &node.id))
+}
+
+fn display_node(config: &Config, id: &str) -> String {
+    let masked = mask_links(&sanitize(id));
+    let urls: Vec<&str> = config
+        .subscriptions
+        .iter()
+        .map(|subscription| subscription.url.expose())
+        .collect();
+    sanitize(&raycat_subscription::redact_in(&masked, &urls))
 }
 
 fn layer_title(decision: &Decision) -> String {
@@ -675,7 +689,7 @@ pub(crate) fn run(sub: &ArgMatches, env: &Env) -> Result<()> {
     let provider = provider_layer(&config, env, paths::is_root());
     let exits: Vec<ExitRoute> = Vec::new();
     let mut decision = decide(&config, &target, source, &provider, &exits);
-    decision.node = current_node(env);
+    decision.node = current_node(&config, env);
     let output = if sub.get_flag("json") {
         serde_json::to_string_pretty(&decision).context("не удалось собрать JSON")?
     } else {
@@ -738,6 +752,15 @@ mod tests {
         );
         assert_eq!(target("xn--p1ai"), Target::Domain("xn--p1ai".to_owned()));
 
+        for bad in [
+            "https://panel.example.com/sub/SECRETTOKEN9999",
+            "panel.example.com/sub/SECRETTOKEN9999",
+            "token/SECRET part",
+        ] {
+            let error = Target::parse(bad).unwrap_err();
+            assert!(!error.contains("SECRETTOKEN"), "{bad:?}: {error}");
+            assert!(!error.contains("SECRET"), "{bad:?}: {error}");
+        }
         for (bad, needle) in [
             ("", "укажите"),
             ("not a domain", "некорректная цель"),
@@ -768,6 +791,8 @@ mod tests {
         );
         let error = parse_source("example.ru").unwrap_err();
         assert!(error.contains("некорректный IP-адрес источника"), "{error}");
+        let error = parse_source("https://panel.example.com/sub/SECRETTOKEN9999").unwrap_err();
+        assert!(!error.contains("SECRETTOKEN"), "{error}");
     }
 
     #[test]
@@ -1175,6 +1200,17 @@ mod tests {
         assert!(json.get("rule_index").is_none());
         assert!(json.get("matcher").is_none());
         assert_eq!(json["provider"]["enabled"], false);
+    }
+
+    #[test]
+    fn node_ids_and_links_are_scrubbed_from_route_output() {
+        let config = config_with("");
+        let node = display_node(
+            &config,
+            "main/https://panel.example.com/sub/secretToken1234?token=topsecret",
+        );
+        assert!(!node.contains("secretToken1234"), "{node}");
+        assert!(!node.contains("topsecret"), "{node}");
     }
 
     #[test]

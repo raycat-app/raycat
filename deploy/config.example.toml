@@ -3,7 +3,7 @@
 # После правки: sudo raycat reload
 # Проверить файл и подписки: sudo raycat check
 # Диагностика без побочных эффектов: sudo raycat doctor (--json для скриптов)
-# Объяснить маршрут домена или IP: raycat route example.ru
+# Объяснить маршрут домена или IP: sudo raycat route example.ru
 # Итоговые значения, как их видит raycat: sudo raycat config
 # Все ключи: https://github.com/raycat-app/raycat#настройки
 

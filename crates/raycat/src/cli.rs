@@ -8,6 +8,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 use crate::speedtest;
+use crate::util::{mask_links, sanitize};
 
 const HELP_TEMPLATE: &str = "{about}\n\nИспользование: {usage}\n\n{all-args}{after-help}";
 const OPTIONS: &str = "Параметры";
@@ -276,7 +277,7 @@ fn route_command() -> Command {
         "raycat route [ПАРАМЕТРЫ] <ДОМЕН|IP>",
     )
     .after_help(
-        "Примеры:\n  raycat route example.ru\n  sudo raycat route 203.0.113.7 --source 192.168.0.10\n  raycat route example.ru --json",
+        "Примеры:\n  sudo raycat route example.ru\n  sudo raycat route 203.0.113.7 --source 192.168.0.10\n  sudo raycat route example.ru --json",
     )
     .arg(
         Arg::new("target")
@@ -542,7 +543,7 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
         }
         ErrorKind::InvalidValue => {
             let arg = joined(error, ContextKind::InvalidArg);
-            let value = joined(error, ContextKind::InvalidValue);
+            let value = safe_value(&joined(error, ContextKind::InvalidValue));
             let valid = list(error, ContextKind::ValidValue);
             if value.is_empty() {
                 format!("не указано значение для «{arg}»")
@@ -557,9 +558,10 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
         }
         ErrorKind::ValueValidation => {
             let arg = joined(error, ContextKind::InvalidArg);
-            let value = joined(error, ContextKind::InvalidValue);
+            let value = safe_value(&joined(error, ContextKind::InvalidValue));
             let reason = std::error::Error::source(error)
                 .map(ToString::to_string)
+                .map(|text| safe_value(&text))
                 .unwrap_or_default();
             if reason.is_empty() {
                 format!("недопустимое значение «{value}» для «{arg}»")
@@ -585,6 +587,11 @@ pub(crate) fn parse_error_text(error: &clap::Error, args: &[String]) -> Option<S
         _ => return None,
     };
     Some(format!("ошибка: {problem}\nСправка: {}", help_hint(args)))
+}
+
+/// Значение в сообщении об ошибке: ссылки маскируются, управляющие символы убираются.
+fn safe_value(text: &str) -> String {
+    mask_links(&sanitize(text))
 }
 
 fn with_similar(problem: String, similar: &[String]) -> String {
@@ -758,6 +765,17 @@ mod tests {
         ];
         let text = parse_error_text(&error, &words).unwrap();
         assert!(text.contains("некорректный IP-адрес"), "{text}");
+
+        let args = [
+            "raycat",
+            "route",
+            "https://panel.example.com/sub/SECRETTOKEN9999",
+        ];
+        let error = command().try_get_matches_from(args).unwrap_err();
+        let words: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let text = parse_error_text(&error, &words).unwrap();
+        assert!(!text.contains("SECRETTOKEN9999"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
     }
 
     #[test]
