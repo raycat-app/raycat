@@ -1499,7 +1499,7 @@ fn effective_settings_show_exits() {
         "sources = [\"192.168.1.50/32\"]  # из файла\n",
         "node = \"основная/NL-1\"  # из файла\n",
     ] {
-        assert!(shown.contains(line), "нет строки {line:?}:\n{shown}");
+        assert!(shown.contains(line), "нет строки {line:?}");
     }
 }
 
