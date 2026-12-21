@@ -19,7 +19,7 @@ use super::details;
 use super::{Daemon, PendingUpdate, Restart, Sub};
 use crate::api::{Command, Refusal};
 use crate::log::{self, Level, info, warn};
-use crate::util::{format_date, local_zone, now_unix};
+use crate::util::{config_urls, format_date, local_zone, now_unix, scrub};
 use crate::{plan, schedule, selection};
 
 const API_TIMEOUT: Duration = Duration::from_secs(3);
@@ -95,8 +95,10 @@ impl Daemon {
                                 && node.name == target.node)
                     });
                 if !known {
+                    let urls = config_urls(&self.config);
                     return Err(Refusal::NotFound(format!(
-                        "узла «{target_id}» нет среди узлов подписок"
+                        "узла «{}» нет среди узлов подписок",
+                        scrub(&target_id, &urls)
                     )));
                 }
                 Some(target)
@@ -109,12 +111,16 @@ impl Daemon {
         })?;
         self.selector.set_pin(target);
         self.next_select = Instant::now();
-        match &id {
+        let urls = config_urls(&self.config);
+        let shown = id.as_deref().map(|id| scrub(id, &urls));
+        match &shown {
             Some(id) => info!("узел закреплён вручную: «{id}»"),
             None => info!("закрепление снято, выбор узла автоматический"),
         }
-        self.shared.emit(Event::Pin { node: id.clone() });
-        Ok(Pinned { node: id })
+        self.shared.emit(Event::Pin {
+            node: shown.clone(),
+        });
+        Ok(Pinned { node: shown })
     }
 
     pub(super) fn start_update(
@@ -125,8 +131,10 @@ impl Daemon {
         let names: Vec<String> = match subscription {
             Some(name) => {
                 if !self.subs.iter().any(|sub| sub.source.name() == name) {
+                    let urls = config_urls(&self.config);
                     let _ = reply.send(Err(Refusal::NotFound(format!(
-                        "подписки «{name}» нет в настройках"
+                        "подписки «{}» нет в настройках",
+                        scrub(name, &urls)
                     ))));
                     return;
                 }
@@ -287,10 +295,11 @@ impl Daemon {
     }
 
     async fn apply_decision(&mut self, api: &XrayApi, decision: Decision) {
+        let urls = config_urls(&self.config);
         let warnings = decision
             .warnings
             .iter()
-            .map(|warning| format!("выбор узла: {warning}"))
+            .map(|warning| scrub(&format!("выбор узла: {warning}"), &urls))
             .collect::<Vec<_>>()
             .join("; ");
         if warnings.is_empty() {
@@ -299,19 +308,20 @@ impl Daemon {
             let level = self.selection_problem.level(&warnings);
             log::write(level, format_args!("{warnings}"));
         }
+        let reason_text = scrub(&decision.reason.to_string(), &urls);
         if decision.changed || self.last_reason.is_none() {
-            self.last_reason = Some(decision.reason.to_string());
+            self.last_reason = Some(reason_text.clone());
         }
         if decision.changed {
-            info!("узел: {}", decision.reason);
+            info!("узел: {reason_text}");
             // Имя закреплённого узла уже стоит в событии как «до → после».
             let reason = match &decision.reason {
                 Reason::Pinned { .. } => "закреплён вручную".to_owned(),
-                other => other.to_string(),
+                other => scrub(&other.to_string(), &urls),
             };
             self.shared.emit(Event::NodeChanged {
-                from: decision.previous_id.clone(),
-                to: decision.selected_id.clone(),
+                from: decision.previous_id.as_deref().map(|id| scrub(id, &urls)),
+                to: decision.selected_id.as_deref().map(|id| scrub(id, &urls)),
                 reason,
             });
         }
@@ -355,17 +365,21 @@ impl Daemon {
     }
 
     fn status_of(&self, snapshot: &Snapshot) -> Status {
+        let urls = config_urls(&self.config);
         let selected = snapshot
             .selected_id
             .as_deref()
             .and_then(|id| snapshot.nodes.iter().find(|node| node.id == id));
         let node = selected.map(|node| CurrentNode {
-            id: node.id.clone(),
-            subscription: node.subscription.clone(),
-            name: node.name.clone(),
+            id: scrub(&node.id, &urls),
+            subscription: scrub(&node.subscription, &urls),
+            name: scrub(&node.name, &urls),
             latency_ms: node.latency_ms,
             pinned: node.pinned,
-            reason: self.last_reason.clone(),
+            reason: self
+                .last_reason
+                .as_deref()
+                .map(|reason| scrub(reason, &urls)),
         });
         let (mode, kill_switch) = match self.config.mode {
             Mode::Proxy { .. } => (ApiMode::Proxy, None),
@@ -400,7 +414,7 @@ impl Daemon {
             subscriptions: self
                 .subs
                 .iter()
-                .map(|sub| subscription_status(sub, now))
+                .map(|sub| subscription_status(sub, now, &urls))
                 .collect(),
         }
     }
@@ -411,6 +425,8 @@ impl Daemon {
     }
 
     fn nodes_view_of(&self, snapshot: Snapshot) -> Nodes {
+        let urls = config_urls(&self.config);
+        let selected = snapshot.selected_id.as_deref().map(|id| scrub(id, &urls));
         let mut nodes: Vec<ApiNode> = snapshot
             .nodes
             .into_iter()
@@ -422,12 +438,12 @@ impl Daemon {
                 let last_error = node
                     .last_error
                     .as_deref()
-                    .map(|text| details::mask(text, secrets));
+                    .map(|text| scrub(&details::mask(text, secrets), &urls));
                 let checks = self.checks.of(&node.id);
                 ApiNode {
-                    id: node.id,
-                    subscription: node.subscription,
-                    name: node.name,
+                    id: scrub(&node.id, &urls),
+                    subscription: scrub(&node.subscription, &urls),
+                    name: scrub(&node.name, &urls),
                     tag: node.tag,
                     status: match node.status {
                         SelectStatus::Alive => NodeStatus::Alive,
@@ -452,46 +468,46 @@ impl Daemon {
                 }
             })
             .collect();
-        nodes.extend(self.excluded_nodes());
-        Nodes {
-            selected: snapshot.selected_id,
-            nodes,
-        }
+        nodes.extend(self.excluded_nodes(&urls));
+        Nodes { selected, nodes }
     }
 
     /// Узлы, которые отсекла маска `deny`. В выборе они не участвуют и xray их не получает;
     /// здесь только имя и подписка, чтобы их можно было показать и снять маску. Собираются
     /// из уже загруженных узлов подписок, отдельно не хранятся.
-    fn excluded_nodes(&self) -> Vec<ApiNode> {
+    fn excluded_nodes(&self, urls: &[&str]) -> Vec<ApiNode> {
         self.subs
             .iter()
             .flat_map(|sub| {
                 let config = sub.source.config();
-                let subscription = config.name.clone();
+                let subscription = scrub(&config.name, urls);
                 sub.nodes
                     .iter()
                     .filter(move |node| config.denies(&node.name))
-                    .map(move |node| ApiNode {
-                        id: format!("{subscription}/{}", node.name),
-                        subscription: subscription.clone(),
-                        name: node.name.clone(),
-                        tag: String::new(),
-                        status: NodeStatus::Unknown,
-                        latency_ms: None,
-                        speed_bps: None,
-                        speed_at: None,
-                        failures: 0,
-                        alive_for_secs: None,
-                        last_error: None,
-                        selected: false,
-                        pinned: false,
-                        uplink_bytes: None,
-                        downlink_bytes: None,
-                        protocol: None,
-                        transport: None,
-                        security: None,
-                        checks: Vec::new(),
-                        excluded: true,
+                    .map(move |node| {
+                        let name = scrub(&node.name, urls);
+                        ApiNode {
+                            id: scrub(&format!("{subscription}/{name}"), urls),
+                            subscription: subscription.clone(),
+                            name,
+                            tag: String::new(),
+                            status: NodeStatus::Unknown,
+                            latency_ms: None,
+                            speed_bps: None,
+                            speed_at: None,
+                            failures: 0,
+                            alive_for_secs: None,
+                            last_error: None,
+                            selected: false,
+                            pinned: false,
+                            uplink_bytes: None,
+                            downlink_bytes: None,
+                            protocol: None,
+                            transport: None,
+                            security: None,
+                            checks: Vec::new(),
+                            excluded: true,
+                        }
                     })
             })
             .collect()
@@ -542,19 +558,19 @@ fn sub_note(sub: &Sub, now: u64) -> Option<String> {
     })
 }
 
-fn subscription_status(sub: &Sub, now: u64) -> SubscriptionStatus {
+fn subscription_status(sub: &Sub, now: u64, urls: &[&str]) -> SubscriptionStatus {
     let config = sub.source.config();
     SubscriptionStatus {
         name: sub.source.name().to_owned(),
         url: config.masked_url(),
-        title: sub.title.clone(),
+        title: sub.title.as_deref().map(|title| scrub(title, urls)),
         used_bytes: sub.usage.as_ref().map(Usage::used),
         total_bytes: sub.usage.as_ref().map(|usage| usage.total),
         expire: sub.usage.as_ref().map(|usage| usage.expire),
         nodes: sub.nodes.len(),
         updated_at: sub.updated_at,
         next_update: sub.next_update,
-        last_error: sub.last_error.clone(),
+        last_error: sub.last_error.as_deref().map(|error| scrub(error, urls)),
         updating: sub.in_flight,
         app: config.app.as_str().to_owned(),
         platform: config.platform.as_str().to_owned(),
@@ -565,7 +581,10 @@ fn subscription_status(sub: &Sub, now: u64) -> SubscriptionStatus {
             .filter(|node| !config.allows(&node.name))
             .count(),
         note: sub_note(sub, now),
-        announce: sub.announce.clone(),
+        announce: sub
+            .announce
+            .as_deref()
+            .map(|announce| scrub(announce, urls)),
     }
 }
 
@@ -725,6 +744,66 @@ mod tests {
                 .await;
             assert!(restored.try_recv().is_ok());
         });
+    }
+
+    #[test]
+    fn refusals_scrub_user_supplied_links_and_tokens() {
+        let temp = TempDir::new("control-refusal-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        let error = daemon
+            .set_pin(Some("https://panel.example.com/sub/SECRET1234"))
+            .unwrap_err();
+        let Refusal::NotFound(text) = error else {
+            panic!("ожидался отказ NotFound");
+        };
+        assert!(!text.contains("SECRET1234"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
+
+        let (reply, mut answer) = oneshot::channel();
+        daemon.start_update(Some("https://panel.example.com/sub/SECRET1234"), reply);
+        let refusal = answer.try_recv().unwrap().unwrap_err();
+        let Refusal::NotFound(text) = refusal else {
+            panic!("ожидался отказ NotFound");
+        };
+        assert!(!text.contains("SECRET1234"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
+    }
+
+    #[test]
+    fn status_scrubs_provider_text_even_if_stored_raw() {
+        let temp = TempDir::new("control-status-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        let url = "https://a.example.com/sub/token1234";
+        daemon.subs[0].title = Some(format!("VPN {url} token1234\u{1b}[31m"));
+        daemon.subs[0].announce = Some(format!("акция token1234 {url}\u{7}"));
+        daemon.subs[0].last_error = Some(format!("сбой {url} token1234"));
+        let status = daemon.status();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("token1234"), "{json}");
+        assert!(!json.contains("https://a.example.com/sub/"), "{json}");
+        assert!(!json.chars().any(char::is_control), "{json:?}");
+        let shown = &status.subscriptions[0];
+        assert!(
+            shown
+                .title
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<ссылка скрыта>")
+        );
+        assert!(
+            shown
+                .announce
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<ссылка скрыта>")
+        );
+        assert!(
+            shown
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<ссылка скрыта>")
+        );
     }
 
     #[test]

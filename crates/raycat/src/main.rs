@@ -51,10 +51,16 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(error) => {
-            let _ = writeln!(io::stderr(), "ошибка: {error:#}");
+            let _ = writeln!(io::stderr(), "ошибка: {}", error_text(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Текст ошибки верхнего уровня: ссылки подписки (в том числе внутри других
+/// ошибок) скрываются до замены управляющих символов.
+fn error_text(error: &anyhow::Error) -> String {
+    util::scrub(&format!("{error:#}"), &[])
 }
 
 /// Ошибки разбора аргументов выходят с кодом 2, как у clap. Частые виды печатаются по-русски,
@@ -220,5 +226,13 @@ mod tests {
         assert_eq!(route("doctor"), Some(Route::Doctor));
         assert_eq!(route("route"), Some(Route::Explain));
         assert_eq!(route("daemon"), Some(Route::Settings));
+    }
+
+    #[test]
+    fn top_level_errors_hide_links_and_controls() {
+        let error = anyhow::anyhow!("ошибка https://sub.example.com/SECRET1234 \n\u{1b}[31mхвост");
+        let text = error_text(&error);
+        assert_eq!(text, "ошибка <ссылка скрыта>   [31mхвост");
+        assert!(!text.contains("SECRET1234") && !text.contains('\x1b') && !text.contains('\n'));
     }
 }

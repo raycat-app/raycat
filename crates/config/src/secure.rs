@@ -3,7 +3,7 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -203,6 +203,112 @@ pub(crate) fn target_metadata(
         )));
     }
     Ok(meta)
+}
+
+/// Читает файл не больше `limit` байт. Для root действуют те же проверки, что у
+/// файла настроек: без символических ссылок в пути, каталоги не доступны на запись
+/// группе или остальным, файл 0600. Обычный пользователь читает как раньше.
+pub fn read_private(path: &Path, root: bool, limit: u64) -> Result<Vec<u8>, String> {
+    let fail = |error: io::Error| format!("не удалось прочитать {}: {error}", path.display());
+    let (file, metadata) = match open_checked(path, root) {
+        Ok(opened) => opened,
+        Err(OpenError::Io(error)) => return Err(fail(error)),
+        Err(OpenError::Insecure(message)) => {
+            return Err(format!(
+                "не удалось прочитать {}: {message}",
+                path.display()
+            ));
+        }
+    };
+    if root && let Some(message) = private_file_problem(path, metadata.permissions().mode()) {
+        return Err(format!(
+            "не удалось прочитать {}: {message}",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(fail)?;
+    if u64::try_from(bytes.len()).is_ok_and(|len| len > limit) {
+        return Err(format!("файл {} длиннее {limit} байт", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// Создаёт отсутствующие родительские каталоги для root-записи, не переходя по
+/// символическим ссылкам; существующие каталоги проверяются на права.
+pub(crate) fn create_parent_dirs_root(path: &Path) -> Result<(), OpenError> {
+    let base = if path.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    };
+    let mut dir = open_dir(base)?;
+    check_dir_mode(base, &dir.metadata().map_err(OpenError::Io)?)?;
+    let mut display = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    let components: Vec<Component<'_>> = path
+        .components()
+        .filter(|component| !matches!(component, Component::RootDir | Component::CurDir))
+        .collect();
+    let Some((_, parents)) = components.split_last() else {
+        return Ok(());
+    };
+    for component in parents {
+        match component {
+            Component::Normal(name) => {
+                display.push(name);
+                match is_symlink(&dir, name) {
+                    Ok(true) => return Err(OpenError::Insecure(symlink_message(&display))),
+                    Ok(false) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        match mkdir_at(&dir, name) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(error) => return Err(OpenError::Io(error)),
+                        }
+                    }
+                    Err(error) => return Err(OpenError::Io(error)),
+                }
+                let next = open_dir_at(&dir, name, &display)?;
+                check_dir_mode(&display, &next.metadata().map_err(OpenError::Io)?)?;
+                dir = next;
+            }
+            Component::ParentDir => {
+                display.push("..");
+                let next = open_dir_at(&dir, OsStr::new(".."), &display)?;
+                check_dir_mode(&display, &next.metadata().map_err(OpenError::Io)?)?;
+                dir = next;
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::Prefix(_) => {
+                return Err(OpenError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "путь с префиксом не поддерживается",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn mkdir_at(dir: &File, name: &OsStr) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "имя содержит NUL"))?;
+    let mode: libc::mode_t = 0o700;
+    // SAFETY: dir — живой дескриптор каталога, name — валидная NUL-терминированная строка;
+    // mode передаётся для mkdirat.
+    let result = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), mode) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn symlink_message(path: &Path) -> String {
@@ -489,6 +595,68 @@ mod tests {
         ));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(open_checked(&path, true).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_private_read_rejects_links_modes_and_oversize() {
+        let dir = scratch("read-private");
+        let path = dir.join("file");
+        fs::write(&path, "secret").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_private(&path, true, 100).unwrap(), b"secret");
+        assert!(
+            read_private(&path, true, 3)
+                .unwrap_err()
+                .contains("длиннее")
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private(&path, true, 100).unwrap_err().contains("0600"));
+        assert_eq!(read_private(&path, false, 100).unwrap(), b"secret");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link");
+        symlink(&path, &link).unwrap();
+        assert!(
+            read_private(&link, true, 100)
+                .unwrap_err()
+                .contains("ссылк")
+        );
+        assert_eq!(read_private(&link, false, 100).unwrap(), b"secret");
+
+        let dangling = dir.join("dangling");
+        symlink(dir.join("missing"), &dangling).unwrap();
+        assert!(
+            read_private(&dangling, true, 100)
+                .unwrap_err()
+                .contains("ссылк")
+        );
+        assert!(read_private(&dangling, false, 100).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_parent_dirs_are_created_privately_without_following_links() {
+        let dir = scratch("mkdir");
+        let nested = dir.join("a").join("b");
+        create_parent_dirs_root(&nested.join("file")).unwrap();
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(dir.join("a")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let linked = dir.join("linked");
+        symlink(dir.join("elsewhere"), &linked).unwrap();
+        assert!(matches!(
+            create_parent_dirs_root(&linked.join("sub").join("file")),
+            Err(OpenError::Insecure(_))
+        ));
+        assert!(!dir.join("elsewhere").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

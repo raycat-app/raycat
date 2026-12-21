@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
+use raycat_config::Config;
+use raycat_subscription::redact_in;
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3_600;
@@ -131,14 +133,33 @@ pub(crate) fn sanitize(text: &str) -> String {
         .collect()
 }
 
-/// Находит начало `http://` или `https://` без учёта регистра ASCII.
+/// Находит начало `http://` или `https://` без учёта регистра ASCII. Управляющие
+/// символы внутри схемы пропускаются: иначе `http\ns://…` обошёл бы маскировку.
 fn find_link_scheme(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    (0..bytes.len()).find(|&index| {
-        let rest = &bytes[index..];
-        rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"http://")
-            || rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://")
+    text.char_indices().find_map(|(index, _)| {
+        starts_scheme(&text[index..], "http://")
+            .then_some(index)
+            .or_else(|| starts_scheme(&text[index..], "https://").then_some(index))
     })
+}
+
+fn starts_scheme(rest: &str, scheme: &str) -> bool {
+    let mut chars = rest.chars();
+    for expected in scheme.chars() {
+        loop {
+            let Some(c) = chars.next() else {
+                return false;
+            };
+            if c.is_control() {
+                continue;
+            }
+            if !c.eq_ignore_ascii_case(&expected) {
+                return false;
+            }
+            break;
+        }
+    }
+    true
 }
 
 /// Заменяет любые `http(s)://…` целиком: ссылка подписки — пароль, её нельзя
@@ -146,7 +167,9 @@ fn find_link_scheme(text: &str) -> Option<usize> {
 ///
 /// Управляющие символы внутри ссылки не обрывают её: иначе после [`sanitize`]
 /// перевод строки стал бы пробелом и хвост ссылки утёк бы в вывод. Поэтому вызывать
-/// нужно до замены управляющих символов.
+/// нужно до замены управляющих символов. Закрывающая пунктуация (`'`, `)`, `]`, `}`)
+/// считается концом ссылки только перед пробелом или концом текста: внутри пути она
+/// часть секрета.
 pub(crate) fn mask_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -158,16 +181,43 @@ pub(crate) fn mask_links(text: &str) -> String {
         out.push_str(&rest[..start]);
         out.push_str("<ссылка скрыта>");
         let tail = &rest[start..];
-        let end = tail
-            .char_indices()
-            .find(|(_, c)| {
-                (c.is_whitespace() && !c.is_control())
-                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
-            })
-            .map_or(tail.len(), |(index, _)| index);
+        let end = link_end(tail);
         rest = &tail[end..];
     }
     out
+}
+
+fn link_end(text: &str) -> usize {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        if (c.is_whitespace() && !c.is_control()) || matches!(c, '"' | '<' | '>') {
+            return index;
+        }
+        if matches!(c, '\'' | ')' | ']' | '}') {
+            let next = chars.peek().map(|(_, next)| *next);
+            if next.is_none_or(|next| next.is_whitespace() || next.is_control()) {
+                return index;
+            }
+        }
+    }
+    text.len()
+}
+
+/// Ссылки настроенных подписок: их секретные части нельзя печатать нигде.
+pub(crate) fn config_urls(config: &Config) -> Vec<&str> {
+    config
+        .subscriptions
+        .iter()
+        .map(|subscription| subscription.url.expose())
+        .collect()
+}
+
+/// Общий текст провайдера для хранения, вывода и журнала: прячет ссылки целиком,
+/// вырезает известные части ссылок настроенных подписок и только затем заменяет
+/// управляющие символы. Так `http\ns://…`, URL в названии профиля и токен в
+/// объявлении не попадают в API, TUI и журнал.
+pub(crate) fn scrub(text: &str, urls: &[&str]) -> String {
+    sanitize(&redact_in(&mask_links(text), urls))
 }
 
 /// Не больше `max` символов; обрезанный текст заканчивается многоточием.
@@ -215,6 +265,47 @@ mod tests {
         assert_eq!(
             mask_links("текст HTTPS://a.example/SECRET\nдальше"),
             "текст <ссылка скрыта>"
+        );
+        assert_eq!(
+            mask_links("ошибка http\ns://host/SECRET хвост"),
+            "ошибка <ссылка скрыта> хвост"
+        );
+        assert_eq!(
+            mask_links("ошибка ht\ttps://host/SECRET хвост"),
+            "ошибка <ссылка скрыта> хвост"
+        );
+        assert_eq!(
+            mask_links("https://host/sub/(v2)/SECRETTOKEN конец"),
+            "<ссылка скрыта> конец"
+        );
+        assert_eq!(
+            mask_links("https://host/a'SECRET конец"),
+            "<ссылка скрыта> конец"
+        );
+        assert_eq!(
+            mask_links("(https://host/a) и https://host/b]"),
+            "(<ссылка скрыта>) и <ссылка скрыта>]"
+        );
+    }
+
+    #[test]
+    fn scrub_hides_links_configured_tokens_and_controls() {
+        let url = "https://sub.example.com/sub/SECRET1234";
+        assert_eq!(
+            scrub(
+                "Мой VPN https://sub.example.com/sub/SECRET1234 и токен SECRET1234\n\x1b[31m",
+                &[url]
+            ),
+            "Мой VPN <ссылка скрыта> и токен …1234  [31m"
+        );
+        assert_eq!(
+            scrub(&format!("название {url}\u{7}"), &[url]),
+            "название <ссылка скрыта>"
+        );
+        assert_eq!(scrub("обычный текст", &[url]), "обычный текст");
+        assert_eq!(
+            scrub("http\ns://sub.example.com/sub/SECRET1234", &[url]),
+            "<ссылка скрыта>"
         );
     }
 

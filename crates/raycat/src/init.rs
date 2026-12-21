@@ -2,12 +2,12 @@
 //! с правами 0600 и проверяет его той же загрузкой, что делает демон.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, IsTerminal as _, Read, Write};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ArgMatches;
 use raycat_config::{Config, Env, Error as ConfigError};
 use raycat_subscription::redact;
@@ -21,6 +21,7 @@ const TEMPLATE_URL: &str = "https://example.com/sub/REPLACE-WITH-YOUR-LINK";
 const SYSTEMD_DIR: &str = "/run/systemd/system";
 const SUBSCRIPTION_NAME: &str = "main";
 const MAX_LINK_FILE_BYTES: usize = 4096;
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const STDIN_LINK: &str = "-";
 const ARGV_WARNING: &str = "внимание: --subscription остаётся в /proc/<pid>/cmdline и в истории \
                             оболочки; передайте ссылку через stdin: raycat init --subscription-file -";
@@ -148,7 +149,10 @@ impl Flags {
         }
         let (source, text) = match (&self.subscription, &self.subscription_file) {
             (Some(url), _) => ("ссылка подписки".to_owned(), url.clone()),
-            (None, Some(path)) => (format!("файл {}", path.display()), read_link_file(path)?),
+            (None, Some(path)) => (
+                format!("файл {}", path.display()),
+                read_link_file(path, crate::paths::is_root())?,
+            ),
             (None, None) => return Ok(None),
         };
         let url = text.trim().to_owned();
@@ -200,7 +204,7 @@ fn combine_mode(mode: Option<&str>, lan: bool) -> Result<Option<ModeChoice>> {
     })
 }
 
-fn read_link_file(path: &Path) -> Result<String> {
+fn read_link_file(path: &Path, root: bool) -> Result<String> {
     if path == Path::new(STDIN_LINK) {
         let mut bytes = Vec::new();
         io::stdin()
@@ -214,16 +218,9 @@ fn read_link_file(path: &Path) -> Result<String> {
         return String::from_utf8(bytes).context("стандартный ввод не в UTF-8");
     }
     // Читаем не больше предела + 1 байт: файл может быть огромным или /dev/zero,
-    // и fs::read целиком съел бы память до проверки длины.
-    let file =
-        fs::File::open(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_LINK_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    if bytes.len() > MAX_LINK_FILE_BYTES {
-        bail!("файл {} длиннее 4 КиБ", path.display());
-    }
+    // и fs::read целиком съел бы память до проверки длины. Root не идёт по ссылкам.
+    let bytes = raycat_config::read_private(path, root, MAX_LINK_FILE_BYTES as u64)
+        .map_err(|message| anyhow!("{message}"))?;
     String::from_utf8(bytes).with_context(|| format!("файл {} не в UTF-8", path.display()))
 }
 
@@ -305,7 +302,14 @@ fn non_interactive_note(answers: &Answers, flags: &Flags) -> String {
 }
 
 fn check_overwrite(path: &Path, force: bool) -> Result<()> {
-    if path.exists() && !force {
+    let exists = match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| format!("не удалось проверить {}", path.display()));
+        }
+    };
+    if exists && !force {
         bail!(
             "Файл настроек уже есть: {}. Перезаписать: raycat init --force",
             path.display()
@@ -653,16 +657,24 @@ fn toml_string(value: &str) -> String {
 }
 
 /// Сохраняет файл и проверяет его загрузкой. Старый файл уходит в `.bak`; если новый не
-/// прошёл проверку, возвращается старый, а если его не было, новый удаляется.
+/// прошёл проверку, старый остаётся на месте, а если его не было, новый не создаётся.
+/// Для root чтение и запись идут без перехода по символическим ссылкам.
 fn save(path: &Path, text: &str, env: &Env) -> Result<Option<PathBuf>> {
-    let previous = match fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => bail!("не удалось прочитать {}: {error}", path.display()),
-    };
-    if let Some(dir) = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+    save_with_root(path, text, env, paths::is_root())
+}
+
+fn save_with_root(path: &Path, text: &str, env: &Env, root: bool) -> Result<Option<PathBuf>> {
+    let previous = read_existing(path, root)?;
+    if let Err(error) = Config::from_toml_str_with_root(text, env, root) {
+        if previous.is_some() {
+            bail!("новые настройки не прошли проверку, прежний файл возвращён: {error}");
+        }
+        bail!("новые настройки не прошли проверку, файл не создан: {error}");
+    }
+    if !root
+        && let Some(dir) = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty() && !dir.exists())
     {
         DirBuilder::new()
             .recursive(true)
@@ -672,55 +684,43 @@ fn save(path: &Path, text: &str, env: &Env) -> Result<Option<PathBuf>> {
     }
     let backup = if let Some(bytes) = &previous {
         let backup = backup_path(path);
-        write_private(&backup, bytes)?;
+        raycat_config::write_private(&backup, bytes, root).map_err(|error| {
+            anyhow!(
+                "не удалось сохранить прежний файл {}: {error}",
+                backup.display()
+            )
+        })?;
         Some(backup)
     } else {
         None
     };
-    write_private(path, text.as_bytes())?;
-    if let Err(error) = Config::load(Some(path), env, paths::is_root()) {
-        if let Some(backup) = &backup {
-            fs::rename(backup, path)
-                .with_context(|| format!("не удалось вернуть прежний файл {}", path.display()))?;
-            bail!("новые настройки не прошли проверку, прежний файл возвращён: {error}");
-        }
-        fs::remove_file(path)?;
-        bail!("новые настройки не прошли проверку, файл не создан: {error}");
-    }
+    raycat_config::write_private(path, text.as_bytes(), root)
+        .map_err(|error| anyhow!("не удалось записать {}: {error}", path.display()))?;
     Ok(backup)
+}
+
+fn read_existing(path: &Path, root: bool) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => bail!("не удалось прочитать {}: {error}", path.display()),
+    }
+    if root {
+        let bytes = raycat_config::read_private(path, true, MAX_CONFIG_BYTES)
+            .map_err(|message| anyhow!("{message}"))?;
+        return Ok(Some(bytes));
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => bail!("не удалось прочитать {}: {error}", path.display()),
+    }
 }
 
 fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".bak");
     PathBuf::from(name)
-}
-
-/// Пишет во временный файл рядом с целевым (права 0600) и переименовывает его: читатель
-/// видит либо старое содержимое, либо новое.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let name = path
-        .file_name()
-        .context("у файла настроек нет имени")?
-        .to_string_lossy();
-    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&temp);
-    let result = write_then_rename(&temp, path, bytes);
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result.with_context(|| format!("не удалось записать {}", path.display()))
-}
-
-fn write_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(temp, path)
 }
 
 #[cfg(test)]
@@ -1096,14 +1096,51 @@ mod tests {
     }
 
     #[test]
+    fn a_dangling_symlink_counts_as_existing_for_the_force_check() {
+        let temp = TempDir::new("init-dangling-check");
+        let link = temp.path().join("config.toml");
+        std::os::unix::fs::symlink(temp.path().join("missing.toml"), &link).unwrap();
+        let error = check_overwrite(&link, false).unwrap_err().to_string();
+        assert!(error.contains("уже есть"), "{error}");
+        assert!(check_overwrite(&link, true).is_ok());
+    }
+
+    #[test]
     fn the_link_file_is_bounded() {
         let temp = TempDir::new("init-link");
         let path = temp.path().join("link");
         fs::write(&path, format!(" {URL}\n")).unwrap();
-        assert_eq!(read_link_file(&path).unwrap().trim(), URL);
+        assert_eq!(read_link_file(&path, false).unwrap().trim(), URL);
 
         fs::write(&path, "x".repeat(MAX_LINK_FILE_BYTES + 1)).unwrap();
-        assert!(read_link_file(&path).is_err());
+        assert!(read_link_file(&path, false).is_err());
+    }
+
+    #[test]
+    fn root_link_file_rejects_symlinks_and_unsafe_modes() {
+        let temp = TempDir::new("init-link-root");
+        let dir = temp.path().join("etc");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.join("link");
+        fs::write(&target, URL).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_link_file(&target, true).unwrap(), URL);
+
+        let link = dir.join("link-symlink");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = read_link_file(&link, true).unwrap_err().to_string();
+        assert!(error.contains("ссылк"), "{error}");
+        assert_eq!(read_link_file(&link, false).unwrap(), URL);
+
+        let dangling = dir.join("link-dangling");
+        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+        let error = read_link_file(&dangling, true).unwrap_err().to_string();
+        assert!(error.contains("ссылк"), "{error}");
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = read_link_file(&target, true).unwrap_err().to_string();
+        assert!(error.contains("0600"), "{error}");
     }
 
     #[test]
@@ -1177,6 +1214,110 @@ mod tests {
         let error = check_overwrite(&path, false).unwrap_err().to_string();
         assert!(error.contains("raycat init --force"), "{error}");
         assert!(check_overwrite(&path, true).is_ok());
+    }
+
+    #[test]
+    fn root_init_refuses_symlinked_config_backup_and_dangling_links() {
+        let temp = TempDir::new("init-root-links");
+        let dir = temp.path().join("etc");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let text = render(&answers(
+            AppChoice::Happ,
+            PlatformChoice::Windows,
+            ModeChoice::Proxy,
+        ));
+
+        let real = dir.join("real.toml");
+        fs::write(&real, "old\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = save_with_root(&link, &text, &Env::new(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ссылк"), "{error}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old\n");
+
+        let dangling = dir.join("dangling.toml");
+        let missing = dir.join("missing.toml");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        let error = save_with_root(&dangling, &text, &Env::new(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ссылк"), "{error}");
+        assert!(!missing.exists());
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let config = dir.join("config2.toml");
+        fs::write(&config, "old\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, "victim\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let backup = dir.join("config2.toml.bak");
+        std::os::unix::fs::symlink(&victim, &backup).unwrap();
+        let error = save_with_root(&config, &text, &Env::new(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ссылк"), "{error}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim\n");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn root_init_refuses_a_symlinked_subscription_file() {
+        let temp = TempDir::new("init-root-link-flag");
+        let dir = temp.path().join("etc");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.join("link");
+        fs::write(&target, URL).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link-symlink");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = read_link_file(&link, true).unwrap_err().to_string();
+        assert!(error.contains("ссылк"), "{error}");
+        assert_eq!(read_link_file(&link, false).unwrap(), URL);
+    }
+
+    #[test]
+    fn root_init_creates_private_config_and_backup() {
+        let temp = TempDir::new("init-root-write");
+        let dir = temp.path().join("etc");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("config.toml");
+        let text = render(&answers(
+            AppChoice::Happ,
+            PlatformChoice::Windows,
+            ModeChoice::Proxy,
+        ));
+        assert_eq!(
+            save_with_root(&path, &text, &Env::new(), true).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(mode_of(&path), 0o600);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let other = render(&answers(
+            AppChoice::Incy,
+            PlatformChoice::Desktop,
+            ModeChoice::Gateway,
+        ));
+        let backup = save_with_root(&path, &other, &Env::new(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), text);
+        assert_eq!(mode_of(&backup), 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), other);
+        assert_eq!(mode_of(&path), 0o600);
     }
 
     #[test]

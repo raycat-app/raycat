@@ -24,7 +24,7 @@ use raycat_proto::{
     Event, Mode as ApiMode, Status, Tunnel, UpdateResult, Updates, XrayState, XrayStatus,
 };
 use raycat_select::{PinTarget, Selector, SpeedSample};
-use raycat_subscription::{Routing, Usage, redact_in};
+use raycat_subscription::{Routing, Usage};
 use raycat_xray::{Node, SpeedtestInbound};
 use raycat_xray_api::XrayApi;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -44,7 +44,7 @@ use crate::speedtest;
 use crate::store::{Store, StoredPin};
 use crate::tuning;
 use crate::updater::{self, Outcome, Refresh, Source};
-use crate::util::{format_duration, local_zone, moment, now_unix};
+use crate::util::{config_urls, format_duration, local_zone, moment, now_unix, scrub};
 use crate::xray::{Exit, Process};
 
 const XRAY_CONFIG: &str = "xray.json";
@@ -553,7 +553,7 @@ impl Daemon {
         let pin = stored_pin(&store, &config);
         let mut selector = Selector::new(selection::settings(&config, pin), Vec::new());
         selector.set_speeds(stored_speeds(&store));
-        let resumed_at = now_unix();
+        let (resumed_at, urls) = (now_unix(), config_urls(&config));
         let subs = config
             .subscriptions
             .iter()
@@ -580,7 +580,9 @@ impl Daemon {
                         .as_ref()
                         .map(|resume| resume.next_update)
                         .filter(|&at| at > 0),
-                    last_error: resume.and_then(|resume| resume.last_error),
+                    last_error: resume
+                        .and_then(|resume| resume.last_error)
+                        .map(|text| scrub(&text, &urls)),
                     stub: None,
                     provider_interval: None,
                     interval_epoch: 0,
@@ -650,6 +652,7 @@ impl Daemon {
     /// всех подписок, чтобы запустить xray один раз, а не по разу на каждую.
     fn load_caches(&mut self) {
         let store = self.store.clone();
+        let urls = config_urls(&self.config);
         for sub in &mut self.subs {
             let name = sub.source.config().name.clone();
             if let Some(cached) = sub.source.cached(&store) {
@@ -659,7 +662,11 @@ impl Daemon {
                     cached.nodes.len()
                 );
                 sub.nodes = cached.nodes;
-                sub.title = cached.info.title;
+                sub.title = cached
+                    .info
+                    .title
+                    .as_deref()
+                    .map(|title| scrub(title, &urls));
                 sub.usage = cached.info.usage;
                 sub.provider_interval = cached.info.update_interval;
                 sub.routing = cached.info.routing;
@@ -704,7 +711,11 @@ impl Daemon {
         ) {
             Ok(plan) => plan,
             Err(error) => {
-                let text = format!("конфиг xray не собран: {error:#}");
+                let urls = config_urls(&self.config);
+                let text = format!(
+                    "конфиг xray не собран: {}",
+                    scrub(&format!("{error:#}"), &urls)
+                );
                 log::write(self.plan_problem.level(&text), format_args!("{text}"));
                 // Пока рабочего конфига ещё не было, применять нечего: перечитывание
                 // остальных ключей не должно падать из-за пустых подписок. Если же
@@ -717,6 +728,8 @@ impl Daemon {
         };
         self.plan_problem.clear();
         if let Some(text) = provider_news(&mut self.provider_digest, plan.provider.as_ref()) {
+            let urls = config_urls(&self.config);
+            let text = scrub(&text, &urls);
             if plan
                 .provider
                 .as_ref()
@@ -1132,7 +1145,8 @@ impl Daemon {
         let Some(next_in) = self.schedule_after_refresh(index, &name, &refresh) else {
             return;
         };
-        let result = update_result(&name, &refresh.outcome);
+        let urls = config_urls(&self.config);
+        let result = update_result(&name, &refresh.outcome, &urls);
         self.shared.emit(if result.ok {
             Event::SubscriptionUpdated {
                 subscription: name.clone(),
@@ -1155,26 +1169,34 @@ impl Daemon {
                 sub.last_error = None;
                 sub.stub = None;
                 sub.updated_at = Some(now_unix());
-                sub.title.clone_from(&analysis.info.title);
+                sub.title = analysis
+                    .info
+                    .title
+                    .as_deref()
+                    .map(|title| scrub(title, &urls));
                 sub.usage.clone_from(&analysis.info.usage);
                 sub.provider_interval = analysis.info.update_interval;
                 sub.routing.clone_from(&analysis.info.routing);
-                let url = sub.source.config().url.expose();
-                let summary = redact_in(
-                    &updater::summary(&analysis.info, analysis.nodes.len(), local_zone()),
-                    &[url],
+                let summary = scrub(
+                    &updater::summary(&analysis.info, analysis.nodes.len(), local_zone(), &urls),
+                    &urls,
                 );
                 if sub.problem.clear() {
-                    info!("{}", report::recovered(&name, &summary, next_in));
+                    info!("{}", report::recovered(&name, &summary, next_in, &urls));
                 } else {
-                    info!("{}", report::updated(&name, &summary, next_in));
+                    info!("{}", report::updated(&name, &summary, next_in, &urls));
                 }
-                for (level, text) in report::new_warnings(&name, &sub.warned, &analysis.warnings) {
+                let warnings: Vec<String> = analysis
+                    .warnings
+                    .iter()
+                    .map(|warning| scrub(warning, &urls))
+                    .collect();
+                for (level, text) in report::new_warnings(&name, &sub.warned, &warnings, &urls) {
                     log::write(level, format_args!("{text}"));
                 }
-                sub.warned.clone_from(&analysis.warnings);
+                sub.warned = warnings;
                 if let Some(announce) = analysis.info.announce.as_deref() {
-                    let announce = redact_in(announce, &[url]);
+                    let announce = scrub(announce, &urls);
                     if sub.announce.as_deref() != Some(announce.as_str()) {
                         info!("подписка «{name}»: объявление провайдера: {announce}");
                         sub.announce = Some(announce);
@@ -1188,19 +1210,21 @@ impl Daemon {
             Outcome::Rejected(reason) => {
                 sub.failures = 0;
                 match answer {
-                    Some(answer) => apply_stub(sub, &answer),
+                    Some(answer) => apply_stub(sub, &answer, &urls),
                     None => sub.stub = None,
                 }
+                let reason = scrub(&reason, &urls);
                 let level = sub.problem.level(&reason);
-                let line = report::rejected(&name, &reason, next_in);
+                let line = report::rejected(&name, &reason, next_in, &urls);
                 sub.last_error = Some(reason);
                 log::write(level, format_args!("{line}"));
             }
             Outcome::Failed(message) => {
                 sub.failures = sub.failures.saturating_add(1);
                 sub.stub = None;
+                let message = scrub(&message, &urls);
                 let level = sub.problem.level(&message);
-                let line = report::failed(&name, &message, next_in);
+                let line = report::failed(&name, &message, next_in, &urls);
                 sub.last_error = Some(message);
                 log::write(level, format_args!("{line}"));
             }
@@ -1212,7 +1236,7 @@ impl Daemon {
     }
 }
 
-fn update_result(name: &str, outcome: &Outcome) -> UpdateResult {
+fn update_result(name: &str, outcome: &Outcome, urls: &[&str]) -> UpdateResult {
     match outcome {
         Outcome::Applied(analysis) => UpdateResult {
             subscription: name.to_owned(),
@@ -1223,7 +1247,7 @@ fn update_result(name: &str, outcome: &Outcome) -> UpdateResult {
         Outcome::Rejected(message) | Outcome::Failed(message) => UpdateResult {
             subscription: name.to_owned(),
             ok: false,
-            message: message.clone(),
+            message: scrub(message, urls),
             nodes: None,
         },
     }
@@ -1231,12 +1255,11 @@ fn update_result(name: &str, outcome: &Outcome) -> UpdateResult {
 
 /// Заглушка приносит сведения провайдера (срок, трафик, объявление), но не узлы:
 /// узлы последнего рабочего ответа остаются.
-fn apply_stub(sub: &mut Sub, answer: &updater::Stub) {
-    let url = sub.source.config().url.expose();
-    sub.title.clone_from(&answer.info.title);
+fn apply_stub(sub: &mut Sub, answer: &updater::Stub, urls: &[&str]) {
+    sub.title = answer.info.title.as_deref().map(|title| scrub(title, urls));
     sub.usage.clone_from(&answer.info.usage);
     if let Some(announce) = answer.info.announce.as_deref() {
-        sub.announce = Some(redact_in(announce, &[url]));
+        sub.announce = Some(scrub(announce, urls));
     }
     if answer.info.update_interval.is_some() {
         sub.provider_interval = answer.info.update_interval;
@@ -1677,6 +1700,138 @@ mod tests {
         let sub = &daemon.status().subscriptions[0];
         assert_eq!(sub.last_error.as_deref(), Some("нет связи"));
         assert_eq!(sub.nodes, 1);
+    }
+
+    #[test]
+    fn provider_text_is_scrubbed_when_stored_and_returned() {
+        let temp = TempDir::new("provider-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        let url = "https://a.example.com/sub/token1234";
+        let mut analysis = analyze(200, &[], ONE.as_bytes());
+        analysis.info.title = Some(format!("VPN {url} token1234\u{1b}[31m"));
+        analysis.info.announce = Some(format!("акция token1234 {url}\u{7}"));
+        analysis.warnings = vec![format!("узел «token1234»: {url}")];
+        let refresh = Refresh {
+            outcome: Outcome::Applied(Box::new(analysis)),
+            next_in: Duration::from_secs(60),
+            stub: None,
+        };
+        daemon.finished("a", refresh);
+
+        let sub = &daemon.subs[0];
+        let title = sub.title.as_deref().unwrap_or_default();
+        let announce = sub.announce.as_deref().unwrap_or_default();
+        assert!(
+            !title.contains("token1234") && !title.contains(url),
+            "{title}"
+        );
+        assert!(
+            title.contains("<ссылка скрыта>") && title.contains("…1234"),
+            "{title}"
+        );
+        assert!(!title.chars().any(char::is_control), "{title:?}");
+        assert!(
+            !announce.contains("token1234") && !announce.contains(url),
+            "{announce}"
+        );
+        assert!(!announce.chars().any(char::is_control), "{announce:?}");
+        assert_eq!(sub.warned.len(), 1);
+        assert!(
+            !sub.warned[0].contains("token1234") && !sub.warned[0].contains(url),
+            "{}",
+            sub.warned[0]
+        );
+
+        let status = daemon.status();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("token1234"), "{json}");
+        assert!(!json.contains("https://a.example.com/sub/"), "{json}");
+        let shown = &status.subscriptions[0];
+        assert!(
+            !shown
+                .title
+                .as_deref()
+                .unwrap_or_default()
+                .contains("token1234"),
+            "{shown:?}"
+        );
+        assert!(
+            !shown
+                .announce
+                .as_deref()
+                .unwrap_or_default()
+                .contains("token1234"),
+            "{shown:?}"
+        );
+
+        let failed = Refresh {
+            outcome: Outcome::Failed(format!("сбой {url} token1234\n\u{1b}[31m")),
+            next_in: Duration::from_secs(30),
+            stub: None,
+        };
+        daemon.finished("a", failed);
+        let sub = &daemon.subs[0];
+        let error = sub.last_error.as_deref().unwrap_or_default();
+        assert!(
+            !error.contains("token1234") && !error.contains(url),
+            "{error}"
+        );
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+        let status = daemon.status();
+        let status_error = status.subscriptions[0]
+            .last_error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            !status_error.contains("token1234") && !status_error.contains(url),
+            "{status_error}"
+        );
+    }
+
+    #[test]
+    fn a_provider_stub_scrubs_title_and_announce() {
+        let temp = TempDir::new("stub-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        let url = "https://a.example.com/sub/token1234";
+        let info = raycat_subscription::ProviderInfo {
+            title: Some(format!("VPN {url} token1234")),
+            announce: Some(format!("акция token1234 {url}\u{1b}[31m")),
+            ..Default::default()
+        };
+        daemon.finished("a", stub(info, false));
+        let sub = &daemon.subs[0];
+        let title = sub.title.as_deref().unwrap_or_default();
+        let announce = sub.announce.as_deref().unwrap_or_default();
+        assert!(
+            !title.contains("token1234") && !title.contains(url),
+            "{title}"
+        );
+        assert!(
+            !announce.contains("token1234") && !announce.contains(url),
+            "{announce}"
+        );
+        assert!(!announce.chars().any(char::is_control), "{announce:?}");
+    }
+
+    #[test]
+    fn provider_node_names_are_scrubbed_in_status_and_nodes() {
+        let temp = TempDir::new("node-name-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        let links =
+            "ss://aes-128-gcm:secret@203.0.113.5:8388#https://panel.example.com/SECRET1234\n";
+        daemon.finished("a", applied(links));
+        choice(&mut daemon);
+        let status = daemon.status();
+        let node = status.node.unwrap();
+        assert!(!node.name.contains("SECRET1234"), "{}", node.name);
+        assert!(!node.id.contains("SECRET1234"), "{}", node.id);
+        assert!(node.name.contains("<ссылка скрыта>"), "{}", node.name);
+        let view = daemon.nodes_view();
+        let shown = view.nodes.iter().find(|node| !node.excluded).unwrap();
+        assert!(!shown.name.contains("SECRET1234"), "{}", shown.name);
+        assert!(!shown.id.contains("SECRET1234"), "{}", shown.id);
     }
 
     #[test]

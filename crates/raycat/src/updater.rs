@@ -10,14 +10,14 @@ use jiff::tz::TimeZone;
 use raycat_config::{Config, Platform as ConfigPlatform, Subscription};
 use raycat_emulation::{Arch, Device, Emulation, Platform, machine_id_from_seed};
 use raycat_http::{Client, Request, Response, Scheme, Url, redact};
-use raycat_subscription::{Analysis, Problem, ProviderInfo, Routing, analyze, redact_in};
+use raycat_subscription::{Analysis, Problem, ProviderInfo, Routing, analyze};
 use raycat_xray::Node;
 
 use crate::log::{self, Latch, Level, hide, info, warn};
 use crate::plan;
 use crate::schedule::{after_retry_header, interval, is_outage, rejected_delay, retry_delay};
 use crate::store::{Store, SubState};
-use crate::util::{fnv1a, format_bytes, format_date, now_unix};
+use crate::util::{fnv1a, format_bytes, format_date, now_unix, scrub};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -116,6 +116,9 @@ fn fingerprint(subscription: &Subscription) -> String {
 /// Одна подписка из настроек вместе с её эмулируемым устройством и клиентом.
 pub(crate) struct Source {
     config: Subscription,
+    /// Ссылки всех настроенных подписок: их секретные части вычищаются из текстов
+    /// провайдера и ошибок до записи в журнал и API.
+    urls: Vec<String>,
     emulation: Emulation,
     client: Client,
     fingerprint: String,
@@ -145,8 +148,14 @@ impl Source {
         })?;
         hide(subscription.url.expose(), &subscription.masked_url());
         let fingerprint = fingerprint(subscription);
+        let urls = config
+            .subscriptions
+            .iter()
+            .map(|subscription| subscription.url.expose().to_owned())
+            .collect();
         Ok(Self {
             config: subscription.clone(),
+            urls,
             emulation,
             client: Client {
                 max_body: MAX_BODY,
@@ -174,6 +183,11 @@ impl Source {
 
     pub(crate) fn origin(&self) -> Origin {
         self.origin
+    }
+
+    /// Ссылки настроенных подписок как строки для [`scrub`].
+    pub(crate) fn urls(&self) -> Vec<&str> {
+        self.urls.iter().map(String::as_str).collect()
     }
 
     pub(crate) fn headers(&self, url: &Url) -> Vec<(String, String)> {
@@ -575,14 +589,22 @@ pub(crate) fn fetch_candidates(
             }
             return attempt;
         }
+        let urls: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.url.to_string())
+            .collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         let reason = match &attempt {
             Ok(fetched) => format!("HTTP {}", fetched.response.status),
-            Err(error) => format!("{error:#}"),
+            Err(error) => scrub(&format!("{error:#}"), &urls),
         };
         if index + 1 < candidates.len() {
-            let text = format!(
-                "адрес {} не подошёл ({reason}), пробую следующий",
-                redact(&requested.url)
+            let text = scrub(
+                &format!(
+                    "адрес {} не подошёл ({reason}), пробую следующий",
+                    redact(&requested.url)
+                ),
+                &urls,
             );
             let level = if index == 0 {
                 first_failed.level(&text)
@@ -695,6 +717,7 @@ fn refresh_until(
 ) -> Refresh {
     let (mut state, cached) = source.load(store);
     let candidates = source.candidates(&state, now);
+    let urls = source.urls();
     let mut send = |url: &Url, provider: bool| source.send_hop(url, provider, deadline);
     let fetched = {
         let mut latch = source
@@ -705,10 +728,11 @@ fn refresh_until(
     };
     let (outcome, next_in, stub) = match fetched {
         Err(error) => {
+            let message = scrub(&format!("{error:#}"), &urls);
             let (outcome, next_in) = reject(
                 &mut state,
                 Outcome::Failed,
-                format!("{error:#}"),
+                message,
                 retry_delay(failures.saturating_add(1), cached.is_some()),
             );
             (outcome, next_in, None)
@@ -771,7 +795,7 @@ fn process(
     let response = &fetched.response;
     let analysis = analyze(response.status, &response.headers, &response.body);
     if let Some(problem) = &analysis.problem {
-        let message = redact_in(problem.message(), &[source.config.url.expose()]);
+        let message = scrub(problem.message(), &source.urls());
         let retry_after = response.header("retry-after");
         if matches!(problem, Problem::Http(_)) && is_outage(response.status) {
             let backoff = retry_delay(failures.saturating_add(1), cached.is_some());
@@ -858,10 +882,10 @@ fn remember_addresses(
 }
 
 /// Строка для лога: название, число узлов, трафик и срок.
-pub(crate) fn summary(info: &ProviderInfo, nodes: usize, zone: &TimeZone) -> String {
+pub(crate) fn summary(info: &ProviderInfo, nodes: usize, zone: &TimeZone, urls: &[&str]) -> String {
     let mut parts = Vec::new();
     if let Some(title) = &info.title {
-        parts.push(title.clone());
+        parts.push(scrub(title, urls));
     }
     parts.push(format!("узлов: {nodes}"));
     if let Some(usage) = &info.usage {
@@ -1647,7 +1671,7 @@ mod tests {
     #[test]
     fn summary_lists_title_nodes_traffic_and_expiry() {
         let mut info = ProviderInfo::default();
-        assert_eq!(summary(&info, 3, &TimeZone::UTC), "узлов: 3");
+        assert_eq!(summary(&info, 3, &TimeZone::UTC, &[]), "узлов: 3");
         info.title = Some("Тест".to_owned());
         info.usage = Some(raycat_subscription::Usage {
             upload: 1,
@@ -1656,7 +1680,7 @@ mod tests {
             expire: 0,
         });
         assert_eq!(
-            summary(&info, 2, &TimeZone::UTC),
+            summary(&info, 2, &TimeZone::UTC, &[]),
             "Тест, узлов: 2, трафик: 3 Б из 100 Б, срок не ограничен"
         );
         if let Some(usage) = &mut info.usage {
@@ -1664,9 +1688,18 @@ mod tests {
             usage.expire = 1_790_596_800;
         }
         assert_eq!(
-            summary(&info, 2, &TimeZone::UTC),
+            summary(&info, 2, &TimeZone::UTC, &[]),
             "Тест, узлов: 2, трафик: 3 Б (без лимита), срок до 28.09.2026"
         );
+        info.title = Some("Панель https://a.example.com/sub/token1234 и token1234".to_owned());
+        let line = summary(
+            &info,
+            2,
+            &TimeZone::UTC,
+            &["https://a.example.com/sub/token1234"],
+        );
+        assert!(!line.contains("token1234"), "{line}");
+        assert!(!line.contains("https://"), "{line}");
     }
 
     #[test]

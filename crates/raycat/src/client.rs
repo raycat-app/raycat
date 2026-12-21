@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
-use crate::util::sanitize;
+use crate::util::scrub;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Демон ждёт команду до 150 с, а применение настроек может ждать guard и netfilter:
@@ -342,7 +342,7 @@ fn api_error(status: u16, data: &[u8]) -> ClientError {
         |_| format!("raycat ответил кодом {status}"),
         |body| body.error,
     );
-    ClientError::Api(sanitize(&message))
+    ClientError::Api(scrub(&message, &[]))
 }
 
 struct Response {
@@ -809,6 +809,23 @@ mod tests {
         let fake = fake(|_| reply("400 Bad Request", "{\"error\":\"a\\u001b[31mb\"}"));
         let error = fake.client().status().await.unwrap_err();
         assert_eq!(error.to_string(), "a [31mb");
+    }
+
+    #[tokio::test]
+    async fn links_in_daemon_errors_are_masked_before_sanitizing() {
+        let fake = fake(|_| {
+            reply(
+                "400 Bad Request",
+                "{\"error\":\"сбой https://sub.example.com/SECRET1234\\u001b[31m\"}",
+            )
+        });
+        let error = fake.client().status().await.unwrap_err();
+        let text = error.to_string();
+        assert_eq!(text, "сбой <ссылка скрыта>");
+        assert!(
+            !text.contains("SECRET1234") && !text.contains('\x1b'),
+            "{text}"
+        );
     }
 
     #[tokio::test]

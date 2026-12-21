@@ -68,6 +68,8 @@ impl fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 /// Имя подписки, как его видит raycat: явное `name`, иначе по порядку main, backup, 3…
 fn subscription_name(index: usize, table: &Table) -> String {
     match table.get("name").and_then(Item::as_str) {
@@ -755,18 +757,18 @@ pub fn write(path: &Path, text: &str) -> Result<(), Error> {
 
 fn write_with_root(path: &Path, text: &str, root: bool) -> Result<(), Error> {
     if root {
-        write_root(path, text)
+        write_root(path, text.as_bytes())
     } else {
-        write_user(path, text)
+        write_user(path, text.as_bytes())
     }
 }
 
-fn write_user(path: &Path, text: &str) -> Result<(), Error> {
+fn write_user(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let (target, meta) = writable_target(path)?;
     // Остаток временного файла старой версии с фиксированным именем не блокирует запись.
     let _ = fs::remove_file(target.with_extension("raycat-tmp"));
     let (tmp, file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
-    let result = replace(&target, &tmp, file, text, &meta);
+    let result = replace(&target, &tmp, file, bytes, &meta);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -779,16 +781,94 @@ fn effective_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-fn write_root(path: &Path, text: &str) -> Result<(), Error> {
+fn write_root(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let target = root_target(path)?;
-    let parent = target.parent;
+    write_safe_parent(&target.parent, &target.meta, bytes)
+}
+
+/// Атомарно пишет приватный файл (0600) по пути, создавая его при отсутствии и
+/// заменяя существующий. Для root действует та же политика, что у [`write`]: путь и
+/// каталог открываются через `openat`/`O_NOFOLLOW`, временный файл создаётся и
+/// переименовывается относительно дескриптора проверенного каталога, файл и каталог
+/// синхронизируются; символические ссылки и небезопасные каталоги отклоняются.
+/// Обычный пользователь пишет файл обычным образом (через временный файл и `rename`).
+pub fn write_private(path: &Path, bytes: &[u8], root: bool) -> Result<(), Error> {
+    if root {
+        write_private_root(path, bytes)
+    } else {
+        write_private_user(path, bytes)
+    }
+}
+
+fn write_private_user(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let (tmp, mut file) = create_tmp(path).map_err(|error| classify(path, &error))?;
+    let fail = |error: io::Error| classify(path, &error);
+    let result = (|| {
+        file.write_all(bytes).map_err(fail)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(fail)?;
+        file.sync_all().map_err(fail)?;
+        rename_atomic(&tmp, path).map_err(fail)?;
+        drop(file);
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(fail)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_private_root(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    secure::create_parent_dirs_root(path).map_err(|error| map_open_error(path, error))?;
+    let parent = secure::open_parent_root(path).map_err(|error| map_open_error(path, error))?;
+    let meta = match secure::target_metadata(&parent.dir, &parent.name, &parent.display) {
+        Ok(meta) => Some(meta),
+        Err(OpenError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(map_open_error(&parent.display, error)),
+    };
+    if let Some(meta) = &meta {
+        if meta.permissions().readonly() {
+            return Err(Error::ReadOnly(parent.display.display().to_string()));
+        }
+        let dir_meta = parent
+            .dir
+            .metadata()
+            .map_err(|error| Error::Io(format!("{}: {error}", parent.display.display())))?;
+        if single_file_mount(meta.dev(), dir_meta.dev()) {
+            return Err(Error::SingleFileMount);
+        }
+    }
     let legacy = Path::new(&parent.name)
         .with_extension("raycat-tmp")
         .into_os_string();
     let _ = secure::unlink_at(&parent.dir, &legacy);
     let (tmp, file) = create_tmp_at(&parent.dir, &parent.name)
         .map_err(|error| classify(&parent.display, &error))?;
-    let result = replace_root(&parent, &tmp, file, text, &target.meta);
+    let result = match meta {
+        Some(meta) => replace_root(&parent, &tmp, file, bytes, &meta),
+        None => replace_root_new(&parent, &tmp, file, bytes),
+    };
+    if result.is_err() {
+        let _ = secure::unlink_at(&parent.dir, &tmp);
+    }
+    result
+}
+
+fn write_safe_parent(
+    parent: &secure::RootParent,
+    meta: &fs::Metadata,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let legacy = Path::new(&parent.name)
+        .with_extension("raycat-tmp")
+        .into_os_string();
+    let _ = secure::unlink_at(&parent.dir, &legacy);
+    let (tmp, file) = create_tmp_at(&parent.dir, &parent.name)
+        .map_err(|error| classify(&parent.display, &error))?;
+    let result = replace_root(parent, &tmp, file, bytes, meta);
     if result.is_err() {
         let _ = secure::unlink_at(&parent.dir, &tmp);
     }
@@ -954,12 +1034,12 @@ fn create_tmp_at(dir: &fs::File, target: &OsStr) -> io::Result<(OsString, fs::Fi
 
 fn fill_temp(
     file: &mut fs::File,
-    text: &str,
+    bytes: &[u8],
     meta: &fs::Metadata,
     target: &Path,
 ) -> Result<(), Error> {
     let fail = |error: io::Error| classify(target, &error);
-    file.write_all(text.as_bytes()).map_err(fail)?;
+    file.write_all(bytes).map_err(fail)?;
     // Владелец и права меняются на открытом fd, а не по пути: между fchown/fchmod и
     // rename путь tmp подменить нельзя, пока мы держим этот inode.
     keep_owner(file, meta)
@@ -976,10 +1056,10 @@ fn replace(
     target: &Path,
     tmp: &Path,
     mut file: fs::File,
-    text: &str,
+    bytes: &[u8],
     meta: &fs::Metadata,
 ) -> Result<(), Error> {
-    fill_temp(&mut file, text, meta, target)?;
+    fill_temp(&mut file, bytes, meta, target)?;
     let fail = |error: io::Error| classify(target, &error);
     rename_atomic(tmp, target).map_err(fail)?;
     drop(file);
@@ -993,11 +1073,27 @@ fn replace_root(
     parent: &secure::RootParent,
     tmp: &OsStr,
     mut file: fs::File,
-    text: &str,
+    bytes: &[u8],
     meta: &fs::Metadata,
 ) -> Result<(), Error> {
-    fill_temp(&mut file, text, meta, &parent.display)?;
+    fill_temp(&mut file, bytes, meta, &parent.display)?;
     let fail = |error: io::Error| classify(&parent.display, &error);
+    rename_at(&parent.dir, tmp, &parent.name).map_err(fail)?;
+    drop(file);
+    parent.dir.sync_all().map_err(fail)
+}
+
+fn replace_root_new(
+    parent: &secure::RootParent,
+    tmp: &OsStr,
+    mut file: fs::File,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let fail = |error: io::Error| classify(&parent.display, &error);
+    file.write_all(bytes).map_err(fail)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(fail)?;
+    file.sync_all().map_err(fail)?;
     rename_at(&parent.dir, tmp, &parent.name).map_err(fail)?;
     drop(file);
     parent.dir.sync_all().map_err(fail)
@@ -1341,6 +1437,65 @@ mod tests {
         fs::set_permissions(&in_open, fs::Permissions::from_mode(0o666)).unwrap();
         assert!(write_with_root(&in_open, "x = 3\n", true).is_err());
         assert_eq!(fs::read_to_string(&in_open).unwrap(), "old = 1\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_private_write_creates_files_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = scratch("root-private-write");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let nested = dir.join("etc").join("raycat");
+        let path = nested.join("config.toml");
+        write_private(&path, b"new = 2\n", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new = 2\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let real = dir.join("real.toml");
+        fs::write(&real, "old = 1\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.toml");
+        symlink(&real, &link).unwrap();
+        let error = write_private(&link, b"bad = 1\n", true).unwrap_err();
+        assert!(error.to_string().contains("ссылк"), "{error}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old = 1\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let dangling = dir.join("dangling.toml");
+        let missing = dir.join("missing.toml");
+        symlink(&missing, &dangling).unwrap();
+        let error = write_private(&dangling, b"bad = 1\n", true).unwrap_err();
+        assert!(error.to_string().contains("ссылк"), "{error}");
+        assert!(!missing.exists());
+
+        let parent_link = dir.join("linked-dir");
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&outside, &parent_link).unwrap();
+        assert!(write_private(&parent_link.join("config.toml"), b"x = 1\n", true).is_err());
+        assert!(!outside.join("config.toml").exists());
+
+        let user_path = dir.join("user.toml");
+        write_private(&user_path, b"user = 1\n", false).unwrap();
+        assert_eq!(fs::read_to_string(&user_path).unwrap(), "user = 1\n");
+        assert_eq!(
+            fs::metadata(&user_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

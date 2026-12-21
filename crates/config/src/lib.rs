@@ -1,6 +1,7 @@
 //! Настройки raycat: модель, загрузка из TOML, переопределения из окружения, проверка.
 
 pub mod edit;
+pub use edit::write_private;
 mod envvars;
 mod error;
 mod link;
@@ -23,6 +24,7 @@ pub use model::{
     Subscription, TcpCongestion, Xray,
 };
 pub use pattern::{Pattern, escape_literal};
+pub use secure::read_private;
 pub use show::effective;
 pub use units::format_duration;
 pub use validate::domain_name_problem;
