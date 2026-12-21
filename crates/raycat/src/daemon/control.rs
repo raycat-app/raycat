@@ -50,6 +50,21 @@ impl Daemon {
             Command::Settings { reply } => {
                 let _ = reply.send(Ok(self.settings()));
             }
+            Command::AddSubscription { request, reply } => {
+                let _ = reply.send(self.add_subscription(request).await);
+            }
+            Command::EditSubscription { request, reply } => {
+                let _ = reply.send(self.edit_subscription(request).await);
+            }
+            Command::RemoveSubscription { request, reply } => {
+                let _ = reply.send(self.remove_subscription(request).await);
+            }
+            Command::RoutingRules { reply } => {
+                let _ = reply.send(Ok(self.routing_rules()));
+            }
+            Command::SetRoutingRules { rules, reply } => {
+                let _ = reply.send(self.set_routing_rules(rules).await);
+            }
         }
     }
 

@@ -8,7 +8,8 @@ use ratatui::style::Style;
 use raycat_proto::{SubscriptionStatus, XrayStatus};
 
 use super::app::{
-    App, ExcludeDialog, Focus, Hit, InputMode, Link, ListKind, SettingsState, Tab, Target,
+    ACTIONS, APPS, App, ExcludeDialog, Focus, Hit, InputMode, Link, ListKind, SettingsState, Tab,
+    Target, action_label, app_label, platform_label, platform_options, rule_items,
 };
 use super::canvas::{Canvas, GAP, Palette, Seg, fit, wrap};
 use super::pages;
@@ -55,7 +56,10 @@ const HELP: [(&str, &str); 21] = [
         "u  m  [ ]",
         "обновить подписки (на «Подписках» — выбранную); m — маски, [ ] — порядок подписок",
     ),
-    ("d", "скрыть мёртвые узлы (вкладка «Узлы»)"),
+    (
+        "n  e  d",
+        "на «Подписках»: добавить, изменить или удалить подписку; на «Узлах» d — скрыть мёртвые",
+    ),
     (
         "s",
         "фильтр по подписке (вкладка «Узлы»); на «Обзоре» — тест скорости",
@@ -370,6 +374,19 @@ pub(super) fn brief_phrase(sub: &SubscriptionStatus, now: u64, zone: &TimeZone) 
     sub_phrase(sub, now, zone)
 }
 
+const SUBSCRIPTION_HINTS: [(&str, u8); 10] = [
+    ("↑↓ выбор", 1),
+    ("u обновить", 1),
+    ("m маски", 1),
+    ("n добавить", 2),
+    ("e изменить", 2),
+    ("d удалить", 3),
+    ("[ ] приоритет", 2),
+    ("Enter ошибка", 2),
+    ("? справка", 0),
+    ("q выход", 0),
+];
+
 /// Подсказки «клавиша описание»: клавиша в плашке, описание обычным текстом.
 fn normal_hints(app: &App) -> Vec<Seg> {
     let wide_nodes = app.screen_width >= super::app::NODE_SPLIT;
@@ -437,15 +454,7 @@ fn normal_hints(app: &App) -> Vec<Seg> {
             ("? справка", 0),
             ("q выход", 0),
         ],
-        Tab::Subscriptions => &[
-            ("↑↓ выбор", 1),
-            ("u обновить", 1),
-            ("m маски", 1),
-            ("[ ] приоритет", 2),
-            ("Enter ошибка", 2),
-            ("? справка", 0),
-            ("q выход", 0),
-        ],
+        Tab::Subscriptions => &SUBSCRIPTION_HINTS,
         Tab::Journal => &[
             ("↑↓ листать", 1),
             ("w предупреждения", 2),
@@ -708,6 +717,12 @@ fn overlay(canvas: &mut Canvas<'_>, app: &mut App) {
         masks_popup(canvas, app);
     } else if app.sub_edit.is_some() {
         sub_popup(canvas, app);
+    } else if app.sub_form.is_some() {
+        sub_form_popup(canvas, app);
+    } else if app.input == InputMode::Rules {
+        rules_popup(canvas, app);
+    } else if app.rule_form.is_some() {
+        rule_form_popup(canvas, app);
     }
 }
 
@@ -919,6 +934,244 @@ fn sub_popup(canvas: &mut Canvas<'_>, app: &mut App) {
     popup(canvas, app, &heading, &lines, &buttons);
 }
 
+fn form_marker(focused: bool) -> &'static str {
+    if focused { "► " } else { "  " }
+}
+
+fn field_tone(focused: bool) -> Tone {
+    if focused { Tone::Bold } else { Tone::Plain }
+}
+
+fn choices_line(label: &str, options: &[(&str, bool)]) -> String {
+    let text = options
+        .iter()
+        .map(|(name, selected)| {
+            if *selected {
+                format!("[{name}]")
+            } else {
+                (*name).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    format!("{label}: {text}")
+}
+
+fn sub_form_popup(canvas: &mut Canvas<'_>, app: &mut App) {
+    let Some(form) = app.sub_form.as_ref() else {
+        return;
+    };
+    let heading = form.editing.as_ref().map_or_else(
+        || "Новая подписка".to_owned(),
+        |name| format!("Подписка «{name}»"),
+    );
+    let text_width = popup_text(canvas);
+    let room = text_width.saturating_sub(9).max(4);
+    let name = form.name.display(room);
+    let url = form.url.display_masked(room);
+    let app_index = form.app.min(APPS.len() - 1);
+    let current_app = APPS[app_index];
+    let apps: Vec<(&str, bool)> = APPS
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (app_label(name), index == app_index))
+        .collect();
+    let platforms = platform_options(current_app);
+    let platform_options = platforms
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (platform_label(name), index == form.platform))
+        .collect::<Vec<_>>();
+    let url_hint = if form.editing.is_some() {
+        "Ссылка: пусто — оставить прежнюю"
+    } else {
+        "Ссылка подписки хранится в файле и на экране скрыта"
+    };
+    let mut lines = vec![
+        (
+            format!("{}Имя: {name}", form_marker(form.focus == 0)),
+            field_tone(form.focus == 0),
+        ),
+        (
+            format!("{}Ссылка: {url}", form_marker(form.focus == 1)),
+            field_tone(form.focus == 1),
+        ),
+        (
+            choices_line(
+                &format!("{}Приложение", form_marker(form.focus == 2)),
+                &apps,
+            ),
+            field_tone(form.focus == 2),
+        ),
+        (
+            choices_line(
+                &format!("{}Платформа", form_marker(form.focus == 3)),
+                &platform_options,
+            ),
+            field_tone(form.focus == 3),
+        ),
+        (String::new(), Tone::Plain),
+        (url_hint.to_owned(), Tone::Dim),
+    ];
+    if let Some(error) = &form.error {
+        lines.push((String::new(), Tone::Plain));
+        lines.extend(wrapped(error, text_width, Tone::Red));
+    }
+    let buttons = [
+        ("[Enter] Сохранить", Target::Key(KeyCode::Enter)),
+        ("[Esc] Отмена", Target::Key(KeyCode::Esc)),
+    ];
+    popup(canvas, app, &heading, &lines, &buttons);
+}
+
+fn rule_form_popup(canvas: &mut Canvas<'_>, app: &mut App) {
+    let Some(form) = app.rule_form.as_ref() else {
+        return;
+    };
+    let heading = match form.editing {
+        Some(index) => format!("Правило {}", index + 1),
+        None => "Новое правило".to_owned(),
+    };
+    let text_width = popup_text(canvas);
+    let room = text_width.saturating_sub(14).max(4);
+    let domains = form.domains.display(room);
+    let ips = form.ips.display(room);
+    let actions: Vec<(&str, bool)> = ACTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (action_label(name), index == form.action))
+        .collect();
+    let mut lines = vec![
+        (
+            choices_line(
+                &format!("{}Действие", form_marker(form.focus == 0)),
+                &actions,
+            ),
+            field_tone(form.focus == 0),
+        ),
+        (
+            format!("{}Домены: {domains}", form_marker(form.focus == 1)),
+            field_tone(form.focus == 1),
+        ),
+        (
+            format!("{}Подсети: {ips}", form_marker(form.focus == 2)),
+            field_tone(form.focus == 2),
+        ),
+        (String::new(), Tone::Plain),
+        (
+            "Домены и подсети через запятую; * — любая часть имени".to_owned(),
+            Tone::Dim,
+        ),
+    ];
+    if let Some(error) = &form.error {
+        lines.push((String::new(), Tone::Plain));
+        lines.extend(wrapped(error, text_width, Tone::Red));
+    }
+    let buttons = [
+        ("[Enter] Сохранить", Target::Key(KeyCode::Enter)),
+        ("[Esc] Отмена", Target::Key(KeyCode::Esc)),
+    ];
+    popup(canvas, app, &heading, &lines, &buttons);
+}
+
+fn rules_popup(canvas: &mut Canvas<'_>, app: &mut App) {
+    app.hits.clear();
+    let width = popup_width(canvas);
+    let height = canvas
+        .height
+        .saturating_sub(4)
+        .clamp(8, 24)
+        .min(canvas.height);
+    let x = (canvas.width - width) / 2;
+    let y = (canvas.height - height) / 2;
+    canvas.clear_rect(x, y, width, height);
+    canvas.scrim(x, y, width, height);
+    let title = vec![Seg::new("Правила маршрутизации", Tone::Header, 0)];
+    let border = canvas.active_frame();
+    let mut inner = canvas.boxed(x, y, width, height, title, border);
+    let inner_width = inner.width;
+    let body_rows = inner.height.saturating_sub(1).max(1);
+    let footer_row = inner.height.saturating_sub(1);
+    app.rules_rows = body_rows;
+    let rules = app.rules.as_ref().map(|rules| rules.rules.clone());
+    let error = app.rules_error.clone();
+    let loading = app.rules_loading;
+    match (rules, error) {
+        (Some(rules), _) if !rules.is_empty() => {
+            app.rules_cursor = app.rules_cursor.min(rules.len() - 1);
+            if app.rules_cursor < app.rules_offset {
+                app.rules_offset = app.rules_cursor;
+            } else if app.rules_cursor >= app.rules_offset + body_rows {
+                app.rules_offset = app.rules_cursor + 1 - body_rows;
+            }
+            app.rules_offset = app.rules_offset.min(rules.len().saturating_sub(body_rows));
+            for (row, (index, rule)) in rules
+                .iter()
+                .enumerate()
+                .skip(app.rules_offset)
+                .take(body_rows)
+                .enumerate()
+            {
+                let selected = index == app.rules_cursor;
+                let text = format!(
+                    "{}. {} · {}",
+                    index + 1,
+                    action_label(&rule.action),
+                    rule_items(rule)
+                );
+                if selected {
+                    inner.fill(row, inner.selected());
+                    let style = inner.selected_style(Tone::Plain);
+                    inner.put_style(0, row, &text, inner_width, style);
+                } else {
+                    inner.put(0, row, &text, inner_width, Tone::Plain);
+                }
+            }
+        }
+        (_, Some(error)) => {
+            for (row, line) in wrap(&error, inner_width, body_rows).into_iter().enumerate() {
+                inner.put(0, row, &line, inner_width, Tone::Red);
+            }
+            if body_rows > 2 {
+                inner.put(
+                    0,
+                    body_rows - 1,
+                    "r — повторить загрузку",
+                    inner_width,
+                    Tone::Yellow,
+                );
+            }
+        }
+        (Some(rules), None) if rules.is_empty() => {
+            let text = if loading {
+                "Загрузка правил…"
+            } else {
+                "Своих правил нет. Нажмите a, чтобы добавить."
+            };
+            inner.put(0, 0, text, inner_width, Tone::Dim);
+        }
+        _ => {
+            let text = if loading {
+                "Загрузка правил…"
+            } else {
+                "Правила ещё не загружены. Нажмите r."
+            };
+            inner.put(0, 0, text, inner_width, Tone::Dim);
+        }
+    }
+    if footer_row >= body_rows {
+        inner.line(
+            footer_row,
+            0,
+            vec![Seg::new(
+                "a добавить · Enter изменить · d удалить · [ ] порядок · Esc закрыть",
+                Tone::Dim,
+                0,
+            )],
+        );
+    }
+}
+
 /// Заголовок подписок в таблице и подсказках; нужен и вкладкам. У активной панели
 /// заголовок акцентный, у неактивной — обычный жирный, как у остальных панелей.
 pub(super) fn subscription_title(selected: usize, count: usize, focused: bool) -> Vec<Seg> {
@@ -951,7 +1204,7 @@ mod tests {
     };
 
     use super::super::app::{
-        Confirm, Edit, Effect, InputMode, LineEdit, Msg, Setting, Snapshot, Tab,
+        Confirm, ConfirmKind, Edit, Effect, InputMode, LineEdit, Msg, Setting, Snapshot, Tab,
     };
     use super::super::canvas::{Colors, PANEL_GAP};
     use super::*;
@@ -1505,12 +1758,12 @@ mod tests {
     fn question(app: &mut App) {
         app.confirm = Some(Confirm {
             question: "xray перезапустится".to_owned(),
-            edit: Edit {
+            kind: ConfirmKind::Edit(Edit {
                 changes: Vec::new(),
                 done: String::new(),
                 row: None,
                 warn: None,
-            },
+            }),
         });
     }
 
@@ -1947,6 +2200,86 @@ mod tests {
     }
 
     #[test]
+    fn the_subscription_form_shows_the_url_only_as_dots() {
+        let mut app = sample_app();
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Tab);
+        for c in "https://private.example.com/token5555".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let lines = screen(&mut app, 100, 30);
+        let text = lines.join("\n");
+        for word in [
+            "Новая подписка",
+            "Имя:",
+            "Ссылка:",
+            "Приложение:",
+            "Платформа:",
+            "Happ",
+            "Windows",
+            "[Enter] Сохранить",
+            "[Esc] Отмена",
+        ] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+        assert!(!text.contains("token5555"), "{text}");
+        assert!(!text.contains("private.example.com"), "{text}");
+        assert!(text.contains("•••"), "{text}");
+        for line in &lines {
+            assert!(display_width(line) <= 100, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_rules_window_lists_rules_and_scrolls_to_the_cursor() {
+        let mut app = sample_app();
+        app.tab = Tab::Settings;
+        app.input = InputMode::Rules;
+        app.rules = Some(raycat_proto::RoutingRules {
+            rules: vec![raycat_proto::RoutingRuleSpec {
+                action: "direct".to_owned(),
+                domains: vec!["example.com".to_owned()],
+                ips: Vec::new(),
+            }],
+        });
+        let lines = screen(&mut app, 100, 24);
+        let text = lines.join("\n");
+        assert!(text.contains("Правила маршрутизации"), "{text}");
+        assert!(text.contains("1. напрямую · example.com"), "{text}");
+        assert!(text.contains("a добавить"), "{text}");
+
+        app.rules = Some(raycat_proto::RoutingRules {
+            rules: (0..30)
+                .map(|index| raycat_proto::RoutingRuleSpec {
+                    action: "block".to_owned(),
+                    domains: vec![format!("host{index}.example")],
+                    ips: Vec::new(),
+                })
+                .collect(),
+        });
+        app.rules_cursor = 29;
+        let lines = screen(&mut app, 100, 24);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("30. заблокировать · host29.example"),
+            "{text}"
+        );
+        assert!(!text.contains("host0.example"), "{text}");
+        assert!(app.rules_offset > 0);
+        for line in &lines {
+            assert!(display_width(line) <= 100, "{line:?}");
+        }
+
+        app.rules = None;
+        app.rules_error = Some("демон не ответил".to_owned());
+        let lines = screen(&mut app, 100, 24);
+        let text = lines.join("\n");
+        assert!(text.contains("демон не ответил"), "{text}");
+        assert!(text.contains("r — повторить загрузку"), "{text}");
+    }
+
+    #[test]
     fn a_question_is_a_window_with_two_buttons() {
         let mut app = sample_app();
         let edit = Edit {
@@ -1957,7 +2290,7 @@ mod tests {
         };
         app.confirm = Some(Confirm {
             question: "xray перезапустится: связь прервётся на несколько секунд".to_owned(),
-            edit,
+            kind: ConfirmKind::Edit(edit),
         });
         let lines = screen(&mut app, 100, 24);
         assert!(has_line(&lines, "xray перезапустится"), "{lines:?}");

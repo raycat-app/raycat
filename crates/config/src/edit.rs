@@ -9,7 +9,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
 
 /// Что меняем: таблица верхнего уровня или подписка по имени (`main`, `backup`, `3`…).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,7 @@ pub struct Change {
 pub enum Error {
     Parse(String),
     NoSubscription(String),
+    SubscriptionExists(String),
     ReadOnly(String),
     /// Файл смонтирован отдельным файлом (Docker): его нельзя заменить через rename.
     SingleFileMount,
@@ -43,6 +44,9 @@ impl fmt::Display for Error {
         match self {
             Self::Parse(text) => write!(f, "не удалось разобрать файл настроек: {text}"),
             Self::NoSubscription(name) => write!(f, "подписки «{name}» нет в файле настроек"),
+            Self::SubscriptionExists(name) => {
+                write!(f, "подписка «{name}» уже есть в файле настроек")
+            }
             Self::ReadOnly(path) => write!(
                 f,
                 "файл настроек только для чтения: {path}\nснимите запрет записи или поправьте файл вручную и выполните raycat reload"
@@ -431,6 +435,229 @@ fn join(text: &str, lines: &[String]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Одно своё правило маршрутизации; строки проходят обычную проверку конфига.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleEdit {
+    pub action: String,
+    pub domains: Vec<String>,
+    pub ips: Vec<String>,
+}
+
+fn string_value(text: &str) -> Value {
+    Value::from(text)
+}
+
+fn strings_value(items: &[String]) -> Value {
+    let mut array = Array::new();
+    for item in items {
+        array.push(item.as_str());
+    }
+    Value::Array(array)
+}
+
+/// Добавляет блок `[[subscription]]` в конец списка; имя должно быть свободным.
+pub fn add_subscription(
+    text: &str,
+    name: &str,
+    url: &str,
+    app: &str,
+    platform: &str,
+) -> Result<String, Error> {
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let root = doc.as_table_mut();
+    let subscriptions = root
+        .entry("subscription")
+        .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .ok_or_else(|| Error::Parse("[[subscription]] — не список таблиц".to_owned()))?;
+    if subscriptions
+        .iter()
+        .enumerate()
+        .any(|(index, table)| subscription_name(index, table) == name)
+    {
+        return Err(Error::SubscriptionExists(name.to_owned()));
+    }
+    let mut table = Table::new();
+    table.insert("name", Item::Value(string_value(name)));
+    table.insert("url", Item::Value(string_value(url)));
+    table.insert("app", Item::Value(string_value(app)));
+    table.insert("platform", Item::Value(string_value(platform)));
+    subscriptions.push(table);
+    Ok(doc.to_string())
+}
+
+/// Меняет ссылку, приложение или платформу существующей подписки. `None` оставляет поле
+/// как есть; при смене ссылки ключ `url_file` убирается, иначе в файле две ссылки.
+pub fn edit_subscription(
+    text: &str,
+    name: &str,
+    url: Option<&str>,
+    app: Option<&str>,
+    platform: Option<&str>,
+) -> Result<String, Error> {
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let subscriptions = doc
+        .as_table_mut()
+        .get_mut("subscription")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or_else(|| Error::NoSubscription(name.to_owned()))?;
+    let index = subscriptions
+        .iter()
+        .enumerate()
+        .position(|(index, table)| subscription_name(index, table) == name)
+        .ok_or_else(|| Error::NoSubscription(name.to_owned()))?;
+    let table = subscriptions
+        .get_mut(index)
+        .ok_or_else(|| Error::NoSubscription(name.to_owned()))?;
+    if let Some(url) = url {
+        set(table, "url", string_value(url));
+        let _ = table.remove("url_file");
+    }
+    if let Some(app) = app {
+        set(table, "app", string_value(app));
+    }
+    if let Some(platform) = platform {
+        set(table, "platform", string_value(platform));
+    }
+    Ok(doc.to_string())
+}
+
+/// Удаляет блок подписки с её именем. Последняя подписка не даст разобрать конфиг, и
+/// проверка после правки вернёт понятную ошибку до записи файла.
+pub fn remove_subscription(text: &str, name: &str) -> Result<String, Error> {
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let root = doc.as_table_mut();
+    let subscriptions = root
+        .get_mut("subscription")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or_else(|| Error::NoSubscription(name.to_owned()))?;
+    let index = subscriptions
+        .iter()
+        .enumerate()
+        .position(|(index, table)| subscription_name(index, table) == name)
+        .ok_or_else(|| Error::NoSubscription(name.to_owned()))?;
+    let _ = subscriptions.remove(index);
+    if subscriptions.is_empty() {
+        let _ = root.remove("subscription");
+    }
+    Ok(doc.to_string())
+}
+
+fn table_texts(table: &Table, key: &str) -> Vec<String> {
+    table
+        .get(key)
+        .and_then(Item::as_value)
+        .and_then(Value::as_array)
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn table_action(table: &Table) -> String {
+    table
+        .get("action")
+        .and_then(Item::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn same_rule(table: &Table, rule: &RuleEdit) -> bool {
+    table_action(table) == rule.action
+        && table_texts(table, "domains") == rule.domains
+        && table_texts(table, "ips") == rule.ips
+}
+
+fn rule_table(rule: &RuleEdit) -> Table {
+    let mut table = Table::new();
+    fill_rule(&mut table, rule);
+    table
+}
+
+fn fill_rule(table: &mut Table, rule: &RuleEdit) {
+    if rule.domains.is_empty() {
+        let _ = table.remove("domains");
+    } else {
+        set(table, "domains", strings_value(&rule.domains));
+    }
+    if rule.ips.is_empty() {
+        let _ = table.remove("ips");
+    } else {
+        set(table, "ips", strings_value(&rule.ips));
+    }
+    set(table, "action", string_value(&rule.action));
+}
+
+/// Заменяет список `[[routing.rule]]`, по возможности сохраняя блоки и комментарии
+/// неизменившихся правил.
+pub fn set_rules(text: &str, rules: &[RuleEdit]) -> Result<String, Error> {
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let old: Vec<Table> = doc
+        .get("routing")
+        .and_then(Item::as_table)
+        .and_then(|routing| routing.get("rule"))
+        .and_then(Item::as_array_of_tables)
+        .map(|tables| tables.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut used = vec![false; old.len()];
+    let mut result: Vec<Option<Table>> = vec![None; rules.len()];
+    for (index, rule) in rules.iter().enumerate() {
+        if let Some(position) = old
+            .iter()
+            .enumerate()
+            .position(|(position, table)| !used[position] && same_rule(table, rule))
+        {
+            used[position] = true;
+            result[index] = Some(old[position].clone());
+        }
+    }
+    let remaining: Vec<Table> = old
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, table)| (!used[index]).then_some(table))
+        .collect();
+    let mut remaining = remaining.into_iter();
+    for (index, rule) in rules.iter().enumerate() {
+        if result[index].is_some() {
+            continue;
+        }
+        if let Some(mut table) = remaining.next() {
+            fill_rule(&mut table, rule);
+            result[index] = Some(table);
+        } else {
+            result[index] = Some(rule_table(rule));
+        }
+    }
+    let mut tables = ArrayOfTables::new();
+    for table in result.into_iter().flatten() {
+        tables.push(table);
+    }
+    let root = doc.as_table_mut();
+    let routing = root
+        .entry("routing")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| Error::Parse("[routing] — не таблица".to_owned()))?;
+    if tables.is_empty() {
+        let _ = routing.remove("rule");
+    } else {
+        routing.insert("rule", Item::ArrayOfTables(tables));
+    }
+    Ok(doc.to_string())
 }
 
 /// Пишет файл через временный файл рядом с настоящим файлом и атомарную замену
@@ -982,5 +1209,81 @@ mod tests {
             apply(EXAMPLE, &[change]),
             Err(Error::NoSubscription(_))
         ));
+    }
+
+    #[test]
+    fn subscriptions_can_be_added_edited_and_removed() {
+        let text = "# файл\n[[subscription]]\nname = \"main\"\nurl = \"https://a.example.com/x\"\napp = \"happ\"\nplatform = \"windows\"\n";
+        let added =
+            add_subscription(text, "backup", "https://b.example.com/y", "incy", "android").unwrap();
+        assert!(added.contains("# файл"));
+        assert!(added.contains("name = \"backup\""));
+        assert!(added.contains("url = \"https://b.example.com/y\""));
+        assert!(matches!(
+            add_subscription(text, "main", "https://c.example.com/z", "happ", "windows"),
+            Err(Error::SubscriptionExists(name)) if name == "main"
+        ));
+        let edited = edit_subscription(
+            &added,
+            "main",
+            Some("https://new.example.com/q"),
+            Some("incy"),
+            Some("android"),
+        )
+        .unwrap();
+        assert!(edited.contains("url = \"https://new.example.com/q\""));
+        assert!(edited.contains("app = \"incy\""));
+        assert!(edited.contains("# файл"));
+        let removed = remove_subscription(&edited, "backup").unwrap();
+        assert!(!removed.contains("name = \"backup\""));
+        assert!(matches!(
+            remove_subscription(&removed, "nope"),
+            Err(Error::NoSubscription(_))
+        ));
+        let empty = remove_subscription(&removed, "main").unwrap();
+        assert!(!empty.contains("[[subscription]]"));
+    }
+
+    #[test]
+    fn editing_a_url_file_subscription_replaces_the_file_source() {
+        let text = "[[subscription]]\nname = \"main\"\nurl_file = \"/etc/link\"\napp = \"happ\"\nplatform = \"windows\"\n";
+        let out =
+            edit_subscription(text, "main", Some("https://a.example.com/x"), None, None).unwrap();
+        assert!(out.contains("url = \"https://a.example.com/x\""));
+        assert!(!out.contains("url_file"));
+    }
+
+    #[test]
+    fn routing_rules_are_replaced_keeping_unchanged_blocks() {
+        let text = "[routing]\nru_direct = true\n\n# первое правило\n[[routing.rule]]\ndomains = [\"example.com\"]\naction = \"direct\"\n\n# второе правило\n[[routing.rule]]\nips = [\"10.0.0.0/8\"]\naction = \"block\"\n";
+        let rules = vec![
+            RuleEdit {
+                action: "direct".to_owned(),
+                domains: vec!["example.com".to_owned()],
+                ips: Vec::new(),
+            },
+            RuleEdit {
+                action: "proxy".to_owned(),
+                domains: vec!["*.example.org".to_owned()],
+                ips: vec!["192.168.1.0/24".to_owned()],
+            },
+            RuleEdit {
+                action: "block".to_owned(),
+                domains: Vec::new(),
+                ips: vec!["10.0.0.0/8".to_owned()],
+            },
+        ];
+        let out = set_rules(text, &rules).unwrap();
+        assert!(out.contains("# первое правило"));
+        assert!(out.contains("domains = [\"example.com\"]"));
+        assert!(out.contains("# второе правило"));
+        assert!(out.contains("domains = [\"*.example.org\"]"));
+        assert!(out.contains("ips = [\"192.168.1.0/24\"]"));
+        assert!(out.contains("action = \"proxy\""));
+        let parsed: toml_edit::DocumentMut = out.parse().unwrap();
+        let tables = parsed["routing"]["rule"].as_array_of_tables().unwrap();
+        assert_eq!(tables.len(), 3);
+        assert_eq!(tables.get(0).unwrap()["action"].as_str(), Some("direct"));
+        assert_eq!(tables.get(2).unwrap()["ips"].as_array().unwrap().len(), 1);
     }
 }

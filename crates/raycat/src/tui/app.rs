@@ -10,8 +10,9 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use raycat_proto::{
-    Event, Node, NodeStatus, Nodes, Pinned, Reloaded, SettingChange, SettingItem, SettingValue,
-    SettingsView, SpeedtestProgress, SpeedtestResult, Status, Updates, XHTTP_PROVIDER,
+    Event, Node, NodeStatus, Nodes, Pinned, Reloaded, RoutingRuleSpec, RoutingRules, SettingChange,
+    SettingItem, SettingValue, SettingsView, SpeedtestProgress, SpeedtestResult, Status, Updates,
+    XHTTP_PROVIDER,
 };
 
 use raycat_config::names::without_code;
@@ -26,6 +27,40 @@ use super::canvas::Colors;
 use super::prefs::{ColorMode, Prefs, split_masks};
 
 pub(super) const LOG_CAP: usize = 200;
+/// Приложения и платформы, которые предлагает форма подписки.
+pub(super) const APPS: [&str; 2] = ["happ", "incy"];
+pub(super) const ACTIONS: [&str; 3] = ["direct", "proxy", "block"];
+
+pub(super) fn app_label(app: &str) -> &'static str {
+    match app {
+        "incy" => "INCY",
+        _ => "Happ",
+    }
+}
+
+pub(super) fn platform_options(app: &str) -> &'static [&'static str] {
+    if app == "incy" {
+        &["android", "desktop"]
+    } else {
+        &["windows", "android"]
+    }
+}
+
+pub(super) fn platform_label(platform: &str) -> &'static str {
+    match platform {
+        "windows" => "Windows",
+        "desktop" => "Desktop",
+        _ => "Android",
+    }
+}
+
+pub(super) fn action_label(action: &str) -> &'static str {
+    match action {
+        "proxy" => "через VPN",
+        "block" => "заблокировать",
+        _ => "напрямую",
+    }
+}
 /// Сколько последних замеров скорости хранит график на вкладке «Обзор».
 pub(super) const SPEED_POINTS: usize = 120;
 /// От этой ширины экрана подробности узла стоят справа от таблицы, ниже — окном.
@@ -183,6 +218,12 @@ pub(super) enum InputMode {
     Field,
     /// Правка списка масок выбранной подписки.
     SubMasks,
+    /// Форма добавления или изменения подписки.
+    SubForm,
+    /// Список своих правил маршрутизации.
+    Rules,
+    /// Форма правила маршрутизации.
+    RuleForm,
     Help,
 }
 
@@ -273,10 +314,61 @@ pub(super) struct Edit {
     pub(super) warn: Option<String>,
 }
 
+/// Что подтверждает окно: изменение настроек, удаление подписки или правил.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ConfirmKind {
+    Edit(Edit),
+    DeleteSubscription(String),
+    SaveRules(RoutingRules),
+}
+
 /// Вопрос перед сохранением: Enter применяет изменение, Esc отменяет.
 pub(super) struct Confirm {
     pub(super) question: String,
-    pub(super) edit: Edit,
+    pub(super) kind: ConfirmKind,
+}
+
+/// Изменение подписки через API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SubscriptionAction {
+    Add {
+        name: String,
+        url: String,
+        app: String,
+        platform: String,
+    },
+    Edit {
+        name: String,
+        url: Option<String>,
+        app: String,
+        platform: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+/// Форма подписки: имя, скрытая ссылка, приложение и платформа.
+pub(super) struct SubForm {
+    /// Имя изменяемой подписки; `None` — добавляем новую.
+    pub(super) editing: Option<String>,
+    pub(super) name: LineEdit,
+    pub(super) url: LineEdit,
+    pub(super) app: usize,
+    pub(super) platform: usize,
+    pub(super) focus: usize,
+    pub(super) error: Option<String>,
+}
+
+/// Форма правила маршрутизации: действие, домены и подсети.
+pub(super) struct RuleForm {
+    /// Индекс изменяемого правила; `None` — новое правило.
+    pub(super) editing: Option<usize>,
+    pub(super) action: usize,
+    pub(super) domains: LineEdit,
+    pub(super) ips: LineEdit,
+    pub(super) focus: usize,
+    pub(super) error: Option<String>,
 }
 
 /// Что нужно сделать снаружи состояния; ответ приходит как [`Msg`].
@@ -295,6 +387,12 @@ pub(super) enum Effect {
     Check(Edit),
     /// Сохранение изменения в файл и применение.
     Apply(Edit),
+    /// Добавить, изменить или удалить подписку.
+    Subscription(SubscriptionAction),
+    /// Прочитать правила маршрутизации.
+    LoadRouting,
+    /// Заменить свои правила маршрутизации.
+    SetRoutingRules(RoutingRules),
 }
 
 /// Строка вкладки «Настройки», в порядке показа.
@@ -308,6 +406,8 @@ pub(super) enum Setting {
     ReturnDelay,
     Xhttp,
     LogLevel,
+    /// Открывает редактор своих правил маршрутизации.
+    Rules,
     /// Значки в именах: настройка вида TUI, а не демона.
     Names,
     /// Палитра TUI: настройка вида TUI, а не демона.
@@ -315,7 +415,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::RuDirect,
         Self::KillSwitch,
         Self::CheckInterval,
@@ -324,6 +424,7 @@ impl Setting {
         Self::ReturnDelay,
         Self::Xhttp,
         Self::LogLevel,
+        Self::Rules,
         Self::Names,
         Self::Colors,
     ];
@@ -338,6 +439,7 @@ impl Setting {
             Self::ReturnDelay => "Возврат на приоритетный",
             Self::Xhttp => "Соединения XHTTP",
             Self::LogLevel => "Уровень журнала",
+            Self::Rules => "Правила маршрутизации",
             Self::Names => "Значки в именах",
             Self::Colors => "Цвета",
         }
@@ -354,6 +456,9 @@ impl Setting {
             Self::ReturnDelay => "через сколько вернуться на приоритетный узел",
             Self::Xhttp => "параллельные соединения для узлов XHTTP, от 1 до 16",
             Self::LogLevel => "что писать в журнал демона: error, warn, info или debug",
+            Self::Rules => {
+                "свои правила: домены и подсети идут напрямую, через VPN или блокируются"
+            }
             Self::Names => "код страны вместо флага, например DE",
             Self::Colors => "auto — по терминалу, 16 или 256 цветов, none — без цвета",
         }
@@ -370,6 +475,7 @@ impl Setting {
             Self::ReturnDelay => "5m",
             Self::Xhttp => "как у провайдера",
             Self::LogLevel => "info",
+            Self::Rules => "нет",
             Self::Names => "код страны",
             Self::Colors => "авто",
         }
@@ -394,7 +500,7 @@ impl Setting {
             Self::ReturnDelay => Some(("selection", "return_delay")),
             Self::Xhttp => Some(("xray", "xhttp_connections")),
             Self::LogLevel => Some(("log", "level")),
-            Self::Names | Self::Colors => None,
+            Self::Rules | Self::Names | Self::Colors => None,
         }
     }
 
@@ -487,6 +593,12 @@ pub(super) enum Msg {
     SpeedProgress(Option<SpeedtestProgress>),
     SpeedDone(Result<SpeedtestResult, String>),
     Settings(Result<SettingsView, String>),
+    /// Итог изменения подписки.
+    Subscription(Result<Reloaded, String>),
+    /// Загруженные правила маршрутизации.
+    RoutingRules(Result<RoutingRules, String>),
+    /// Итог сохранения правил маршрутизации.
+    RoutingDone(Result<Reloaded, String>),
     /// Итог проверки изменения без записи.
     Checked {
         edit: Edit,
@@ -640,13 +752,23 @@ impl LineEdit {
     /// остаётся в поле; у длинного текста виден его конец, а слева стоит «…».
     /// Широкие символы не разрезаются и не выталкивают курсор на нечётной ширине.
     pub(super) fn display(&self, width: usize) -> String {
+        let chars: Vec<char> = self.text.chars().collect();
+        self.display_chars(&chars, width)
+    }
+
+    /// То же, но символы скрыты точками: для ссылки подписки на экране.
+    pub(super) fn display_masked(&self, width: usize) -> String {
+        let chars: Vec<char> = self.text.chars().map(|_| '•').collect();
+        self.display_chars(&chars, width)
+    }
+
+    fn display_chars(&self, chars: &[char], width: usize) -> String {
         if width == 0 {
             return String::new();
         }
         if width == 1 {
             return "█".to_owned();
         }
-        let chars: Vec<char> = self.text.chars().collect();
         let cursor = self.cursor.min(chars.len());
         let before_width: usize = chars[..cursor].iter().map(|c| char_width(*c)).sum();
         let (start, ellipsis) = if before_width < width {
@@ -1021,8 +1143,21 @@ pub(super) struct App {
     pub(super) setting_error: Option<(usize, String)>,
     /// Правка масок выбранной подписки.
     pub(super) sub_edit: Option<SubEdit>,
+    /// Форма добавления или изменения подписки.
+    pub(super) sub_form: Option<SubForm>,
     /// Маски всех подписок из ответа демона: подписка, список и маски.
     pub(super) sub_lists: Vec<(String, ListKind, Vec<String>)>,
+    /// Свои правила маршрутизации для редактора.
+    pub(super) rules: Option<RoutingRules>,
+    pub(super) rules_error: Option<String>,
+    pub(super) rules_loading: bool,
+    pub(super) rules_cursor: usize,
+    pub(super) rules_offset: usize,
+    pub(super) rules_rows: usize,
+    /// Форма добавления или изменения правила маршрутизации.
+    pub(super) rule_form: Option<RuleForm>,
+    /// Какие правила отправлены и ждут ответа.
+    pending_rules: Option<RoutingRules>,
     pub(super) log: VecDeque<LogEntry>,
     pub(super) notice: Option<Notice>,
     pub(super) update: Option<UpdateRun>,
@@ -1074,6 +1209,42 @@ fn split_lines(text: &str) -> (&str, Option<&str>) {
     match text.split_once('\n') {
         Some((first, rest)) => (first, Some(rest)),
         None => (text, None),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ")
+}
+
+fn saved_message(done: &str, reloaded: &Reloaded) -> (String, Tone) {
+    let mut text = done.to_owned();
+    let mut tone = Tone::Green;
+    if reloaded.xray_restart {
+        text.push_str("; xray перезапущен, связь прервалась на несколько секунд");
+        tone = Tone::Yellow;
+    }
+    if !reloaded.restart_required.is_empty() {
+        let keys = reloaded.restart_required.join(", ");
+        text = format!(
+            "{text}; после перезапуска: {keys}. {}",
+            render::RESTART_HINT
+        );
+        tone = Tone::Yellow;
+    }
+    (text, tone)
+}
+
+pub(super) fn rule_items(rule: &RoutingRuleSpec) -> String {
+    let mut items = rule.domains.clone();
+    items.extend(rule.ips.iter().cloned());
+    if items.is_empty() {
+        "—".to_owned()
+    } else {
+        items.join(", ")
     }
 }
 
@@ -1148,7 +1319,16 @@ impl App {
             saving: None,
             setting_error: None,
             sub_edit: None,
+            sub_form: None,
             sub_lists: Vec::new(),
+            rules: None,
+            rules_error: None,
+            rules_loading: false,
+            rules_cursor: 0,
+            rules_offset: 0,
+            rules_rows: 10,
+            rule_form: None,
+            pending_rules: None,
             log: VecDeque::new(),
             notice: None,
             update: None,
@@ -1260,6 +1440,9 @@ impl App {
             InputMode::Masks => self.masks_key(key),
             InputMode::Field => self.field_key(key),
             InputMode::SubMasks => self.sub_masks_key(key),
+            InputMode::SubForm => self.sub_form_key(key),
+            InputMode::Rules => self.rules_key(key),
+            InputMode::RuleForm => self.rule_form_key(key),
             InputMode::Normal => self.normal_key(key),
         }
     }
@@ -1300,7 +1483,13 @@ impl App {
                     self.scroll_down(WHEEL_ROWS);
                 }
             }
-            InputMode::Filter | InputMode::Masks | InputMode::Field | InputMode::SubMasks => {}
+            InputMode::Filter
+            | InputMode::Masks
+            | InputMode::Field
+            | InputMode::SubMasks
+            | InputMode::SubForm
+            | InputMode::Rules
+            | InputMode::RuleForm => {}
         }
     }
 
@@ -1344,7 +1533,13 @@ impl App {
             self.cancel_confirm();
         } else if self.exclude.is_some() {
             self.exclude = None;
-        } else if self.input == InputMode::Masks {
+        } else if self.sub_form.is_some() {
+            self.close_sub_form();
+        } else if self.rule_form.is_some() {
+            self.rule_form = None;
+            self.input = InputMode::Rules;
+            self.notify(Tone::Yellow, "Правило не изменено", NOTICE_SECS);
+        } else if matches!(self.input, InputMode::Rules | InputMode::Masks) {
             self.input = InputMode::Normal;
         } else if self.sub_edit.is_some() {
             self.close_sub_edit();
@@ -1422,6 +1617,11 @@ impl App {
             KeyCode::Char('m') if self.tab == Tab::Subscriptions => {
                 return self.start_sub_edit();
             }
+            KeyCode::Char('n') if self.tab == Tab::Subscriptions => return self.start_sub_add(),
+            KeyCode::Char('e') if self.tab == Tab::Subscriptions => {
+                return self.start_sub_edit_form();
+            }
+            KeyCode::Char('d') if self.tab == Tab::Subscriptions => return self.start_sub_delete(),
             KeyCode::Char('[') if self.tab == Tab::Subscriptions => return self.move_sub(true),
             KeyCode::Char(']') if self.tab == Tab::Subscriptions => return self.move_sub(false),
             KeyCode::Up | KeyCode::Char('k') => self.scroll_up(1),
@@ -1552,8 +1752,11 @@ impl App {
             }
             Msg::SpeedDone(result) => self.on_speed(result),
             Msg::Settings(result) => self.on_settings(result),
+            Msg::Subscription(result) => self.on_subscription(result),
+            Msg::RoutingRules(result) => self.on_routing_rules(result),
+            Msg::RoutingDone(result) => self.on_routing_done(result),
             Msg::Checked { edit, result } => return self.on_checked(edit, result),
-            Msg::Applied { edit, result } => self.on_applied(edit, result),
+            Msg::Applied { edit, result } => self.on_applied(&edit, result),
             Msg::Saved(Ok(())) => {}
             Msg::Saved(Err(error)) => {
                 let (cause, _) = split_lines(&error);
@@ -2373,6 +2576,18 @@ fn is_setting(item: &SettingItem, table: &str, key: &str) -> bool {
 impl App {
     /// Что показывает строка: значение, откуда оно взято и можно ли его менять.
     pub(super) fn shown(&self, setting: Setting) -> Shown {
+        if setting == Setting::Rules {
+            let value = match &self.rules {
+                Some(rules) if rules.rules.is_empty() => "нет".to_owned(),
+                Some(rules) => format!("{} правил", rules.rules.len()),
+                None => "редактор".to_owned(),
+            };
+            return Shown {
+                value,
+                source: "из файла".to_owned(),
+                enabled: true,
+            };
+        }
         if setting == Setting::Names {
             return Shown {
                 value: names_label(self.names).to_owned(),
@@ -2676,6 +2891,9 @@ impl App {
     /// Enter, пробел или клик по значению: переключает, меняет по кругу или открывает поле.
     fn activate(&mut self, index: usize) -> Option<Effect> {
         let setting = *Setting::ALL.get(index)?;
+        if setting == Setting::Rules {
+            return self.open_rules();
+        }
         if setting == Setting::Names {
             return Some(self.toggle_names());
         }
@@ -2829,12 +3047,12 @@ impl App {
         self.saving = None;
         self.confirm = Some(Confirm {
             question: lines.join("; "),
-            edit,
+            kind: ConfirmKind::Edit(edit),
         });
         None
     }
 
-    fn on_applied(&mut self, edit: Edit, result: Result<(Reloaded, SettingsView), String>) {
+    fn on_applied(&mut self, edit: &Edit, result: Result<(Reloaded, SettingsView), String>) {
         self.saving = None;
         match result {
             Ok((reloaded, view)) => self.on_saved(edit, &reloaded, view),
@@ -2843,22 +3061,9 @@ impl App {
     }
 
     /// Изменение сохранено: форма получает новые значения, журнал и строка состояния — итог.
-    fn on_saved(&mut self, edit: Edit, reloaded: &Reloaded, view: SettingsView) {
+    fn on_saved(&mut self, edit: &Edit, reloaded: &Reloaded, view: SettingsView) {
         self.set_view(view);
-        let mut text = edit.done;
-        let mut tone = Tone::Green;
-        if reloaded.xray_restart {
-            text.push_str("; xray перезапущен, связь прервалась на несколько секунд");
-            tone = Tone::Yellow;
-        }
-        if !reloaded.restart_required.is_empty() {
-            let keys = reloaded.restart_required.join(", ");
-            text = format!(
-                "{text}; после перезапуска: {keys}. {}",
-                render::RESTART_HINT
-            );
-            tone = Tone::Yellow;
-        }
+        let (text, tone) = saved_message(&edit.done, reloaded);
         self.push_log(tone, &text);
         self.notify(tone, &text, RESULT_SECS);
     }
@@ -2866,17 +3071,551 @@ impl App {
     /// Ошибка сохранения или проверки: журнал и строка состояния получают весь текст в одну
     /// строку, у строки «Настроек» остаётся тот же текст, обрезанный по ширине.
     fn setting_failed(&mut self, row: Option<usize>, error: &str) {
-        let text = error
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" — ");
+        let text = one_line(error);
         if let Some(row) = row {
             self.setting_error = Some((row, clip(&text)));
         }
         self.push_log(Tone::Red, &text);
         self.notify(Tone::Red, &text, RESULT_SECS);
+    }
+
+    fn default_subscription_name(&self) -> String {
+        let names: Vec<&str> = self.status.as_ref().map_or_else(Vec::new, |status| {
+            status
+                .subscriptions
+                .iter()
+                .map(|sub| sub.name.as_str())
+                .collect()
+        });
+        for name in ["main", "backup"] {
+            if !names.contains(&name) {
+                return name.to_owned();
+            }
+        }
+        let mut index = 3;
+        loop {
+            let name = index.to_string();
+            if !names.contains(&name.as_str()) {
+                return name;
+            }
+            index += 1;
+        }
+    }
+
+    fn start_sub_add(&mut self) -> Option<Effect> {
+        if self.saving.is_some() {
+            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+            return None;
+        }
+        self.sub_form = Some(SubForm {
+            editing: None,
+            name: LineEdit::new(self.default_subscription_name()),
+            url: LineEdit::default(),
+            app: 0,
+            platform: 0,
+            focus: 0,
+            error: None,
+        });
+        self.input = InputMode::SubForm;
+        None
+    }
+
+    fn start_sub_edit_form(&mut self) -> Option<Effect> {
+        if self.saving.is_some() {
+            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+            return None;
+        }
+        let Some(sub) = self
+            .status
+            .as_ref()
+            .and_then(|status| status.subscriptions.get(self.sub_cursor))
+            .cloned()
+        else {
+            self.notify(Tone::Yellow, "Нет подписки для изменения", NOTICE_SECS);
+            return None;
+        };
+        let app = APPS.iter().position(|name| *name == sub.app).unwrap_or(0);
+        let platforms = platform_options(APPS[app]);
+        let platform = platforms
+            .iter()
+            .position(|name| *name == sub.platform)
+            .unwrap_or(0);
+        self.sub_form = Some(SubForm {
+            editing: Some(sub.name.clone()),
+            name: LineEdit::new(sub.name),
+            url: LineEdit::default(),
+            app,
+            platform,
+            focus: 1,
+            error: None,
+        });
+        self.input = InputMode::SubForm;
+        None
+    }
+
+    fn start_sub_delete(&mut self) -> Option<Effect> {
+        let Some(sub) = self
+            .status
+            .as_ref()
+            .and_then(|status| status.subscriptions.get(self.sub_cursor))
+            .cloned()
+        else {
+            self.notify(Tone::Yellow, "Нет подписки для удаления", NOTICE_SECS);
+            return None;
+        };
+        self.confirm = Some(Confirm {
+            question: format!(
+                "Удалить подписку «{}» из файла настроек? Изменение вступит в силу после перезапуска raycat.",
+                sub.name
+            ),
+            kind: ConfirmKind::DeleteSubscription(sub.name),
+        });
+        None
+    }
+
+    fn close_sub_form(&mut self) {
+        if self.sub_form.take().is_some() {
+            if self.input == InputMode::SubForm {
+                self.input = InputMode::Normal;
+            }
+            self.notify(Tone::Yellow, "Подписка не изменена", NOTICE_SECS);
+        }
+    }
+
+    fn cycle_sub_focus(&mut self, forward: bool) {
+        let Some(form) = self.sub_form.as_mut() else {
+            return;
+        };
+        let order: &[usize] = if form.editing.is_some() {
+            &[1, 2, 3]
+        } else {
+            &[0, 1, 2, 3]
+        };
+        let current = order
+            .iter()
+            .position(|field| *field == form.focus)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % order.len()
+        } else {
+            (current + order.len() - 1) % order.len()
+        };
+        form.focus = order[next];
+    }
+
+    fn sub_form_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let focus = self.sub_form.as_ref().map_or(0, |form| form.focus);
+        match key.code {
+            KeyCode::Esc => {
+                self.close_sub_form();
+                return None;
+            }
+            KeyCode::Tab | KeyCode::Down => self.cycle_sub_focus(true),
+            KeyCode::BackTab | KeyCode::Up => self.cycle_sub_focus(false),
+            KeyCode::Enter => return self.submit_sub_form(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 2 => {
+                if let Some(form) = self.sub_form.as_mut() {
+                    let step = if matches!(key.code, KeyCode::Left) {
+                        APPS.len() - 1
+                    } else {
+                        1
+                    };
+                    form.app = (form.app + step) % APPS.len();
+                    let platforms = platform_options(APPS[form.app]);
+                    form.platform = form.platform.min(platforms.len().saturating_sub(1));
+                }
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 3 => {
+                if let Some(form) = self.sub_form.as_mut() {
+                    let app = APPS.get(form.app).copied().unwrap_or(APPS[0]);
+                    let count = platform_options(app).len().max(1);
+                    let step = if matches!(key.code, KeyCode::Left) {
+                        count - 1
+                    } else {
+                        1
+                    };
+                    form.platform = (form.platform + step) % count;
+                }
+            }
+            _ => {
+                if let Some(form) = self.sub_form.as_mut() {
+                    match focus {
+                        0 => {
+                            edit_key(&mut form.name, &key, 64);
+                        }
+                        1 => {
+                            edit_key(&mut form.url, &key, 2048);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn submit_sub_form(&mut self) -> Option<Effect> {
+        if self.saving.is_some() {
+            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+            return None;
+        }
+        let form = self.sub_form.as_ref()?;
+        let name = form.name.text().trim().to_owned();
+        let url = form.url.text().trim().to_owned();
+        let app = APPS.get(form.app).copied().unwrap_or(APPS[0]);
+        let platforms = platform_options(app);
+        let platform = platforms
+            .get(form.platform)
+            .copied()
+            .unwrap_or(platforms[0]);
+        let problem = if form.editing.is_none() && name.is_empty() {
+            Some("Введите имя подписки")
+        } else if form.editing.is_none() && url.is_empty() {
+            Some("Введите ссылку подписки")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            if let Some(form) = self.sub_form.as_mut() {
+                form.error = Some(problem.to_owned());
+            }
+            return None;
+        }
+        let action = match &form.editing {
+            Some(original) => SubscriptionAction::Edit {
+                name: original.clone(),
+                url: (!url.is_empty()).then_some(url),
+                app: app.to_owned(),
+                platform: platform.to_owned(),
+            },
+            None => SubscriptionAction::Add {
+                name,
+                url,
+                app: app.to_owned(),
+                platform: platform.to_owned(),
+            },
+        };
+        self.saving = Some(self.now);
+        Some(Effect::Subscription(action))
+    }
+
+    fn on_subscription(&mut self, result: Result<Reloaded, String>) {
+        self.saving = None;
+        let from_form = self.sub_form.is_some();
+        let editing = self
+            .sub_form
+            .as_ref()
+            .is_some_and(|form| form.editing.is_some());
+        match result {
+            Ok(reloaded) => {
+                if from_form {
+                    self.sub_form = None;
+                    self.input = InputMode::Normal;
+                }
+                let done = match (from_form, editing) {
+                    (true, true) => "Подписка изменена",
+                    (true, false) => "Подписка добавлена",
+                    (false, _) => "Подписка удалена",
+                };
+                let (text, tone) = saved_message(done, &reloaded);
+                self.push_log(tone, &text);
+                self.notify(tone, &text, RESULT_SECS);
+            }
+            Err(error) => {
+                let text = one_line(&error);
+                if let Some(form) = self.sub_form.as_mut() {
+                    form.error = Some(clip(&text));
+                } else {
+                    self.fail(&format!("Не удалось изменить подписку: {text}"));
+                }
+            }
+        }
+    }
+
+    fn open_rules(&mut self) -> Option<Effect> {
+        if self.saving.is_some() {
+            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+            return None;
+        }
+        self.input = InputMode::Rules;
+        self.rules_error = None;
+        self.rules_loading = true;
+        Some(Effect::LoadRouting)
+    }
+
+    fn rules_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let len = self.rules.as_ref().map_or(0, |rules| rules.rules.len());
+        match key.code {
+            KeyCode::Esc => {
+                self.input = InputMode::Normal;
+            }
+            KeyCode::Char('r') => {
+                self.rules_error = None;
+                self.rules_loading = true;
+                return Some(Effect::LoadRouting);
+            }
+            KeyCode::Char('a') => self.open_rule_form(None),
+            KeyCode::Enter | KeyCode::Char('e') => {
+                if let Some(rules) = self.rules.as_ref() {
+                    if rules.rules.is_empty() {
+                        self.notify(Tone::Yellow, "Правил пока нет: нажмите a", NOTICE_SECS);
+                    } else {
+                        let index = self.rules_cursor.min(len.saturating_sub(1));
+                        self.open_rule_form(Some(index));
+                    }
+                } else {
+                    self.notify(Tone::Yellow, "Правила ещё загружаются", NOTICE_SECS);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => self.start_delete_rule(),
+            KeyCode::Char('[') => return self.move_rule(true),
+            KeyCode::Char(']') => return self.move_rule(false),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.rules_cursor = self.rules_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.rules_cursor = self
+                    .rules_cursor
+                    .saturating_add(1)
+                    .min(len.saturating_sub(1));
+            }
+            KeyCode::PageUp => {
+                self.rules_cursor = self.rules_cursor.saturating_sub(self.rules_rows.max(1));
+            }
+            KeyCode::PageDown => {
+                self.rules_cursor = self
+                    .rules_cursor
+                    .saturating_add(self.rules_rows.max(1))
+                    .min(len.saturating_sub(1));
+            }
+            KeyCode::Home => self.rules_cursor = 0,
+            KeyCode::End => self.rules_cursor = len.saturating_sub(1),
+            _ => {}
+        }
+        None
+    }
+
+    fn open_rule_form(&mut self, index: Option<usize>) {
+        let (editing, action, domains, ips) = match index {
+            Some(index) => {
+                let Some(rule) = self
+                    .rules
+                    .as_ref()
+                    .and_then(|rules| rules.rules.get(index))
+                    .cloned()
+                else {
+                    return;
+                };
+                let action = ACTIONS
+                    .iter()
+                    .position(|name| *name == rule.action)
+                    .unwrap_or(0);
+                (
+                    Some(index),
+                    action,
+                    rule.domains.join(", "),
+                    rule.ips.join(", "),
+                )
+            }
+            None => (None, 0, String::new(), String::new()),
+        };
+        self.rule_form = Some(RuleForm {
+            editing,
+            action,
+            domains: LineEdit::new(domains),
+            ips: LineEdit::new(ips),
+            focus: 1,
+            error: None,
+        });
+        self.input = InputMode::RuleForm;
+    }
+
+    fn rule_form_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let focus = self.rule_form.as_ref().map_or(0, |form| form.focus);
+        match key.code {
+            KeyCode::Esc => {
+                self.rule_form = None;
+                self.input = InputMode::Rules;
+                self.notify(Tone::Yellow, "Правило не изменено", NOTICE_SECS);
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.focus = (form.focus + 1) % 3;
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.focus = (form.focus + 2) % 3;
+                }
+            }
+            KeyCode::Enter => return self.submit_rule_form(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 0 => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    let step = if matches!(key.code, KeyCode::Left) {
+                        ACTIONS.len() - 1
+                    } else {
+                        1
+                    };
+                    form.action = (form.action + step) % ACTIONS.len();
+                }
+            }
+            _ => {
+                if let Some(form) = self.rule_form.as_mut() {
+                    match focus {
+                        1 => {
+                            edit_key(&mut form.domains, &key, MASKS_MAX);
+                        }
+                        2 => {
+                            edit_key(&mut form.ips, &key, MASKS_MAX);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn submit_rule_form(&mut self) -> Option<Effect> {
+        if self.saving.is_some() {
+            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+            return None;
+        }
+        let form = self.rule_form.as_ref()?;
+        let domains = split_masks(form.domains.text());
+        let ips = split_masks(form.ips.text());
+        if domains.is_empty() && ips.is_empty() {
+            if let Some(form) = self.rule_form.as_mut() {
+                form.error = Some("Укажите хотя бы один домен или подсеть".to_owned());
+            }
+            return None;
+        }
+        let action = ACTIONS.get(form.action).copied().unwrap_or(ACTIONS[0]);
+        let editing = form.editing;
+        let spec = RoutingRuleSpec {
+            action: action.to_owned(),
+            domains,
+            ips,
+        };
+        let mut rules = self.rules.clone().unwrap_or_default();
+        if let Some(index) = editing {
+            if let Some(slot) = rules.rules.get_mut(index) {
+                *slot = spec;
+            } else {
+                rules.rules.push(spec);
+            }
+        } else {
+            rules.rules.push(spec);
+        }
+        self.begin_rules(rules)
+    }
+
+    fn begin_rules(&mut self, rules: RoutingRules) -> Option<Effect> {
+        if self.saving.is_some() {
+            self.notify(Tone::Yellow, "Настройки уже сохраняются", NOTICE_SECS);
+            return None;
+        }
+        self.saving = Some(self.now);
+        self.pending_rules = Some(rules.clone());
+        Some(Effect::SetRoutingRules(rules))
+    }
+
+    fn start_delete_rule(&mut self) {
+        let Some(rules) = self.rules.clone() else {
+            return;
+        };
+        let index = self.rules_cursor.min(rules.rules.len().saturating_sub(1));
+        let Some(rule) = rules.rules.get(index) else {
+            self.notify(Tone::Yellow, "Правил пока нет: нажмите a", NOTICE_SECS);
+            return;
+        };
+        let mut next = rules.clone();
+        next.rules.remove(index);
+        self.confirm = Some(Confirm {
+            question: format!(
+                "Удалить правило «{} {}»?",
+                action_label(&rule.action),
+                rule_items(rule)
+            ),
+            kind: ConfirmKind::SaveRules(next),
+        });
+    }
+
+    fn move_rule(&mut self, up: bool) -> Option<Effect> {
+        let current = self.rules.clone()?;
+        let index = self.rules_cursor.min(current.rules.len().saturating_sub(1));
+        let target = if up {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1).filter(|to| *to < current.rules.len())
+        };
+        let Some(target) = target else {
+            let text = if up {
+                "Правило уже первое"
+            } else {
+                "Правило уже последнее"
+            };
+            self.notify(Tone::Yellow, text, NOTICE_SECS);
+            return None;
+        };
+        let mut next = current;
+        next.rules.swap(index, target);
+        self.rules_cursor = target;
+        self.begin_rules(next)
+    }
+
+    fn on_routing_rules(&mut self, result: Result<RoutingRules, String>) {
+        self.rules_loading = false;
+        match result {
+            Ok(rules) => {
+                self.rules_error = None;
+                let len = rules.rules.len();
+                self.rules = Some(rules);
+                self.rules_cursor = self.rules_cursor.min(len.saturating_sub(1));
+            }
+            Err(error) => {
+                self.rules_error = Some(clip(&one_line(&error)));
+            }
+        }
+    }
+
+    fn on_routing_done(&mut self, result: Result<Reloaded, String>) {
+        self.saving = None;
+        let from_form = self.rule_form.is_some();
+        let editing = self
+            .rule_form
+            .as_ref()
+            .is_some_and(|form| form.editing.is_some());
+        match result {
+            Ok(reloaded) => {
+                if let Some(rules) = self.pending_rules.take() {
+                    let len = rules.rules.len();
+                    self.rules = Some(rules);
+                    self.rules_cursor = self.rules_cursor.min(len.saturating_sub(1));
+                }
+                if from_form {
+                    self.rule_form = None;
+                    self.input = InputMode::Rules;
+                }
+                let done = match (from_form, editing) {
+                    (true, true) => "Правило изменено",
+                    (true, false) => "Правило добавлено",
+                    (false, _) => "Правила маршрутизации сохранены",
+                };
+                let (text, tone) = saved_message(done, &reloaded);
+                self.push_log(tone, &text);
+                self.notify(tone, &text, RESULT_SECS);
+            }
+            Err(error) => {
+                self.pending_rules = None;
+                let text = one_line(&error);
+                if let Some(form) = self.rule_form.as_mut() {
+                    form.error = Some(clip(&text));
+                } else {
+                    self.fail(&format!("Не удалось сохранить правила: {text}"));
+                }
+            }
+        }
     }
 
     fn confirm_key(&mut self, key: KeyEvent) -> Option<Effect> {
@@ -2893,7 +3632,16 @@ impl App {
     fn confirm_yes(&mut self) -> Option<Effect> {
         let confirm = self.confirm.take()?;
         self.saving = Some(self.now);
-        Some(Effect::Apply(confirm.edit))
+        match confirm.kind {
+            ConfirmKind::Edit(edit) => Some(Effect::Apply(edit)),
+            ConfirmKind::DeleteSubscription(name) => {
+                Some(Effect::Subscription(SubscriptionAction::Remove { name }))
+            }
+            ConfirmKind::SaveRules(rules) => {
+                self.pending_rules = Some(rules.clone());
+                Some(Effect::SetRoutingRules(rules))
+            }
+        }
     }
 
     fn cancel_confirm(&mut self) {
@@ -4546,7 +5294,7 @@ mod tests {
         press(&mut app, KeyCode::End);
         assert_eq!(app.setting_cursor, Setting::ALL.len() - 1);
         app.keep_setting_visible(3);
-        assert_eq!(app.setting_offset, 7);
+        assert_eq!(app.setting_offset, Setting::ALL.len() - 3);
         press(&mut app, KeyCode::Home);
         app.keep_setting_visible(3);
         assert_eq!(app.setting_offset, 0);
@@ -4666,6 +5414,269 @@ mod tests {
         };
         assert_eq!(edit.changes, [expected]);
         assert_eq!(app.sub_cursor, 1);
+    }
+
+    fn added_reload() -> Reloaded {
+        Reloaded {
+            changed: false,
+            xray_restart: false,
+            restart_required: vec!["subscription (состав)".to_owned()],
+        }
+    }
+
+    #[test]
+    fn a_subscription_is_added_from_the_form_with_a_hidden_url() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(press(&mut app, KeyCode::Char('n')), None);
+        assert_eq!(app.input, InputMode::SubForm);
+        let form = app.sub_form.as_ref().unwrap();
+        assert_eq!(form.name.text(), "3");
+        assert_eq!(form.focus, 0);
+        assert!(form.editing.is_none());
+
+        press(&mut app, KeyCode::Tab);
+        typed(&mut app, "https://new.example.com/secret1234");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Tab);
+        let effect = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            effect,
+            Some(Effect::Subscription(SubscriptionAction::Add {
+                name: "3".to_owned(),
+                url: "https://new.example.com/secret1234".to_owned(),
+                app: "incy".to_owned(),
+                platform: "android".to_owned(),
+            }))
+        );
+        assert!(app.saving.is_some());
+        let done = app.apply(Msg::Subscription(Ok(added_reload())));
+        assert!(done.is_none());
+        assert_eq!(app.input, InputMode::Normal);
+        assert!(app.sub_form.is_none());
+        assert!(app.saving.is_none());
+        let notice = &app.notice.as_ref().unwrap().text;
+        assert!(notice.contains("Подписка добавлена"), "{notice}");
+        assert!(notice.contains("перезапуска"), "{notice}");
+    }
+
+    #[test]
+    fn a_subscription_form_checks_empty_fields_and_keeps_the_draft_on_error() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(press(&mut app, KeyCode::Enter), None);
+        let form = app.sub_form.as_ref().unwrap();
+        assert_eq!(form.error.as_deref(), Some("Введите ссылку подписки"));
+        assert!(app.saving.is_none());
+
+        typed(&mut app, "https://new.example.com/secret1234");
+        let effect = press(&mut app, KeyCode::Enter);
+        assert!(matches!(effect, Some(Effect::Subscription(_))));
+        app.apply(Msg::Subscription(Err("ссылка не подходит".to_owned())));
+        assert!(app.saving.is_none());
+        let form = app.sub_form.as_ref().unwrap();
+        assert_eq!(form.error.as_deref(), Some("ссылка не подходит"));
+        assert_eq!(app.input, InputMode::SubForm);
+    }
+
+    #[test]
+    fn editing_a_subscription_sends_only_the_changed_fields() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('e'));
+        let form = app.sub_form.as_ref().unwrap();
+        assert_eq!(form.editing.as_deref(), Some("main"));
+        assert_eq!(form.name.text(), "main");
+        assert_eq!(form.focus, 1);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.sub_form.as_ref().unwrap().focus, 2);
+        press(&mut app, KeyCode::Right);
+        let effect = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            effect,
+            Some(Effect::Subscription(SubscriptionAction::Edit {
+                name: "main".to_owned(),
+                url: None,
+                app: "incy".to_owned(),
+                platform: "android".to_owned(),
+            }))
+        );
+
+        app.saving = None;
+        app.input = InputMode::Normal;
+        app.sub_form = None;
+        press(&mut app, KeyCode::Char('e'));
+        typed(&mut app, "https://new.example.com/secret1234");
+        let effect = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            effect,
+            Some(Effect::Subscription(SubscriptionAction::Edit {
+                name: "main".to_owned(),
+                url: Some("https://new.example.com/secret1234".to_owned()),
+                app: "happ".to_owned(),
+                platform: "windows".to_owned(),
+            }))
+        );
+    }
+
+    #[test]
+    fn deleting_a_subscription_asks_for_confirmation_first() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(press(&mut app, KeyCode::Char('d')), None);
+        let confirm = app.confirm.as_ref().unwrap();
+        assert!(confirm.question.contains("Удалить подписку «main»"));
+        assert!(matches!(
+            &confirm.kind,
+            ConfirmKind::DeleteSubscription(name) if name == "main"
+        ));
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert!(app.confirm.is_none());
+        assert!(app.saving.is_none());
+
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Effect::Subscription(SubscriptionAction::Remove {
+                name: "main".to_owned(),
+            }))
+        );
+        assert!(app.saving.is_some());
+        app.apply(Msg::Subscription(Err(
+            "нужна хотя бы одна подписка".to_owned()
+        )));
+        assert!(app.saving.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Не удалось изменить подписку")
+        );
+    }
+
+    fn open_rules_app(rules: Vec<RoutingRuleSpec>) -> App {
+        let mut app = settings_app(true);
+        app.apply(Msg::RoutingRules(Ok(RoutingRules { rules })));
+        app.setting_cursor = Setting::Rules.row();
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::LoadRouting));
+        assert_eq!(app.input, InputMode::Rules);
+        app
+    }
+
+    fn rule(action: &str, domains: &[&str], ips: &[&str]) -> RoutingRuleSpec {
+        RoutingRuleSpec {
+            action: action.to_owned(),
+            domains: domains.iter().map(|item| (*item).to_owned()).collect(),
+            ips: ips.iter().map(|item| (*item).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn routing_rules_are_edited_deleted_and_reordered_live() {
+        let mut app = open_rules_app(vec![rule("direct", &["example.com"], &[])]);
+
+        assert_eq!(press(&mut app, KeyCode::Char('a')), None);
+        assert_eq!(app.input, InputMode::RuleForm);
+        typed(&mut app, "example.net, *.example.org");
+        press(&mut app, KeyCode::Tab);
+        typed(&mut app, "10.0.0.0/8");
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Right);
+        let effect = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            effect,
+            Some(Effect::SetRoutingRules(RoutingRules {
+                rules: vec![
+                    rule("direct", &["example.com"], &[]),
+                    rule("proxy", &["example.net", "*.example.org"], &["10.0.0.0/8"]),
+                ],
+            }))
+        );
+        assert!(app.saving.is_some());
+        app.apply(Msg::RoutingDone(Ok(reloaded(true))));
+        assert!(app.saving.is_none());
+        assert_eq!(app.input, InputMode::Rules);
+        assert!(app.rule_form.is_none());
+        assert_eq!(app.rules.as_ref().unwrap().rules.len(), 2);
+        let notice = &app.notice.as_ref().unwrap().text;
+        assert!(notice.contains("Правило добавлено"), "{notice}");
+        assert!(notice.contains("xray перезапущен"), "{notice}");
+
+        assert_eq!(press(&mut app, KeyCode::Char('[')), None);
+        assert!(app.notice.as_ref().unwrap().text.contains("уже первое"));
+        press(&mut app, KeyCode::Down);
+        let effect = press(&mut app, KeyCode::Char('['));
+        assert_eq!(
+            effect,
+            Some(Effect::SetRoutingRules(RoutingRules {
+                rules: vec![
+                    rule("proxy", &["example.net", "*.example.org"], &["10.0.0.0/8"]),
+                    rule("direct", &["example.com"], &[]),
+                ],
+            }))
+        );
+        assert_eq!(app.rules_cursor, 0);
+        app.apply(Msg::RoutingDone(Ok(reloaded(false))));
+        assert_eq!(app.rules.as_ref().unwrap().rules[0].action, "proxy");
+
+        assert_eq!(press(&mut app, KeyCode::Char('d')), None);
+        let confirm = app.confirm.as_ref().unwrap();
+        assert!(confirm.question.contains("Удалить правило"));
+        assert!(matches!(&confirm.kind, ConfirmKind::SaveRules(_)));
+        let effect = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            effect,
+            Some(Effect::SetRoutingRules(RoutingRules {
+                rules: vec![rule("direct", &["example.com"], &[])],
+            }))
+        );
+        app.apply(Msg::RoutingDone(Ok(reloaded(false))));
+        assert_eq!(app.rules.as_ref().unwrap().rules.len(), 1);
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.input, InputMode::Normal);
+    }
+
+    #[test]
+    fn a_failed_rule_save_keeps_the_form_open_for_correction() {
+        let mut app = open_rules_app(Vec::new());
+        press(&mut app, KeyCode::Char('a'));
+        typed(&mut app, "плохой");
+        let effect = press(&mut app, KeyCode::Enter);
+        assert!(matches!(effect, Some(Effect::SetRoutingRules(_))));
+        app.apply(Msg::RoutingDone(Err(
+            "домен «плохой» не подходит".to_owned()
+        )));
+        assert!(app.saving.is_none());
+        assert_eq!(app.input, InputMode::RuleForm);
+        let form = app.rule_form.as_ref().unwrap();
+        assert_eq!(form.error.as_deref(), Some("домен «плохой» не подходит"));
+        assert_eq!(app.rules.as_ref().unwrap().rules, Vec::new());
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.input, InputMode::Rules);
+        assert!(app.rule_form.is_none());
+    }
+
+    #[test]
+    fn routing_rules_show_load_errors_and_retry_with_r() {
+        let mut app = settings_app(true);
+        app.setting_cursor = Setting::Rules.row();
+        press(&mut app, KeyCode::Enter);
+        app.apply(Msg::RoutingRules(Err("демон не ответил".to_owned())));
+        assert_eq!(app.rules_error.as_deref(), Some("демон не ответил"));
+        assert!(!app.rules_loading);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('r')),
+            Some(Effect::LoadRouting)
+        );
+        assert!(app.rules_loading);
+        app.apply(Msg::RoutingRules(Ok(RoutingRules::default())));
+        assert!(app.rules_error.is_none());
+        assert_eq!(app.rules.as_ref().unwrap().rules, Vec::new());
     }
 
     #[test]
@@ -5052,12 +6063,12 @@ mod tests {
         };
         app.confirm = Some(Confirm {
             question: "вопрос".to_owned(),
-            edit: Edit {
+            kind: ConfirmKind::Edit(Edit {
                 changes: Vec::new(),
                 done: String::new(),
                 row: None,
                 warn: None,
-            },
+            }),
         });
         wheel(MouseEventKind::ScrollDown, &mut app);
         assert_eq!(app.cursor, 0, "в подтверждении колесо игнорируется");

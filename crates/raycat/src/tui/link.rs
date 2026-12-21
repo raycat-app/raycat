@@ -5,12 +5,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use raycat_proto::{Event, SettingsPatch, SpeedtestRequest};
+use raycat_proto::{
+    Event, SettingsPatch, SpeedtestRequest, SubscriptionAdd, SubscriptionEdit, SubscriptionRef,
+};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
 
-use super::app::{Edit, Effect, Msg, Snapshot};
+use super::app::{Edit, Effect, Msg, Snapshot, SubscriptionAction};
 use super::prefs::{self, Prefs};
 use crate::client::{Client, EventStream};
 
@@ -231,7 +233,59 @@ pub(super) async fn perform(client: &Client, effect: Effect, file: Option<&Path>
         Effect::Apply(edit) => apply_change(client, edit).await,
         Effect::SpeedTest(node) => speedtest(client, node).await,
         Effect::CancelSpeedTest => Msg::SpeedDone(Err("тест отменён".to_owned())),
+        Effect::Subscription(action) => subscription(client, action).await,
+        Effect::LoadRouting => Msg::RoutingRules(
+            client
+                .routing_rules()
+                .await
+                .map_err(|error| error.to_string()),
+        ),
+        Effect::SetRoutingRules(rules) => Msg::RoutingDone(
+            client
+                .set_routing_rules(&rules)
+                .await
+                .map_err(|error| error.to_string()),
+        ),
     }
+}
+
+async fn subscription(client: &Client, action: SubscriptionAction) -> Msg {
+    let result = match action {
+        SubscriptionAction::Add {
+            name,
+            url,
+            app,
+            platform,
+        } => {
+            client
+                .add_subscription(&SubscriptionAdd {
+                    name,
+                    url,
+                    app,
+                    platform,
+                })
+                .await
+        }
+        SubscriptionAction::Edit {
+            name,
+            url,
+            app,
+            platform,
+        } => {
+            client
+                .edit_subscription(&SubscriptionEdit {
+                    name,
+                    url,
+                    app: Some(app),
+                    platform: Some(platform),
+                })
+                .await
+        }
+        SubscriptionAction::Remove { name } => {
+            client.remove_subscription(&SubscriptionRef { name }).await
+        }
+    };
+    Msg::Subscription(result.map_err(|error| error.to_string()))
 }
 
 /// Настройки демона: нужны для исключений узлов (маски `deny` подписок).
