@@ -38,6 +38,7 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::speedtest;
+use crate::util::scrub;
 
 /// Сколько обработчик ждёт ответа демона на команду: обновление подписки может идти долго.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
@@ -370,7 +371,7 @@ where
                 } else {
                     ApiError::new(
                         StatusCode::BAD_REQUEST,
-                        format!("тело запроса не прочитано: {rejection}"),
+                        scrub(&format!("тело запроса не прочитано: {rejection}"), &[]),
                     )
                 }
             })?;
@@ -385,7 +386,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
     serde_json::from_slice(body).map_err(|error| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
-            format!("тело запроса не разобрано: {error}"),
+            scrub(&format!("тело запроса не разобрано: {error}"), &[]),
         )
     })
 }
@@ -1149,6 +1150,19 @@ mod tests {
         let (code, body) = json(&fixture.socket, "POST", "/v1/pin", "{}").await;
         assert_eq!(code, 400);
         assert!(body["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn parse_errors_hide_links_and_control_characters() {
+        let fixture = fixture();
+        let body = "{\"https://panel.example.com/sub/SECRET1234\\u001b[31m\":true}";
+        let (code, answer) = json(&fixture.socket, "POST", "/v1/pin", body).await;
+        assert_eq!(code, 400, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(!error.contains("SECRET1234"), "{error}");
+        assert!(!error.contains("https://"), "{error}");
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+        assert!(error.contains("не разобрано"), "{error}");
     }
 
     #[tokio::test]

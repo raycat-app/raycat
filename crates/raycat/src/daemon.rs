@@ -1351,8 +1351,15 @@ mod tests {
     }
 
     fn applied(links: &str) -> Refresh {
-        let analysis = analyze(200, &[], links.as_bytes());
+        applied_with_urls(links, &[])
+    }
+
+    fn applied_with_urls(links: &str, urls: &[&str]) -> Refresh {
+        let mut analysis = analyze(200, &[], links.as_bytes());
         assert!(analysis.problem.is_none());
+        for node in &mut analysis.nodes {
+            node.name = crate::util::scrub(&node.name, urls);
+        }
         Refresh {
             outcome: Outcome::Applied(Box::new(analysis)),
             next_in: Duration::from_secs(43_200),
@@ -1822,6 +1829,9 @@ mod tests {
         let links =
             "ss://aes-128-gcm:secret@203.0.113.5:8388#https://panel.example.com/SECRET1234\n";
         daemon.finished("a", applied(links));
+        let stored = &daemon.subs[0].nodes[0].name;
+        assert!(!stored.contains("SECRET1234"), "{stored}");
+        assert!(stored.contains("<ссылка скрыта>"), "{stored}");
         choice(&mut daemon);
         let status = daemon.status();
         let node = status.node.unwrap();
@@ -1832,6 +1842,63 @@ mod tests {
         let shown = view.nodes.iter().find(|node| !node.excluded).unwrap();
         assert!(!shown.name.contains("SECRET1234"), "{}", shown.name);
         assert!(!shown.id.contains("SECRET1234"), "{}", shown.id);
+    }
+
+    #[test]
+    fn scrubbed_node_names_round_trip_through_pin_speedtest_and_deny() {
+        let temp = TempDir::new("node-name-roundtrip");
+        let url = "https://a.example.com/sub/token1234";
+        let links = "ss://aes-128-gcm:secret@203.0.113.5:8388#Node-token1234\n";
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied_with_urls(links, &[url]));
+        assert_eq!(daemon.subs[0].nodes[0].name, "Node-…1234");
+        choice(&mut daemon);
+
+        let view = daemon.nodes_view();
+        let shown = view.nodes.iter().find(|node| !node.excluded).unwrap();
+        assert_eq!(
+            (shown.id.as_str(), shown.name.as_str()),
+            ("a/Node-…1234", "Node-…1234")
+        );
+        let status = daemon.status();
+        let current = status.node.unwrap();
+        assert_eq!(
+            (current.id.as_str(), current.name.as_str()),
+            ("a/Node-…1234", "Node-…1234")
+        );
+
+        let pinned = daemon.set_pin(Some(&shown.id)).unwrap();
+        assert_eq!(pinned.node.as_deref(), Some("a/Node-…1234"));
+        assert_eq!(
+            daemon.store.load_pin(),
+            StoredPin::Node("a/Node-…1234".to_owned())
+        );
+        let selected = daemon.speedtest_node(Some(&shown.id)).unwrap();
+        assert_eq!(
+            (selected.id.as_str(), selected.name.as_str()),
+            ("a/Node-…1234", "Node-…1234")
+        );
+        let unknown = daemon.speedtest_node(Some("a/token1234")).unwrap_err();
+        let Refusal::NotFound(text) = unknown else {
+            panic!("ожидался отказ NotFound");
+        };
+        assert!(!text.contains("token1234"), "{text}");
+        assert!(text.contains("a/…1234"), "{text}");
+
+        let denied_temp = TempDir::new("node-name-deny");
+        let mut denied = daemon_with(&["a"], "deny = [\"Node-…1234\"]\n", &denied_temp);
+        denied.load_caches();
+        denied.finished("a", applied_with_urls(links, &[url]));
+        let view = denied.nodes_view();
+        assert!(view.selected.is_none());
+        let excluded: Vec<(&str, &str)> = view
+            .nodes
+            .iter()
+            .filter(|node| node.excluded)
+            .map(|node| (node.id.as_str(), node.name.as_str()))
+            .collect();
+        assert_eq!(excluded, [("a/Node-…1234", "Node-…1234")]);
     }
 
     #[test]

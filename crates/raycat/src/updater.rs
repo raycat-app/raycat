@@ -260,10 +260,11 @@ impl Source {
     /// Узлы последнего рабочего ответа из кэша.
     pub(crate) fn cached(&self, store: &Store) -> Option<Cached> {
         let (state, body) = self.load(store);
-        let analysis = analyze(state.status, &state.headers, &body?);
+        let mut analysis = analyze(state.status, &state.headers, &body?);
         if analysis.problem.is_some() {
             return None;
         }
+        scrub_nodes(&mut analysis.nodes, &self.urls());
         Some(Cached {
             fetched_at: state.fetched_at,
             nodes: analysis.nodes,
@@ -485,6 +486,18 @@ fn checked_addresses(
         }
     }
     Ok(addrs)
+}
+
+/// Прячет в именах узлов ссылки и секретные части настроенных подписок. Имена
+/// вычищаются один раз при загрузке ответа, чтобы селектор, API, TUI и операции
+/// с узлами использовали одни и те же безопасные идентификаторы.
+fn scrub_nodes(nodes: &mut [Node], urls: &[&str]) {
+    for node in nodes {
+        let shown = scrub(&node.name, urls);
+        if shown != node.name {
+            node.name = shown;
+        }
+    }
 }
 
 /// Разбор последнего рабочего ответа подписки из кэша без побочных эффектов.
@@ -793,9 +806,10 @@ fn process(
     failures: u32,
 ) -> (Outcome, Duration, Option<Stub>) {
     let response = &fetched.response;
-    let analysis = analyze(response.status, &response.headers, &response.body);
+    let urls = source.urls();
+    let mut analysis = analyze(response.status, &response.headers, &response.body);
     if let Some(problem) = &analysis.problem {
-        let message = scrub(problem.message(), &source.urls());
+        let message = scrub(problem.message(), &urls);
         let retry_after = response.header("retry-after");
         if matches!(problem, Problem::Http(_)) && is_outage(response.status) {
             let backoff = retry_delay(failures.saturating_add(1), cached.is_some());
@@ -840,6 +854,7 @@ fn process(
     state.last_error = None;
     remember_addresses(source, state, &analysis.info, fetched, now);
     let next_in = interval(source.config.update_interval, analysis.info.update_interval);
+    scrub_nodes(&mut analysis.nodes, &urls);
     (Outcome::Applied(Box::new(analysis)), next_in, None)
 }
 
@@ -1768,6 +1783,51 @@ mod tests {
         assert!(requests[0].starts_with("GET /sub/token1234 HTTP/1.1\r\n"));
         assert!(requests[0].contains("\r\nUser-Agent: Happ/"));
         assert!(requests[0].contains("\r\nX-Hwid: "));
+    }
+
+    #[test]
+    fn provider_node_names_are_scrubbed_on_ingestion_and_from_cache() {
+        let links = "ss://aes-128-gcm:secret@203.0.113.5:8388#Node%20token1234\nss://aes-128-gcm:secret@203.0.113.6:8388#Node%20https%3A%2F%2Fa.example.com%2Fsub%2Ftoken1234\n";
+        let panel = FakePanel::start(move |_| http_response("200 OK", &[], links));
+        let link = panel.url("/sub/token1234");
+        let (_, source) = source_for(&link);
+        let temp = TempDir::new("node-name-ingest");
+        let store = store(&temp);
+
+        let done = refresh(&source, &store, 0, 1_000);
+        let Outcome::Applied(analysis) = done.outcome else {
+            panic!("ответ не применён");
+        };
+        assert_eq!(analysis.nodes[0].name, "Node …1234");
+        assert_eq!(analysis.nodes[1].name, "Node <ссылка скрыта>");
+        assert!(
+            analysis
+                .nodes
+                .iter()
+                .all(|node| !node.name.contains("token1234")),
+            "{:?}",
+            analysis.nodes
+        );
+
+        let cached = source.cached(&store).unwrap();
+        assert_eq!(cached.nodes[0].name, "Node …1234");
+        assert_eq!(cached.nodes[1].name, "Node <ссылка скрыта>");
+    }
+
+    #[test]
+    fn node_name_scrubbing_is_not_applied_twice_to_a_short_token() {
+        let links = "ss://aes-128-gcm:secret@203.0.113.5:8388#Node-abc\n";
+        let panel = FakePanel::start(move |_| http_response("200 OK", &[], links));
+        let link = panel.url("/sub/x?token=abc");
+        let (_, source) = source_for(&link);
+        let temp = TempDir::new("node-name-short-token");
+        let store = store(&temp);
+        let done = refresh(&source, &store, 0, 1_000);
+        let Outcome::Applied(analysis) = done.outcome else {
+            panic!("ответ не применён");
+        };
+        assert_eq!(analysis.nodes[0].name, "Node-…abc");
+        assert_eq!(source.cached(&store).unwrap().nodes[0].name, "Node-…abc");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::log::{info, warn};
 use crate::selection;
 use crate::speedtest;
 use crate::store::StoredSpeed;
+use crate::util::{config_urls, scrub};
 
 /// Сколько ждать, пока xray применит закреплённый узел.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -52,20 +53,30 @@ struct Job {
     reply: Reply,
     apply_timeout: Duration,
     measure_limit: Duration,
+    /// Ссылки настроенных подписок: по ним чистятся идентификаторы в ответе и журнале.
+    urls: Vec<String>,
     /// `DELETE /v1/speedtest` будит эту задачу, и замер прерывается.
     cancel: Arc<Notify>,
 }
 
 impl Daemon {
+    #[cfg(test)]
     pub(super) fn start_speedtest(&mut self, request: SpeedtestRequest, reply: Reply) {
-        let node = match self.speedtest_node(request.node.as_deref()) {
-            Ok(node) => node,
+        match self.speedtest_node_raw(request.node.as_deref()) {
+            Ok(node) => self.start_speedtest_with_node(request, node, reply),
             Err(refusal) => {
                 self.shared.end_speedtest();
-                let _ = reply.send(Err(refusal));
-                return;
+                let _ = reply.send(Err(self.scrub_refusal(refusal)));
             }
-        };
+        }
+    }
+
+    pub(super) fn start_speedtest_with_node(
+        &mut self,
+        request: SpeedtestRequest,
+        node: raycat_select::NodeInfo,
+        reply: Reply,
+    ) {
         let pin = selection::pin_from_id(&node.id).unwrap_or(PinTarget {
             subscription: node.subscription.clone(),
             node: node.name.clone(),
@@ -75,6 +86,10 @@ impl Daemon {
         self.next_select = Instant::now();
         self.speedtest_active = true;
         let addresses = speedtest::addresses(request.url.as_deref());
+        let urls = config_urls(&self.config)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let job = Job {
             shared: Arc::clone(&self.shared),
             inbound: self.speedtest.clone(),
@@ -87,6 +102,7 @@ impl Daemon {
             reply,
             apply_timeout: APPLY_TIMEOUT,
             measure_limit: MEASURE_LIMIT,
+            urls,
             cancel: self.shared.speedtest_cancel_handle().unwrap_or_default(),
         };
         tokio::spawn(run(job));
@@ -141,12 +157,24 @@ impl Daemon {
             measured_at: sample.measured_at.as_secs(),
         };
         if let Err(error) = self.store.save_speed(&sample.id, stored) {
-            warn!("замер скорости «{}» не сохранён: {error:#}", sample.id);
+            let urls = config_urls(&self.config);
+            let shown = scrub(&sample.id, &urls);
+            let error = scrub(&format!("{error:#}"), &urls);
+            warn!("замер скорости «{shown}» не сохранён: {error}");
         }
         self.selector.set_speed(sample);
     }
 
+    #[cfg(test)]
     pub(super) fn speedtest_node(
+        &self,
+        query: Option<&str>,
+    ) -> Result<raycat_select::NodeInfo, Refusal> {
+        self.speedtest_node_raw(query)
+            .map_err(|refusal| self.scrub_refusal(refusal))
+    }
+
+    pub(super) fn speedtest_node_raw(
         &self,
         query: Option<&str>,
     ) -> Result<raycat_select::NodeInfo, Refusal> {
@@ -176,6 +204,7 @@ async fn run(job: Job) {
         reply,
         apply_timeout,
         measure_limit,
+        urls,
         cancel,
     } = job;
     let stop = Arc::new(AtomicBool::new(false));
@@ -210,8 +239,10 @@ async fn run(job: Job) {
         .and_then(|result| speed_sample(&target, result));
     restore(&shared, measured).await;
     shared.end_speedtest();
+    let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
     let answer = match outcome {
-        Ok(result) => {
+        Ok(mut result) => {
+            result.node = scrub(&result.node, &urls);
             info!(
                 "тест скорости «{}», адрес {}: {}",
                 result.node,
@@ -221,8 +252,12 @@ async fn run(job: Job) {
             Ok(result)
         }
         Err(error) => {
-            warn!("тест скорости через «{}» не удался: {error:#}", target.id);
-            Err(Refusal::Unavailable(format!("{error:#}")))
+            let message = scrub(&format!("{error:#}"), &urls);
+            warn!(
+                "тест скорости через «{}» не удался: {message}",
+                scrub(&target.id, &urls)
+            );
+            Err(Refusal::Unavailable(message))
         }
     };
     let _ = reply.send(answer);
@@ -661,6 +696,7 @@ mod tests {
             addresses: speedtest::addresses(None),
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_millis(50),
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
@@ -693,6 +729,7 @@ mod tests {
             addresses: speedtest::addresses(Some("http://203.0.113.7:8080/file")),
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_secs(5),
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
@@ -706,6 +743,92 @@ mod tests {
         assert_eq!(result.runs.len(), 1);
         assert_eq!(result.runs[0].bytes, 4);
         assert!(result.hint.is_none());
+        assert!(shared.speedtest_progress().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_speedtest_result_hides_the_node_token_but_keeps_the_raw_sample_id() {
+        let (shared, mut commands) = Shared::new(status());
+        shared.set_xray_pin(Some("node-001-main".to_owned()));
+        assert!(shared.begin_speedtest(1));
+        let port = fake_proxy(&[("/slow", Served::Stall(128 * 1024))]);
+        let (reply, answer) = oneshot::channel();
+        let config_url = "https://a.example.com/sub/token1234";
+        tokio::spawn(run(Job {
+            shared: Arc::clone(&shared),
+            inbound: SpeedtestInbound {
+                port,
+                ..speedtest::test_inbound()
+            },
+            request: SpeedtestRequest {
+                node: None,
+                size: 1_000_000,
+                streams: Some(1),
+                url: None,
+            },
+            addresses: vec![custom("http://203.0.113.7:8080/slow")],
+            target: NodeTarget {
+                id: "main/Node token1234".to_owned(),
+                tag: "node-001-main".to_owned(),
+            },
+            reply,
+            apply_timeout: Duration::from_secs(5),
+            measure_limit: Duration::from_secs(1),
+            urls: vec![config_url.to_owned()],
+            cancel: Arc::new(Notify::new()),
+        }));
+        let Some(Command::SpeedtestRestore { measured, ack, .. }) = commands.recv().await else {
+            panic!("закрепление не возвращено");
+        };
+        assert_eq!(measured.unwrap().id, "main/Node token1234");
+        let _ = ack.send(());
+        let result = answer.await.unwrap().unwrap();
+        assert_eq!(result.node, "main/Node …1234");
+        assert!(!result.node.contains("token1234"));
+        assert!(shared.speedtest_progress().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_speedtest_hides_the_node_token_in_the_refusal() {
+        let (shared, mut commands) = Shared::new(status());
+        shared.set_xray_pin(Some("node-001-main".to_owned()));
+        assert!(shared.begin_speedtest(1));
+        let port = fake_proxy(&[("/bad", Served::Status("404 token1234"))]);
+        let (reply, answer) = oneshot::channel();
+        let config_url = "https://a.example.com/sub/token1234";
+        tokio::spawn(run(Job {
+            shared: Arc::clone(&shared),
+            inbound: SpeedtestInbound {
+                port,
+                ..speedtest::test_inbound()
+            },
+            request: SpeedtestRequest {
+                node: None,
+                size: 1_000_000,
+                streams: Some(1),
+                url: None,
+            },
+            addresses: vec![custom("http://203.0.113.7:8080/bad")],
+            target: NodeTarget {
+                id: "main/Node token1234".to_owned(),
+                tag: "node-001-main".to_owned(),
+            },
+            reply,
+            apply_timeout: Duration::from_secs(5),
+            measure_limit: MEASURE_LIMIT,
+            urls: vec![config_url.to_owned()],
+            cancel: Arc::new(Notify::new()),
+        }));
+        let Some(Command::SpeedtestRestore { ack, .. }) = commands.recv().await else {
+            panic!("закрепление не возвращено");
+        };
+        let _ = ack.send(());
+        let refusal = answer.await.unwrap().unwrap_err();
+        let Refusal::Unavailable(text) = refusal else {
+            panic!("ожидался отказ Unavailable");
+        };
+        assert!(!text.contains("token1234"), "{text}");
+        assert!(text.contains("…1234"), "{text}");
         assert!(shared.speedtest_progress().is_none());
     }
 
@@ -732,6 +855,7 @@ mod tests {
             ],
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_secs(5),
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
@@ -797,6 +921,7 @@ mod tests {
             addresses: vec![custom("http://203.0.113.7:8080/short")],
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_secs(5),
             measure_limit: MEASURE_LIMIT,
             cancel: Arc::new(Notify::new()),
@@ -834,6 +959,7 @@ mod tests {
             addresses: vec![custom("http://203.0.113.7:8080/slow")],
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_secs(5),
             measure_limit: Duration::from_secs(1),
             cancel: Arc::new(Notify::new()),
@@ -870,6 +996,7 @@ mod tests {
             addresses: vec![custom("http://203.0.113.7:8080/silent")],
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_secs(5),
             measure_limit: Duration::from_millis(300),
             cancel: Arc::new(Notify::new()),
@@ -894,6 +1021,7 @@ mod tests {
             addresses: speedtest::addresses(None),
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_secs(60),
             measure_limit: MEASURE_LIMIT,
             cancel: shared.speedtest_cancel_handle().unwrap_or_default(),
@@ -1008,6 +1136,7 @@ mod tests {
             addresses: vec![custom("http://203.0.113.7:8080/stall")],
             target: target(),
             reply,
+            urls: Vec::new(),
             apply_timeout: Duration::from_secs(5),
             measure_limit: Duration::from_secs(5),
             cancel: shared.speedtest_cancel_handle().unwrap_or_default(),
