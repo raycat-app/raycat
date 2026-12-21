@@ -65,7 +65,7 @@ jobs:
     steps:
       - name: Проверка входных данных
         run: |
-          [[ "$APP" =~ ^[a-z0-9-]+$ && "$PLATFORM" =~ ^[a-z]+$ && "$RELEASE" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "::error::недопустимые входные данные"; exit 1; }
+          [[ "$APP" =~ ^[a-z0-9-]+$ && "$PLATFORM" =~ ^[a-z]+$ && "$RELEASE" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "::error::недопустимые входные данные"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -124,7 +124,7 @@ jobs:
         if: ${{ steps.changes.outputs.changed == 'true' }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "crates/emulation/profiles/$APP/$PLATFORM.toml" | head -n 1)
-          [[ "$version" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "::error::версия профиля не прочитана"; exit 1; }
+          [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "::error::версия профиля не прочитана"; exit 1; }
           if git diff --quiet -- crates/emulation/profiles; then
             title="test: обновить образцы $APP $PLATFORM $version"
           else

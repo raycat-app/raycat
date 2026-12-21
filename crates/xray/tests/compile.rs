@@ -1173,6 +1173,63 @@ fn exits_add_mixed_inbounds_balancers_and_inbound_rules() {
 }
 
 #[test]
+fn exits_require_the_proxy_password_when_auth_is_configured() {
+    let mut settings = base_settings(proxy_with_password());
+    settings.exits = vec![
+        exit(
+            "127.0.0.1:7901",
+            ExitTarget::Subscription("backup".to_owned()),
+        ),
+        exit(
+            "[::1]:7902",
+            ExitTarget::Node {
+                subscription: "main".to_owned(),
+                node: "Узел 2".to_owned(),
+            },
+        ),
+    ];
+    let config = compile(&subscriptions(), &settings).unwrap().config;
+    let tags: Vec<&str> = config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|inbound| inbound["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["proxy-in", "exit-0-in", "exit-1-in"]);
+    assert_eq!(
+        config["inbounds"][0]["settings"],
+        json!({
+            "auth": "password",
+            "accounts": [{"user": "golden-user", "pass": "golden-password"}],
+            "udp": true
+        })
+    );
+    assert_eq!(
+        config["inbounds"][1]["settings"],
+        json!({
+            "auth": "password",
+            "accounts": [{"user": "golden-user", "pass": "golden-password"}],
+            "udp": true,
+            "ip": "127.0.0.1"
+        })
+    );
+    assert_eq!(
+        config["inbounds"][2]["settings"],
+        json!({
+            "auth": "password",
+            "accounts": [{"user": "golden-user", "pass": "golden-password"}],
+            "udp": true,
+            "ip": "::1"
+        })
+    );
+    let exits = format!(
+        "{}{}",
+        config["inbounds"][1]["settings"], config["inbounds"][2]["settings"]
+    );
+    assert!(!exits.contains("noauth"), "{exits}");
+}
+
+#[test]
 fn gateway_exits_match_sources_and_keep_the_loopback_inbound_rule() {
     let mut settings = base_settings(gateway_mode());
     settings.exits = vec![Exit {

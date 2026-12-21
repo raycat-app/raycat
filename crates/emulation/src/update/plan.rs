@@ -371,17 +371,25 @@ fn compute_builds(group: &[Var], parsed: &[Parsed<'_>]) -> Result<BTreeMap<Strin
     for (arch, items) in &by_arch {
         let mut built: Option<Built> = None;
         for item in items {
-            let current = match &item.token {
-                Some(token) => split_token(
+            let current = if let Some(token) = &item.token {
+                split_token(
                     token,
                     group,
                     marker_at.get(arch.as_str()).copied(),
                     tail_len,
-                )?,
-                None => Built {
-                    build: item.artifact.version_code.clone(),
+                )?
+            } else {
+                let Some(version_code) = item.artifact.version_code.clone() else {
+                    bail!(
+                        "в захвате {} нет сборки в User-Agent, а versionCode не найден: \
+                         нужен apk-info.txt (aapt dump badging) или {{build}} в профиле",
+                        item.artifact.dir_name
+                    );
+                };
+                Built {
+                    build: Some(version_code),
                     tail: None,
-                },
+                }
             };
             if built.as_ref().is_some_and(|previous| *previous != current) {
                 bail!("захваты {arch} разных сборок: {built:?} и {current:?}");
@@ -678,6 +686,7 @@ mod tests {
     const WINDOWS: &str = include_str!("../../profiles/happ/windows.toml");
     const ANDROID: &str = include_str!("../../profiles/happ/android.toml");
     const INCY: &str = include_str!("../../profiles/incy/android.toml");
+    const DESKTOP: &str = include_str!("../../profiles/incy/desktop.toml");
 
     // 2026-09-28 12:00:00 UTC: чётное число и по Москве, и в UTC.
     const EVEN_DAY: u64 = 1_790_596_800;
@@ -704,6 +713,11 @@ mod tests {
     fn incy_updated() -> String {
         let text = set(INCY, None, "version", "9.9.9");
         set(&text, Some("builds.any"), "build", "999")
+    }
+
+    fn incy_desktop_updated() -> String {
+        let text = set(DESKTOP, None, "version", "9.9.9");
+        set(&text, Some("builds.any"), "build", "21.0.12.2+1-LTS")
     }
 
     fn shoot(
@@ -890,6 +904,68 @@ mod tests {
         assert!(toml.contains("model = \"sdk_gphone64_x86_64\"\n"), "{toml}");
         assert!(toml.contains("locale = \"en_US\"\n"), "{toml}");
         assert!(!toml.contains("utc_offset_hours"), "{toml}");
+    }
+
+    #[test]
+    fn incy_desktop_profile_takes_the_build_with_plus_from_the_user_agent() {
+        let updated = incy_desktop_updated();
+        let device = Device {
+            hwid: Some("83DAD160-1F6B-F5C3-5B73-CFE247EE4745".to_owned()),
+            locale: "ru_RU".to_owned(),
+            ..Device::from_machine_id(MACHINE_ID)
+        };
+        let artifact = shoot(
+            &updated,
+            Arch::X64,
+            &device,
+            EVEN_DAY,
+            "capture-incy-desktop-x64-9.9.9",
+        );
+        let output = run("incy", Platform::Desktop, DESKTOP, &[artifact]).unwrap();
+        assert_eq!(output.profile_text, updated);
+        assert_eq!(output.captures.len(), 1);
+        assert_eq!(output.captures[0].stem, "incy-9.9.9-desktop");
+        let toml = &output.captures[0].toml;
+        assert!(toml.contains("platform = \"desktop\"\n"), "{toml}");
+        assert!(toml.contains("locale = \"ru_RU\"\n"), "{toml}");
+        assert!(
+            toml.contains("hwid = \"83DAD160-1F6B-F5C3-5B73-CFE247EE4745\"\n"),
+            "{toml}"
+        );
+        assert!(
+            output.summary.contains("incy-9.9.9-desktop"),
+            "{}",
+            output.summary
+        );
+    }
+
+    #[test]
+    fn incy_android_without_version_code_is_an_error() {
+        let updated = incy_updated();
+        let device = Device {
+            model: Some("sdk_gphone64_x86_64".to_owned()),
+            manufacturer: Some("Google".to_owned()),
+            hwid: Some("60C76286-FA42-CA7E-66EC-E0B059F47E23".to_owned()),
+            locale: "en_US".to_owned(),
+            ..Device::from_machine_id(MACHINE_ID)
+        };
+        let artifact = shoot(
+            &updated,
+            Arch::X64,
+            &device,
+            EVEN_DAY,
+            "capture-incy-android-x86_64-9.9.9",
+        );
+        let error = run("incy", Platform::Android, INCY, &[artifact])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("versionCode"), "{error}");
+        assert!(error.contains("apk-info.txt"), "{error}");
+        assert!(
+            error.contains("capture-incy-android-x86_64-9.9.9"),
+            "{error}"
+        );
     }
 
     #[test]

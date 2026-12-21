@@ -1,4 +1,4 @@
-//! Как Happ превращает локаль системы в `X-Device-Locale` и `Accept-Language`.
+//! Как Happ и INCY превращают локаль системы в `X-Device-Locale` и `Accept-Language`.
 
 /// Заголовки, зависящие от локали. `accept_language` есть не у всех правил.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +124,7 @@ fn qt_locale(locale: &str) -> (String, String) {
     (language.to_ascii_uppercase(), format!("{name}{tail}"))
 }
 
-/// Вероятные регионы по CLDR для языков, на которых чаще всего сидят пользователи Happ.
+/// Вероятные регионы по CLDR для языков, на которых чаще всего сидят пользователи Happ и INCY.
 fn likely_region(language: &str) -> Option<&'static str> {
     Some(match language {
         "en" => "US",

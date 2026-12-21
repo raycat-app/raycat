@@ -92,8 +92,8 @@ jobs:
           if [ "$version" = latest ]; then
             version=$(gh release list -R Happ-proxy/happ-desktop --limit 1 --json tagName --jq '.[0].tagName')
           fi
-          [[ "$version" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "неверная версия: $version"; exit 1; }
-          gh release download "$version" -R Happ-proxy/happ-desktop -p "setup-Happ.${ARCH}.exe"
+          [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "неверная версия: $version"; exit 1; }
+          gh release download -R Happ-proxy/happ-desktop -p "setup-Happ.${ARCH}.exe" -- "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Захват
         shell: pwsh
@@ -186,12 +186,16 @@ jobs:
             . .github/capture/releases.sh
             tag=$(latest_stable "$REPO" "$ASSET")
           fi
-          [[ "$tag" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "неверная версия: $tag"; exit 1; }
-          gh release download "$tag" -R "$REPO" -p "$ASSET"
-          aapt=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
-          version=$("$aapt" dump badging "$ASSET" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" | head -1)
-          echo "tag=$tag version=${version:-?}"
-          echo "version=${version:-$tag}" >> "$GITHUB_OUTPUT"
+          [[ "$tag" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "неверная версия: $tag"; exit 1; }
+          gh release download -R "$REPO" -p "$ASSET" -- "$tag"
+          aapt=$(find "$ANDROID_HOME/build-tools" -name aapt 2>/dev/null | sort -V | tail -1)
+          [ -n "$aapt" ] || { echo "не найден aapt в $ANDROID_HOME/build-tools"; exit 1; }
+          badging=$("$aapt" dump badging "$ASSET") || { echo "aapt не прочитал $ASSET"; exit 1; }
+          version=$(printf '%s\n' "$badging" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" | sed -n '1p')
+          version=${version:-$tag}
+          [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "неверная версия приложения: $version"; exit 1; }
+          echo "tag=$tag version=$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -257,10 +261,10 @@ jobs:
           if [ "$tag" = latest ]; then
             tag=$(latest_stable "INCY-DEV/incy-platforms" "incy-linux-x64-portable.zip")
           fi
-          [[ "$tag" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "неверная версия: $tag"; exit 1; }
-          gh release download "$tag" -R INCY-DEV/incy-platforms -p "incy-linux-x64-portable.zip"
+          [[ "$tag" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "неверная версия: $tag"; exit 1; }
+          gh release download -R INCY-DEV/incy-platforms -p "incy-linux-x64-portable.zip" -- "$tag"
           version=$(version_of "$tag")
-          [[ "$version" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "неверная версия приложения: $tag"; exit 1; }
+          [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "неверная версия приложения: $tag"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           unzip -q incy-linux-x64-portable.zip -d app
       - name: Сервер захвата

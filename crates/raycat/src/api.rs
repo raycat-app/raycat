@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -38,6 +38,7 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::speedtest;
+use crate::util::scrub;
 
 /// Сколько обработчик ждёт ответа демона на команду: обновление подписки может идти долго.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
@@ -306,6 +307,7 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         )
         .route("/v1/events", get(events))
         .fallback(not_found)
+        .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(shared)
 }
 
@@ -346,17 +348,52 @@ async fn nodes(State(shared): State<Arc<Shared>>) -> Json<Nodes> {
     Json(nodes)
 }
 
+fn too_large() -> ApiError {
+    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "тело запроса больше 64 КиБ")
+}
+
+/// Тело запроса, ограниченное `DefaultBodyLimit` роутера: лишнее не буферизуется до
+/// `2 МиБ`, а сразу отклоняется с тем же JSON-ответом, что и проверка `parse`.
+struct ApiBody(Bytes);
+
+impl<S> FromRequest<S> for ApiBody
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(request, state)
+            .await
+            .map_err(|rejection| {
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    too_large()
+                } else {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        scrub(&format!("тело запроса не прочитано: {rejection}"), &[]),
+                    )
+                }
+            })?;
+        Ok(Self(bytes))
+    }
+}
+
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
     if body.len() > REQUEST_LIMIT {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "тело запроса больше 64 КиБ",
-        ));
+        return Err(too_large());
     }
     serde_json::from_slice(body).map_err(|error| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
-            format!("тело запроса не разобрано: {error}"),
+            scrub(
+                &format!(
+                    "тело запроса не разобрано: строка {}, столбец {}",
+                    error.line(),
+                    error.column()
+                ),
+                &[],
+            ),
         )
     })
 }
@@ -385,8 +422,8 @@ async fn ask<T: Serialize>(
     }
 }
 
-async fn pin(State(shared): State<Arc<Shared>>, body: Bytes) -> Result<Json<Pinned>, ApiError> {
-    let request: PinRequest = parse(&body)?;
+async fn pin(State(shared): State<Arc<Shared>>, body: ApiBody) -> Result<Json<Pinned>, ApiError> {
+    let request: PinRequest = parse(&body.0)?;
     ask(&shared, |reply| Command::Pin {
         node: Some(request.node),
         reply,
@@ -398,11 +435,18 @@ async fn unpin(State(shared): State<Arc<Shared>>) -> Result<Json<Pinned>, ApiErr
     ask(&shared, |reply| Command::Pin { node: None, reply }).await
 }
 
-async fn update(State(shared): State<Arc<Shared>>, body: Bytes) -> Result<Json<Updates>, ApiError> {
+async fn update(
+    State(shared): State<Arc<Shared>>,
+    body: ApiBody,
+) -> Result<Json<Updates>, ApiError> {
+    let body = &body.0;
+    if body.len() > REQUEST_LIMIT {
+        return Err(too_large());
+    }
     let request: UpdateRequest = if body.iter().all(u8::is_ascii_whitespace) {
         UpdateRequest::default()
     } else {
-        parse(&body)?
+        parse(body)?
     };
     ask(&shared, |reply| Command::Update {
         subscription: request.subscription,
@@ -413,9 +457,9 @@ async fn update(State(shared): State<Arc<Shared>>, body: Bytes) -> Result<Json<U
 
 async fn run_speedtest(
     State(shared): State<Arc<Shared>>,
-    body: Bytes,
+    body: ApiBody,
 ) -> Result<Json<SpeedtestResult>, ApiError> {
-    let request: SpeedtestRequest = parse(&body)?;
+    let request: SpeedtestRequest = parse(&body.0)?;
     speedtest::check(&request)
         .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, message))?;
     if !shared.begin_speedtest(speedtest::runs(request.streams).len()) {
@@ -439,10 +483,13 @@ async fn run_speedtest(
             StatusCode::SERVICE_UNAVAILABLE,
             "демон не ответил на команду",
         )),
-        Err(_) => Err(ApiError::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            "тест скорости не уложился в срок",
-        )),
+        Err(_) => {
+            shared.cancel_speedtest();
+            Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "тест скорости не уложился в срок",
+            ))
+        }
     }
 }
 
@@ -454,9 +501,9 @@ async fn reload(State(shared): State<Arc<Shared>>) -> Result<Json<Reloaded>, Api
 /// Частичное изменение через `PATCH /v1/settings`; размер тела ограничен `REQUEST_LIMIT`.
 async fn patch_settings(
     State(shared): State<Arc<Shared>>,
-    body: Bytes,
+    body: ApiBody,
 ) -> Result<Json<Reloaded>, ApiError> {
-    let patch: SettingsPatch = parse(&body)?;
+    let patch: SettingsPatch = parse(&body.0)?;
     ask(&shared, |reply| Command::Patch { patch, reply }).await
 }
 
@@ -467,17 +514,17 @@ async fn settings(State(shared): State<Arc<Shared>>) -> Result<Json<SettingsView
 
 async fn add_subscription(
     State(shared): State<Arc<Shared>>,
-    body: Bytes,
+    body: ApiBody,
 ) -> Result<Json<Reloaded>, ApiError> {
-    let request: SubscriptionAdd = parse(&body)?;
+    let request: SubscriptionAdd = parse(&body.0)?;
     ask(&shared, |reply| Command::AddSubscription { request, reply }).await
 }
 
 async fn edit_subscription(
     State(shared): State<Arc<Shared>>,
-    body: Bytes,
+    body: ApiBody,
 ) -> Result<Json<Reloaded>, ApiError> {
-    let request: SubscriptionEdit = parse(&body)?;
+    let request: SubscriptionEdit = parse(&body.0)?;
     ask(&shared, |reply| Command::EditSubscription {
         request,
         reply,
@@ -487,9 +534,9 @@ async fn edit_subscription(
 
 async fn remove_subscription(
     State(shared): State<Arc<Shared>>,
-    body: Bytes,
+    body: ApiBody,
 ) -> Result<Json<Reloaded>, ApiError> {
-    let request: SubscriptionRef = parse(&body)?;
+    let request: SubscriptionRef = parse(&body.0)?;
     ask(&shared, |reply| Command::RemoveSubscription {
         request,
         reply,
@@ -503,9 +550,9 @@ async fn routing_rules(State(shared): State<Arc<Shared>>) -> Result<Json<Routing
 
 async fn set_routing_rules(
     State(shared): State<Arc<Shared>>,
-    body: Bytes,
+    body: ApiBody,
 ) -> Result<Json<Reloaded>, ApiError> {
-    let rules: RoutingRules = parse(&body)?;
+    let rules: RoutingRules = parse(&body.0)?;
     ask(&shared, |reply| Command::SetRoutingRules { rules, reply }).await
 }
 
@@ -1113,6 +1160,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parse_errors_hide_links_and_control_characters() {
+        let fixture = fixture();
+        let body = "{\"https://panel.example.com/sub/SECRET1234\\u001b[31m\":true}";
+        let (code, answer) = json(&fixture.socket, "POST", "/v1/pin", body).await;
+        assert_eq!(code, 400, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(!error.contains("SECRET1234"), "{error}");
+        assert!(!error.contains("https://"), "{error}");
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+        assert!(error.contains("не разобрано"), "{error}");
+    }
+
+    #[tokio::test]
     async fn update_takes_an_optional_subscription() {
         let fixture = fixture();
         for body in ["", "{}", r#"{"subscription":"main"}"#] {
@@ -1130,6 +1190,24 @@ mod tests {
         .await;
         assert_eq!(code, 404);
         assert!(answer["error"].as_str().unwrap().contains("nope"));
+    }
+
+    #[tokio::test]
+    async fn a_long_whitespace_update_body_is_refused_before_the_whitespace_shortcut() {
+        let fixture = fixture();
+        let body = " \n\t".repeat(30 * 1024);
+        assert!(body.len() > REQUEST_LIMIT);
+        let (code, answer) = json(&fixture.socket, "POST", "/v1/update", &body).await;
+        assert_eq!(code, 413, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("64 КиБ"),
+            "{answer}"
+        );
+
+        let short = " ".repeat(1024);
+        let (code, answer) = json(&fixture.socket, "POST", "/v1/update", &short).await;
+        assert_eq!(code, 200, "{answer}");
+        assert_eq!(answer["results"][0]["ok"], true);
     }
 
     #[tokio::test]

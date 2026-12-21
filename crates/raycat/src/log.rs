@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use raycat_config::LogLevel;
 
-use crate::util::{format_stamp, local_zone, now_unix, sanitize};
+use crate::util::{format_stamp, local_zone, mask_links, now_unix, sanitize};
 
 const REPEAT_WINDOW: Duration = Duration::from_secs(60);
 
@@ -166,15 +166,29 @@ pub(crate) fn hide(secret: &str, masked: &str) {
     }
 }
 
+/// Готовит сообщение к записи: сначала прячет ссылки (в том числе с управляющими
+/// символами внутри схемы), затем заменяет зарегистрированные секреты от длинных к
+/// коротким (чтобы вложенный URL не утёк хвостом), и только после этого убирает
+/// управляющие символы: иначе перевод строки внутри секрета или ссылки разорвал бы
+/// совпадение и секрет ушёл бы в журнал.
+fn redact_message(text: &str, secrets: &[(String, String)]) -> String {
+    let mut out = mask_links(text);
+    let mut ordered: Vec<&(String, String)> = secrets.iter().collect();
+    ordered.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.chars().count()));
+    for (secret, masked) in ordered {
+        if !secret.is_empty() {
+            out = out.replace(secret.as_str(), masked);
+        }
+    }
+    sanitize(&out)
+}
+
 pub(crate) fn write(level: Level, args: fmt::Arguments<'_>) {
     let mut logger = lock();
     if level > logger.level {
         return;
     }
-    let mut text = sanitize(&args.to_string());
-    for (secret, masked) in &logger.secrets {
-        text = text.replace(secret.as_str(), masked);
-    }
+    let text = redact_message(&args.to_string(), &logger.secrets);
     let lines = logger.dedup.push(Instant::now(), level, text);
     if let Some(tap) = &logger.tap {
         for line in lines.iter().filter(|line| line.level <= Level::Warn) {
@@ -385,5 +399,57 @@ mod tests {
         );
         assert_eq!(Level::from(LogLevel::Debug), Level::Debug);
         assert_eq!(Level::from(LogLevel::Error), Level::Error);
+    }
+
+    #[test]
+    fn secrets_are_replaced_longest_first() {
+        let secrets = [
+            ("SECRET".to_owned(), "short".to_owned()),
+            ("SECRETLONG".to_owned(), "long".to_owned()),
+        ];
+        assert_eq!(redact_message("SECRETLONG", &secrets), "long");
+        assert_eq!(redact_message("SECRET plus", &secrets), "short plus");
+    }
+
+    #[test]
+    fn redaction_happens_before_control_sanitization() {
+        let secrets = [("SEC\nRET".to_owned(), "masked".to_owned())];
+        assert_eq!(
+            redact_message("до SEC\nRET после", &secrets),
+            "до masked после"
+        );
+        let secrets = [("https://host/sub/SECRET".to_owned(), "masked".to_owned())];
+        assert_eq!(
+            redact_message("https://host/sub/SEC\nRET\nхвост", &secrets),
+            "<ссылка скрыта>"
+        );
+    }
+
+    #[test]
+    fn control_modified_and_nested_links_do_not_leak() {
+        let secrets = [
+            (
+                "https://host/sub/SECRET".to_owned(),
+                "https://host/sub/…CRET".to_owned(),
+            ),
+            (
+                "https://host/sub/SECRET/more".to_owned(),
+                "https://host/sub/…more".to_owned(),
+            ),
+        ];
+        for text in [
+            "ошибка https://host/sub/SECRET/more хвост",
+            "ошибка http\ns://host/sub/SECRET/more хвост",
+            "ошибка h\ttps://host/sub/SEC\nRET/more хвост",
+            "ошибка https://host/sub/\nSECRET/more хвост",
+        ] {
+            let out = redact_message(text, &secrets);
+            assert!(!out.contains("SECRET"), "{out}");
+            assert!(!out.contains('\n') && !out.contains('\t'), "{out:?}");
+        }
+        assert_eq!(
+            redact_message("https://host/sub/SECRET/more и хвост", &secrets),
+            "<ссылка скрыта> и хвост"
+        );
     }
 }

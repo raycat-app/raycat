@@ -17,7 +17,7 @@ use super::view::{
 use crate::names::{NameStyle, country_code, display_name, node_reason, node_reason_short};
 use crate::render;
 use crate::term::{Tone, display_width, pad, truncate};
-use crate::util::{format_bytes, format_moment, is_utc};
+use crate::util::{format_bytes, format_moment, is_utc, scrub};
 
 /// Рамка занимает две строки (верх и низ) и два столбца сбоку — по одной ячейке отступа.
 const FRAME: usize = 2;
@@ -344,7 +344,7 @@ fn node_row(inner: &mut Canvas<'_>, app: &App, node: &CurrentNode, xray: &XraySt
         + display_width(DOT) * kept.len().saturating_sub(1);
     let at = inner.width.saturating_sub(right);
     inner.chain(0, at, DOT, kept, inner.width);
-    let name = format!("► {}", display_name(&node.name, app.names));
+    let name = format!("► {}", display_name(&scrub(&node.name, &[]), app.names));
     let room = at.saturating_sub(GAP);
     inner.put(0, 0, &truncate(&name, room), room, Tone::Bold);
 }
@@ -995,7 +995,11 @@ fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec
     let security = security_text(node.security.as_deref());
     let latency = render::latency_text(node.latency_ms);
     let mut lines: Vec<Vec<Seg>> = vec![
-        vec![Seg::new(display_name(&node.name, app.names), Tone::Bold, 0)],
+        vec![Seg::new(
+            display_name(&scrub(&node.name, &[]), app.names),
+            Tone::Bold,
+            0,
+        )],
         vec![
             Seg::new("[p] закрепить", Tone::Bold, 0),
             Seg::new("[t] тест скорости", Tone::Bold, 0),
@@ -1049,7 +1053,7 @@ fn node_lines(node: &Node, app: &App, speed: Option<Speed>, width: usize) -> Vec
     if let Some(error) = node.last_error.as_deref() {
         lines.push(Vec::new());
         lines.push(vec![Seg::new("Ошибка полностью:", Tone::Dim, 0)]);
-        for line in wrap(error, width, usize::MAX) {
+        for line in wrap(&scrub(error, &[]), width, usize::MAX) {
             lines.push(vec![Seg::new(line, Tone::Dim, 0)]);
         }
     }
@@ -1593,7 +1597,7 @@ fn sub_detail_lines(
         .filter(|node| node.subscription == sub.name && node.status == NodeStatus::Alive)
         .count();
     let provider = match sub.title.as_deref().filter(|title| !title.is_empty()) {
-        Some(title) => display_name(title, app.names),
+        Some(title) => display_name(&scrub(title, &[]), app.names),
         None => "не указан".to_owned(),
     };
     let (traffic, traffic_tone) = match sub.used_bytes {
@@ -1649,7 +1653,7 @@ fn sub_detail_lines(
     if let Some(announce) = &sub.announce {
         lines.push(Vec::new());
         lines.extend(announce_lines(
-            &display_name(announce, app.names),
+            &display_name(&scrub(announce, &[]), app.names),
             inner_width,
         ));
     }
@@ -1657,7 +1661,7 @@ fn sub_detail_lines(
     match &sub.last_error {
         Some(error) if full_error => {
             lines.push(vec![Seg::new("Ошибка полностью:", Tone::Red, 0)]);
-            for line in wrap(error, inner_width, usize::MAX) {
+            for line in wrap(&scrub(error, &[]), inner_width, usize::MAX) {
                 lines.push(vec![Seg::new(line, Tone::Red, 0)]);
             }
         }

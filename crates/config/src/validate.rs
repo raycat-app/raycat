@@ -6,7 +6,10 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use raycat_netfilter::{Cidr, MAX_LAN_SUBNETS, interface_name_problem, lan_subnet_problem};
+use raycat_netfilter::{
+    Cidr, DEFAULT_TPROXY_PORT, MAX_LAN_SUBNETS, NETFILTER_LOCK_PORT, interface_name_problem,
+    lan_subnet_problem,
+};
 
 use crate::envvars;
 use crate::error::{Error, Problems};
@@ -726,9 +729,13 @@ fn listen(raw: &Raw, p: &mut Problems) -> SocketAddr {
     parsed(&field, value, parse_listen, LISTEN_HINT, p).unwrap_or(DEFAULT_LISTEN)
 }
 
-/// Интерфейс и подсети проверяются и применяются только в шлюзе с `lan = true`.
+/// Интерфейс и содержимое подсетей проверяются и применяются только в шлюзе с
+/// `lan = true`. Количество подсетей сверяется со схемой всегда, когда поле задано.
 fn lan(raw: &Raw, mode: &Mode, p: &mut Problems) -> Lan {
     if !matches!(mode, Mode::Gateway { lan: true, .. }) {
+        if let Some(list) = raw.mode.lan_subnets.as_deref() {
+            lan_subnets_count(list, p);
+        }
         return Lan::default();
     }
     let interface = match raw.mode.lan_interface.as_deref() {
@@ -894,12 +901,20 @@ fn warnings(raw: &Raw, mode: &Mode) -> Vec<String> {
     list
 }
 
-fn lan_subnets(list: &[String], p: &mut Problems) -> Vec<Cidr> {
+fn lan_subnets_count(list: &[String], p: &mut Problems) -> bool {
     if list.is_empty() || list.len() > MAX_LAN_SUBNETS {
         p.add(
             "mode.lan_subnets",
             format!("нужно от 1 до {MAX_LAN_SUBNETS} подсетей"),
         );
+        false
+    } else {
+        true
+    }
+}
+
+fn lan_subnets(list: &[String], p: &mut Problems) -> Vec<Cidr> {
+    if !lan_subnets_count(list, p) {
         return Vec::new();
     }
     list.iter()
@@ -990,9 +1005,14 @@ fn exit_listen(
         Mode::Proxy { listen } if listen.port() == addr.port() => {
             Some(format!("порт {} уже занят mode.listen", addr.port()))
         }
-        Mode::Gateway { .. } if addr.port() == raycat_netfilter::DEFAULT_TPROXY_PORT => Some(
-            format!("порт {} занят прозрачным перехватом шлюза", addr.port()),
-        ),
+        Mode::Gateway { .. } if addr.port() == DEFAULT_TPROXY_PORT => Some(format!(
+            "порт {} занят прозрачным перехватом шлюза",
+            addr.port()
+        )),
+        Mode::Gateway { .. } if addr.port() == NETFILTER_LOCK_PORT => Some(format!(
+            "порт {} занят блокировкой netfilter шлюза, выберите другой порт",
+            addr.port()
+        )),
         _ => None,
     };
     if let Some(message) = conflict {
@@ -1096,6 +1116,15 @@ fn exit_sources(
                 continue;
             }
         };
+        if matches!(mode, Mode::Gateway { .. }) && !net.is_ipv4() {
+            p.add(
+                field,
+                format!(
+                    "источник {net}: в режиме gateway источники exit поддерживаются только в IPv4, IPv6 через TPROXY не перехватывается"
+                ),
+            );
+            continue;
+        }
         if let Some((owner, other)) = known
             .iter()
             .find(|(_, other)| other.contains(&net) || net.contains(other))

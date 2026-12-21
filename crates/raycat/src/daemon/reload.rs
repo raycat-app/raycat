@@ -3,23 +3,26 @@
 //! xray собирается из кэша, и xray перезапускается, только если его конфиг изменился.
 //! Остальные ключи демон держит прежними до перезапуска (см. `restart_keys`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use raycat_config::edit::{self, Change, Target};
 use raycat_config::{Action, Config, Env, LogLevel, Mode, Subscription, format_duration};
+use raycat_netfilter::Rules;
 use raycat_proto::{
     Reloaded, RoutingRuleSpec, RoutingRules, SettingChange, SettingItem, SettingValue,
     SettingsPatch, SettingsView, SubscriptionAdd, SubscriptionEdit, SubscriptionRef,
     XHTTP_PROVIDER,
 };
+use raycat_select::Selector;
 use tokio::time::Instant;
 use toml_edit::Value;
 
-use super::{Daemon, Sub, stored_pin};
+use super::{Daemon, Restart, Sub, stored_pin};
 use crate::api::Refusal;
-use crate::log::{self, warn};
+use crate::log::{self, Latch, warn};
 use crate::paths;
 use crate::plan;
 use crate::schedule;
@@ -177,23 +180,40 @@ pub(crate) fn restart_keys(old: &Config, new: &Config) -> Vec<String> {
 /// файла, ключи из `restart_keys` остаются прежними.
 pub(crate) fn effective(old: &Config, new: &Config) -> Config {
     let mut next = old.clone();
+    let same_composition = same_names(old, new);
+    let deferred_mode = is_proxy(old.mode) != is_proxy(new.mode)
+        || matches!(
+            (old.mode, new.mode),
+            (Mode::Proxy { listen: before }, Mode::Proxy { listen: after }) if before != after
+        );
+    // Выходы и локальная сеть проверялись вместе с текущими режимом и составом подписок.
+    // Если смена режима/адреса или состава отложена до перезапуска, новые выходы и [lan]
+    // могут конфликтовать со старыми портами или ссылаться на ещё не активные подписки.
+    let keep_exits_and_lan = deferred_mode || !same_composition;
     next.selection = new.selection.clone();
     next.routing = new.routing.clone();
-    next.exits.clone_from(&new.exits);
+    if !keep_exits_and_lan {
+        next.exits.clone_from(&new.exits);
+        next.lan = new.lan.clone();
+    }
     next.log = new.log;
-    next.lan = new.lan.clone();
     next.warnings.clone_from(&new.warnings);
     next.xray.xhttp_connections = new.xray.xhttp_connections;
     next.mode = match (old.mode, new.mode) {
-        (Mode::Gateway { .. }, Mode::Gateway { kill_switch, lan }) => {
-            Mode::Gateway { kill_switch, lan }
+        (Mode::Gateway { lan: old_lan, .. }, Mode::Gateway { kill_switch, lan }) => {
+            // Переключатель kill_switch применяется на лету, а флаг LAN вместе с [lan]
+            // и выходами ждёт перезапуска режима или состава подписок.
+            Mode::Gateway {
+                kill_switch,
+                lan: if keep_exits_and_lan { old_lan } else { lan },
+            }
         }
         (Mode::Proxy { listen: before }, Mode::Proxy { listen: after }) if before == after => {
             new.mode
         }
         _ => old.mode,
     };
-    if same_names(old, new) {
+    if same_composition {
         next.subscriptions = new
             .subscriptions
             .iter()
@@ -331,7 +351,173 @@ fn item(text: &str, target: Target, key: &'static str, value: SettingValue) -> S
     }
 }
 
+/// Что было у подписки до применения настроек: источник и расписание.
+struct SubSnapshot {
+    name: String,
+    source: Arc<Source>,
+    due: Option<Instant>,
+    next_update: Option<u64>,
+    interval_epoch: u64,
+}
+
+/// Снимок изменяемого `apply_config` состояния для отката при ошибке `reconcile`.
+struct ApplySnapshot {
+    config: Config,
+    gateway: Option<Rules>,
+    selector: Selector,
+    subs: Vec<SubSnapshot>,
+    next_select: Instant,
+    applied: Option<Vec<u8>>,
+    applied_nodes: usize,
+    restart: Restart,
+    xray_current: bool,
+    provider_digest: Option<u64>,
+    plan_problem: Latch,
+    udp_buffers_checked: bool,
+    log_level: LogLevel,
+    node_details: HashMap<String, super::details::Details>,
+}
+
 impl Daemon {
+    fn capture_apply_snapshot(&self) -> ApplySnapshot {
+        ApplySnapshot {
+            config: self.config.clone(),
+            gateway: self.gateway.clone(),
+            selector: self.selector.clone(),
+            subs: self
+                .subs
+                .iter()
+                .map(|sub| SubSnapshot {
+                    name: sub.source.name().to_owned(),
+                    source: Arc::clone(&sub.source),
+                    due: sub.due,
+                    next_update: sub.next_update,
+                    interval_epoch: sub.interval_epoch,
+                })
+                .collect(),
+            next_select: self.next_select,
+            applied: self.applied.clone(),
+            applied_nodes: self.applied_nodes,
+            restart: self.restart,
+            xray_current: self.xray_current,
+            provider_digest: self.provider_digest,
+            plan_problem: self.plan_problem.clone(),
+            udp_buffers_checked: self.udp_buffers_checked,
+            log_level: self.config.log.level,
+            node_details: self.node_details.clone(),
+        }
+    }
+
+    /// Возвращает состояние к снимку. Правила перехвата возвращаются отдельной обратной
+    /// заменой netfilter; если она не удалась, поле `gateway` не подменяется, чтобы не
+    /// скрывать фактически оставшиеся новые правила.
+    async fn rollback_apply(
+        &mut self,
+        snapshot: ApplySnapshot,
+        gateway_changed: bool,
+    ) -> Option<String> {
+        let gateway_error = if gateway_changed {
+            let current = self.gateway.clone();
+            let previous = snapshot.gateway.clone();
+            let result = match (current.as_ref(), previous.as_ref()) {
+                (Some(new), Some(old)) => self.replace_gateway(new, old).await,
+                (Some(new), None) => self.remove_gateway(new).await,
+                (None, Some(old)) => self.install_gateway(old).await,
+                (None, None) => Ok(()),
+            };
+            result.err().map(|error| format!("{error:#}"))
+        } else {
+            None
+        };
+        let ApplySnapshot {
+            config,
+            gateway,
+            selector,
+            subs,
+            next_select,
+            applied,
+            applied_nodes,
+            restart,
+            xray_current,
+            provider_digest,
+            plan_problem,
+            udp_buffers_checked,
+            log_level,
+            node_details,
+        } = snapshot;
+        let mut store_restore = Vec::new();
+        for old in &subs {
+            if let Some(sub) = self
+                .subs
+                .iter_mut()
+                .find(|sub| sub.source.name() == old.name)
+            {
+                if sub.next_update != old.next_update {
+                    store_restore.push((old.name.clone(), old.next_update.unwrap_or(0)));
+                }
+                sub.source = Arc::clone(&old.source);
+                sub.due = old.due;
+                sub.next_update = old.next_update;
+                sub.interval_epoch = old.interval_epoch;
+            }
+        }
+        self.subs.sort_by_key(|sub| {
+            subs.iter()
+                .position(|old| old.name == sub.source.name())
+                .unwrap_or(usize::MAX)
+        });
+        for (name, next) in store_restore {
+            if let Err(error) = self.store.update_next_update(&name, next) {
+                warn!("подписка «{name}»: не удалось вернуть прежнее расписание: {error:#}");
+            }
+        }
+        if gateway_error.is_none() {
+            self.gateway = gateway;
+        }
+        self.config = config;
+        self.selector = selector;
+        self.next_select = next_select;
+        self.applied = applied;
+        self.applied_nodes = applied_nodes;
+        self.restart = restart;
+        self.xray_current = xray_current;
+        self.provider_digest = provider_digest;
+        self.plan_problem = plan_problem;
+        self.udp_buffers_checked = udp_buffers_checked;
+        self.node_details = node_details;
+        log::init(log_level.into());
+        gateway_error
+    }
+
+    /// Правила перехвата, которые нужны действующему `effective`-конфигу. Если секция
+    /// `[lan]` не менялась, уже определённая сеть переиспользуется без новых `ip`/`/proc`
+    /// запросов; иначе расчёт уходит в blocking-задачу с дедлайном netfilter.
+    async fn target_gateway_rules(&mut self, effective: &Config) -> Result<Option<Rules>, Refusal> {
+        let reuse_rules = effective.lan == self.config.lan
+            && match effective.mode {
+                Mode::Proxy { .. } | Mode::Gateway { lan: false, .. } => true,
+                Mode::Gateway { lan: true, .. } => self
+                    .gateway
+                    .as_ref()
+                    .and_then(|rules| rules.lan.as_ref())
+                    .is_some(),
+            };
+        if reuse_rules {
+            plan::gateway_rules_reusing(effective, self.gateway.as_ref())
+                .map_err(|error| Refusal::Invalid(format!("{error:#}")))
+        } else {
+            let config = effective.clone();
+            self.netfilter
+                .run(
+                    "расчёт правил перехвата",
+                    super::NETFILTER_TIMEOUT,
+                    move |deadline| plan::gateway_rules_until(&config, deadline),
+                )
+                .await
+                .map_err(|error| Refusal::Invalid(format!("{error:#}")))
+        }
+    }
+
     /// Применяет проверенный конфиг. Ключи на лету — сразу; остальные попадают в ответ.
     pub(super) async fn apply_config(&mut self, next: &Config) -> Result<Reloaded, Refusal> {
         let restart_required = restart_keys(&self.config, next);
@@ -347,32 +533,7 @@ impl Daemon {
         // забираем её результат до расчёта и замены правил.
         self.finish_guard().await;
         let previous_config = self.config.clone();
-        // Если секция [lan] не менялась, уже определённая сеть переиспользуется без
-        // новых `ip`/`/proc` запросов. Иначе расчёт уходит в blocking-задачу с общим
-        // дедлайном netfilter, а не выполняется синхронно в потоке рантайма.
-        let reuse_rules = effective.lan == self.config.lan
-            && match effective.mode {
-                Mode::Proxy { .. } | Mode::Gateway { lan: false, .. } => true,
-                Mode::Gateway { lan: true, .. } => self
-                    .gateway
-                    .as_ref()
-                    .and_then(|rules| rules.lan.as_ref())
-                    .is_some(),
-            };
-        let rules = if reuse_rules {
-            plan::gateway_rules_reusing(&effective, self.gateway.as_ref())
-                .map_err(|error| Refusal::Invalid(format!("{error:#}")))?
-        } else {
-            let config = effective.clone();
-            self.netfilter
-                .run(
-                    "расчёт правил перехвата",
-                    super::NETFILTER_TIMEOUT,
-                    move |deadline| plan::gateway_rules_until(&config, deadline),
-                )
-                .await
-                .map_err(|error| Refusal::Invalid(format!("{error:#}")))?
-        };
+        let rules = self.target_gateway_rules(&effective).await?;
         // Источники собираются по имени подписки: позиция в `self.subs` здесь ещё старая.
         let mut sources: Vec<(String, Arc<Source>)> = Vec::new();
         for sub in &self.subs {
@@ -388,9 +549,11 @@ impl Daemon {
                 sources.push((name.to_owned(), Arc::new(source)));
             }
         }
+        let snapshot = self.capture_apply_snapshot();
         // Новые правила встают до того, как старые сняты: иначе трафик на время идёт мимо
         // kill switch. Если замена не удалась, старые правила, конфиг и порядок подписок
         // остаются как были.
+        let mut gateway_changed = false;
         if rules != self.gateway {
             #[cfg(test)]
             {
@@ -407,6 +570,7 @@ impl Daemon {
             };
             changed.map_err(|error| Refusal::Unavailable(format!("{error:#}")))?;
             self.gateway = rules;
+            gateway_changed = true;
         }
         for (name, source) in sources {
             if let Some(sub) = self.subs.iter_mut().find(|sub| sub.source.name() == name) {
@@ -431,7 +595,25 @@ impl Daemon {
         self.next_select = Instant::now();
         self.reschedule_subscriptions(&previous_config, &effective);
         self.config = effective;
-        let xray_restart = self.reconcile()?;
+        let xray_restart = match self.reconcile() {
+            Ok(restart) => restart,
+            Err(error) => {
+                let rollback_error = self.rollback_apply(snapshot, gateway_changed).await;
+                return Err(match rollback_error {
+                    Some(text) => {
+                        let original = match error {
+                            Refusal::NotFound(text)
+                            | Refusal::Invalid(text)
+                            | Refusal::Unavailable(text) => text,
+                        };
+                        Refusal::Unavailable(format!(
+                            "{original}; не удалось вернуть прежние правила перехвата: {text}"
+                        ))
+                    }
+                    None => error,
+                });
+            }
+        };
         Ok(Reloaded {
             changed: true,
             xray_restart,
@@ -860,5 +1042,93 @@ mod tests {
             panic!("ожидался отказ Unavailable");
         };
         assert_eq!(text, "сохранено, но не применено: плохо");
+    }
+
+    fn parsed(text: &str) -> Config {
+        Config::from_toml_str(text, &Env::new()).unwrap()
+    }
+
+    const SUB_A: &str = "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n";
+
+    #[test]
+    fn effective_keeps_old_exits_and_lan_when_mode_or_composition_is_deferred() {
+        let old = parsed(&format!(
+            "{SUB_A}\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7891\"\n\n[[exit]]\nname = \"old\"\nlisten = \"127.0.0.1:7892\"\nsubscription = \"a\"\n"
+        ));
+        let new = parsed(&format!(
+            "{SUB_A}\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7890\"\n\n[[exit]]\nname = \"new\"\nlisten = \"127.0.0.1:7891\"\nsubscription = \"a\"\n"
+        ));
+        assert_eq!(restart_keys(&old, &new), ["mode.listen"]);
+        let merged = effective(&old, &new);
+        assert_eq!(merged.mode, old.mode);
+        assert_eq!(merged.exits, old.exits);
+        assert_eq!(merged.lan, old.lan);
+        let ports = plan::reserved_ports(&merged);
+        assert_eq!(ports.len(), 2);
+        assert!(ports.contains(&7891));
+        assert!(ports.contains(&7892));
+        assert!(!ports.contains(&7890));
+
+        let old_gateway = parsed(&format!(
+            "{SUB_A}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [\"192.168.10.0/24\"]\n\n[[exit]]\nname = \"old\"\nlisten = \"127.0.0.1:7892\"\nsubscription = \"a\"\n"
+        ));
+        let new_gateway = parsed(&format!(
+            "{SUB_A}[[subscription]]\nname = \"b\"\nurl = \"https://b.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [\"192.168.20.0/24\"]\n\n[[exit]]\nname = \"new\"\nlisten = \"127.0.0.1:7893\"\nsources = [\"192.168.20.10/32\"]\nsubscription = \"b\"\n"
+        ));
+        assert!(
+            restart_keys(&old_gateway, &new_gateway)
+                .iter()
+                .any(|key| key.contains("состав"))
+        );
+        let merged = effective(&old_gateway, &new_gateway);
+        assert_eq!(merged.mode, old_gateway.mode);
+        assert_eq!(merged.exits, old_gateway.exits);
+        assert_eq!(merged.lan, old_gateway.lan);
+        assert_eq!(merged.subscriptions, old_gateway.subscriptions);
+    }
+
+    #[test]
+    fn deferred_composition_keeps_the_old_gateway_lan_flag_in_both_directions() {
+        let old_off = parsed(&format!(
+            "{SUB_A}\n[mode]\ntype = \"gateway\"\nlan = false\nkill_switch = true\n"
+        ));
+        let new_on = parsed(&format!(
+            "{SUB_A}[[subscription]]\nname = \"b\"\nurl = \"https://b.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [\"192.168.20.0/24\"]\nkill_switch = false\n"
+        ));
+        assert!(
+            restart_keys(&old_off, &new_on)
+                .iter()
+                .any(|key| key.contains("состав"))
+        );
+        let merged = effective(&old_off, &new_on);
+        assert_eq!(
+            merged.mode,
+            Mode::Gateway {
+                kill_switch: false,
+                lan: false,
+            },
+            "состав подписок отложен: старый lan остаётся, живой kill_switch применяется"
+        );
+        assert_eq!(merged.lan, old_off.lan);
+        assert_eq!(merged.exits, old_off.exits);
+        assert_eq!(merged.subscriptions, old_off.subscriptions);
+
+        let old_on = parsed(&format!(
+            "{SUB_A}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [\"192.168.10.0/24\"]\nkill_switch = false\n"
+        ));
+        let new_off = parsed(&format!(
+            "{SUB_A}[[subscription]]\nname = \"b\"\nurl = \"https://b.example.com/sub/token1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"gateway\"\nlan = false\nkill_switch = true\n"
+        ));
+        let merged = effective(&old_on, &new_off);
+        assert_eq!(
+            merged.mode,
+            Mode::Gateway {
+                kill_switch: true,
+                lan: true,
+            },
+            "обратное направление: lan=true тоже остаётся до перезапуска"
+        );
+        assert_eq!(merged.lan, old_on.lan);
+        assert_eq!(merged.exits, old_on.exits);
     }
 }

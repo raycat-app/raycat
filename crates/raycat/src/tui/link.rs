@@ -12,7 +12,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
 
-use super::app::{Edit, Effect, Msg, Snapshot, SubscriptionAction};
+use super::app::{ApplyOutcome, Edit, Effect, Msg, Snapshot, SubscriptionAction};
 use super::prefs::{self, Prefs};
 use crate::client::{Client, EventStream};
 
@@ -307,17 +307,17 @@ pub(super) async fn check_change(client: &Client, edit: Edit) -> Msg {
 }
 
 /// Сохранение изменения; заодно берутся свежие настройки для формы и исключений.
+/// Успешный `PATCH` остаётся успешным, даже если последующий `GET` настроек не удался.
 pub(super) async fn apply_change(client: &Client, edit: Edit) -> Msg {
     let patch = SettingsPatch {
         changes: edit.changes.clone(),
         dry_run: false,
     };
     let result = match client.settings_patch(&patch).await {
-        Ok(reloaded) => client
-            .settings()
-            .await
-            .map(|view| (reloaded, view))
-            .map_err(|error| error.to_string()),
+        Ok(reloaded) => {
+            let view = client.settings().await.map_err(|error| error.to_string());
+            Ok(ApplyOutcome { reloaded, view })
+        }
         Err(error) => Err(error.to_string()),
     };
     Msg::Applied { edit, result }
@@ -354,7 +354,7 @@ async fn save_prefs(path: Option<&Path>, value: Prefs) -> Result<(), String> {
 mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{UnixListener, UnixStream};
@@ -374,6 +374,7 @@ mod tests {
         events: broadcast::Sender<String>,
         status_calls: Arc<AtomicUsize>,
         requests: Arc<Mutex<Vec<String>>>,
+        settings_fail: Arc<AtomicBool>,
         task: JoinHandle<()>,
     }
 
@@ -452,6 +453,7 @@ mod tests {
         status_calls: Arc<AtomicUsize>,
         requests: Arc<Mutex<Vec<String>>>,
         keep: bool,
+        settings_fail: bool,
     ) {
         let request = read_request(&mut stream).await;
         requests.lock().unwrap().push(request.clone());
@@ -475,20 +477,39 @@ mod tests {
                 )
                 .await;
             }
+            ("PATCH", "/v1/settings") => {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"changed":true,"xray_restart":false,"restart_required":[]}"#,
+                )
+                .await;
+            }
+            ("GET", "/v1/settings") if settings_fail => {
+                respond(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    r#"{"error":"настройки временно недоступны"}"#,
+                )
+                .await;
+            }
+            ("GET", "/v1/settings") => respond(&mut stream, "200 OK", r#"{"items":[]}"#).await,
             _ => respond(&mut stream, "404 Not Found", r#"{"error":"нет пути"}"#).await,
         }
     }
 
     fn start(socket: PathBuf, keep: bool) -> Fake {
         let listener = UnixListener::bind(&socket).unwrap();
-        let (events, _) = broadcast::channel(16);
+        let events = broadcast::channel(16).0;
         let status_calls = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let settings_fail = Arc::new(AtomicBool::new(false));
         let task = {
-            let (events, status_calls, requests) = (
+            let (events, status_calls, requests, settings_fail) = (
                 events.clone(),
                 Arc::clone(&status_calls),
                 Arc::clone(&requests),
+                Arc::clone(&settings_fail),
             );
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
@@ -498,6 +519,7 @@ mod tests {
                         Arc::clone(&status_calls),
                         Arc::clone(&requests),
                         keep,
+                        settings_fail.load(Ordering::SeqCst),
                     ));
                 }
             })
@@ -507,6 +529,7 @@ mod tests {
             events,
             status_calls,
             requests,
+            settings_fail,
             task,
         }
     }
@@ -706,5 +729,48 @@ mod tests {
         assert!(requests[0].ends_with(r#"{"node":"main/NL-1"}"#));
         assert!(requests[1].starts_with("DELETE /v1/pin "));
         assert!(requests[2].ends_with(r#"{"subscription":"main"}"#));
+    }
+
+    #[tokio::test]
+    async fn a_saved_change_keeps_the_reloaded_result_when_the_refresh_fails() {
+        let temp = TempDir::new("link-apply");
+        let fake = start(temp.path().join("raycat.sock"), true);
+        fake.settings_fail.store(true, Ordering::SeqCst);
+        let client = Client::new(fake.socket.clone());
+        let edit = Edit {
+            changes: vec![raycat_proto::SettingChange {
+                table: Some("routing".to_owned()),
+                subscription: None,
+                key: "ru_direct".to_owned(),
+                value: raycat_proto::SettingValue::Bool(true),
+            }],
+            done: "Россия напрямую: вкл".to_owned(),
+            row: Some(0),
+            warn: None,
+        };
+        let Msg::Applied {
+            edit: returned,
+            result,
+        } = perform(&client, Effect::Apply(edit.clone()), None).await
+        else {
+            panic!("ожидался итог сохранения");
+        };
+        assert_eq!(returned, edit);
+        let outcome = result.expect("PATCH выполнен, даже если GET не удался");
+        assert!(outcome.reloaded.changed);
+        assert!(outcome.view.is_err(), "{:?}", outcome.view);
+        let requests = fake.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("PATCH /v1/settings ")),
+            "{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("GET /v1/settings ")),
+            "{requests:?}"
+        );
     }
 }

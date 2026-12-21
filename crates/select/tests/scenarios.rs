@@ -1009,3 +1009,145 @@ fn a_fresh_speed_measurement_switches_on_the_next_step_and_explains_it() {
     let stale = step(&mut selector, 100 + 6 * 3_600 + 1, healthy());
     assert_eq!(stale.selected.as_deref(), Some("a2"));
 }
+
+#[test]
+fn fresh_speed_ordering_prevents_latency_gain_oscillation() {
+    let mut selector = selector();
+    // NL-1 быстрее по свежему замеру скорости, NL-2 — по задержке.
+    selector.set_speeds([speed("main/NL-1", 100, 100), speed("main/NL-2", 10, 100)]);
+    let probe = [up(100), up(30), up(150), up(80)];
+    let mut rows: Vec<Row> = vec![(100, probe, "a1", true)];
+    rows.extend((110..=250).step_by(10).map(|at| (at, probe, "a1", false)));
+    let last = drive(&mut selector, &rows);
+    assert_eq!(
+        last.reason,
+        Reason::Kept {
+            node: "NL-1".into()
+        }
+    );
+}
+
+#[test]
+fn equal_fresh_speeds_keep_latency_failover_after_two_checks() {
+    let mut selector = selector();
+    selector.set_speeds([speed("main/NL-1", 50, 100), speed("main/NL-2", 50, 100)]);
+    let quick = [up(100), up(30), up(150), up(80)];
+    let switched = drive(
+        &mut selector,
+        &[
+            (100, healthy(), "a1", true),
+            (110, quick, "a1", false),
+            (120, quick, "a2", true),
+        ],
+    );
+    assert_eq!(
+        switched.reason,
+        Reason::Faster {
+            from: "NL-1".into(),
+            to: "NL-2".into(),
+            from_ms: 100,
+            to_ms: 30,
+        }
+    );
+}
+
+#[test]
+fn stale_speed_measurements_do_not_block_latency_failover() {
+    let mut selector = Selector::new(
+        Settings {
+            speed_ttl: secs(60),
+            ..settings()
+        },
+        nodes(),
+    );
+    selector.set_speeds([speed("main/NL-1", 100, 0), speed("main/NL-2", 10, 0)]);
+    let quick = [up(100), up(30), up(150), up(80)];
+    let switched = drive(
+        &mut selector,
+        &[
+            (100, healthy(), "a1", true),
+            (110, quick, "a1", false),
+            (120, quick, "a2", true),
+        ],
+    );
+    assert!(matches!(switched.reason, Reason::Faster { .. }));
+}
+
+#[test]
+fn a_future_speed_measurement_is_not_fresh_until_the_clock_catches_up() {
+    let mut selector = selector();
+    selector.set_speeds([speed("main/NL-1", 20, 200), speed("main/NL-2", 100, 200)]);
+    let decision = step(&mut selector, 100, healthy());
+    assert_eq!(decision.selected.as_deref(), Some("a1"));
+    assert_eq!(
+        decision.reason,
+        Reason::Chosen {
+            node: "NL-1".into()
+        }
+    );
+
+    let caught_up = step(&mut selector, 200, healthy());
+    assert_eq!(caught_up.selected.as_deref(), Some("a2"));
+    assert_eq!(
+        caught_up.reason,
+        Reason::FasterSpeed {
+            from: "NL-1".into(),
+            to: "NL-2".into(),
+            from_bps: 20_000_000,
+            to_bps: 100_000_000,
+        }
+    );
+}
+
+#[test]
+fn a_clock_rollback_ignores_speeds_and_accepts_earlier_health() {
+    let mut selector = selector();
+    selector.set_speeds([speed("main/NL-1", 10, 100), speed("main/NL-2", 100, 100)]);
+    let fresh = step(&mut selector, 100, healthy());
+    assert_eq!(fresh.selected.as_deref(), Some("a2"));
+
+    // Часы ушли назад до времени замеров: они снова из будущего и не тянут
+    // выбор обратно на NL-2, но проверка с меньшим временем принимается как новая.
+    let slower_latency = [up(100), up(200), up(150), up(80)];
+    let first = step(&mut selector, 50, slower_latency);
+    assert_eq!(first.selected.as_deref(), Some("a2"));
+    assert!(!first.changed);
+    assert_eq!(
+        first.reason,
+        Reason::Kept {
+            node: "NL-2".into()
+        }
+    );
+    let snapshot = selector.snapshot(secs(50));
+    assert_eq!(node(&snapshot, "a2").latency_ms, Some(200));
+
+    // После двух выгодных по задержке проверок срабатывает обычное переключение.
+    let second = step(&mut selector, 51, slower_latency);
+    assert_eq!(second.selected.as_deref(), Some("a1"));
+    assert_eq!(
+        second.reason,
+        Reason::Faster {
+            from: "NL-2".into(),
+            to: "NL-1".into(),
+            from_ms: 200,
+            to_ms: 100,
+        }
+    );
+}
+
+#[test]
+fn repeated_health_timestamp_is_ignored_but_earlier_one_is_a_new_check() {
+    let mut selector = selector();
+    drive(&mut selector, &[(100, healthy(), "a1", true)]);
+
+    let rolled_back = step(&mut selector, 50, [DOWN, up(120), up(150), up(80)]);
+    assert_eq!(rolled_back.selected.as_deref(), Some("a1"));
+    let snapshot = selector.snapshot(secs(50));
+    assert_eq!(node(&snapshot, "a1").failures, 1);
+    assert_eq!(node(&snapshot, "a1").last_error.as_deref(), Some("timeout"));
+
+    let repeated = step(&mut selector, 50, [DOWN, up(120), up(150), up(80)]);
+    assert_eq!(repeated.selected.as_deref(), Some("a1"));
+    let snapshot = selector.snapshot(secs(50));
+    assert_eq!(node(&snapshot, "a1").failures, 1);
+}

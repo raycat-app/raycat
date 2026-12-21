@@ -78,8 +78,11 @@ fn check_authority(authority: &str) -> Result<(), &'static str> {
 }
 
 /// `https://хост/…abcd`: хост и четыре последних символа пути, без запроса.
+/// Управляющие символы убираются из всех частей: маска попадает в сообщения об
+/// ошибках проверки настроек и не должна нести ANSI-последовательности.
 pub(crate) fn mask(url: &str) -> String {
-    let url = url.trim();
+    let cleaned: String = url.chars().filter(|c| !c.is_control()).collect();
+    let url = cleaned.trim();
     let split = url.split_once("://").filter(|(scheme, _)| {
         !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic())
     });
@@ -177,5 +180,35 @@ mod tests {
         assert_eq!(mask("just-a-token-1234"), "…1234");
         assert_eq!(mask(""), "…");
         assert_eq!(mask("ab"), "…ab");
+    }
+
+    #[test]
+    fn mask_strips_control_characters_from_scheme_host_and_tail() {
+        assert_eq!(
+            mask("h\nttps://exa\nmple.com/\u{1b}[31mSECRET\u{7}"),
+            "https://example.com/…CRET"
+        );
+        let masked = mask("https://example.com/SECRET\u{1b}[31m");
+        assert_eq!(masked, "https://example.com/…[31m");
+        assert!(!masked.chars().any(char::is_control), "{masked:?}");
+        assert_eq!(mask("\u{1b}just-token-1234\n"), "…1234");
+    }
+
+    #[test]
+    fn config_errors_using_mask_have_no_control_characters() {
+        let text = "[[subscription]]\nname = \"a\"\nurl = \"https://example.com/\\u001b[31mSECRET\\u0007\"\napp = \"happ\"\nplatform = \"windows\"\n";
+        let error = crate::Config::from_toml_str(text, &crate::Env::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !error.chars().any(|c| c.is_control() && c != '\n'),
+            "{error:?}"
+        );
+        assert!(
+            !error.contains('\x1b') && !error.contains('\x07'),
+            "{error:?}"
+        );
+        assert!(!error.contains("SECRET"), "{error:?}");
+        assert!(error.contains("…CRET"), "{error:?}");
     }
 }

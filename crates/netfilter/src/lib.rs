@@ -41,7 +41,7 @@ pub use install::{
     replace_until,
 };
 pub use lan::{has_default_route, resolve_lan, resolve_lan_until};
-pub use lock::NetfilterLock;
+pub use lock::{NETFILTER_LOCK_PORT, NetfilterLock};
 pub use rules::{
     DEFAULT_BLACKHOLE_PRIORITY, DEFAULT_BYPASS, DEFAULT_INTERCEPT_MARK, DEFAULT_OWN_MARK,
     DEFAULT_ROUTE_TABLE, DEFAULT_RULE_PRIORITY, DEFAULT_TPROXY_PORT, Lan, MAX_LAN_SUBNETS, Rules,

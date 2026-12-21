@@ -91,7 +91,7 @@ pub struct SubscriptionStatus {
     /// Приложение, которое эмулирует raycat (`happ`, `incy`…).
     #[serde(default)]
     pub app: String,
-    /// Платформа эмуляции (`windows`, `android`).
+    /// Платформа эмуляции (`windows`, `android`, `desktop`).
     #[serde(default)]
     pub platform: String,
     /// Интервал обновления из настроек; `None` — интервал от провайдера.

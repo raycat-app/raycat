@@ -24,7 +24,7 @@ use raycat_proto::{
     Event, Mode as ApiMode, Status, Tunnel, UpdateResult, Updates, XrayState, XrayStatus,
 };
 use raycat_select::{PinTarget, Selector, SpeedSample};
-use raycat_subscription::{Routing, Usage, redact_in};
+use raycat_subscription::{Routing, Usage};
 use raycat_xray::{Node, SpeedtestInbound};
 use raycat_xray_api::XrayApi;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -44,7 +44,7 @@ use crate::speedtest;
 use crate::store::{Store, StoredPin};
 use crate::tuning;
 use crate::updater::{self, Outcome, Refresh, Source};
-use crate::util::{format_duration, local_zone, moment, now_unix};
+use crate::util::{config_urls, format_duration, local_zone, moment, now_unix, scrub};
 use crate::xray::{Exit, Process};
 
 const XRAY_CONFIG: &str = "xray.json";
@@ -312,6 +312,10 @@ fn lock_netfilter() -> Result<NetfilterLock> {
 
 impl Daemon {
     async fn install_gateway(&mut self, rules: &Rules) -> Result<()> {
+        #[cfg(test)]
+        if self.gateway_test == GatewayTest::Stub {
+            return Ok(());
+        }
         let rules = rules.clone();
         self.netfilter
             .run(
@@ -323,6 +327,10 @@ impl Daemon {
     }
 
     async fn replace_gateway(&mut self, old: &Rules, new: &Rules) -> Result<()> {
+        #[cfg(test)]
+        if self.gateway_test == GatewayTest::Stub {
+            return Ok(());
+        }
         let (old, new) = (old.clone(), new.clone());
         self.netfilter
             .run(
@@ -334,6 +342,10 @@ impl Daemon {
     }
 
     async fn remove_gateway(&mut self, rules: &Rules) -> Result<()> {
+        #[cfg(test)]
+        if self.gateway_test == GatewayTest::Stub {
+            return Ok(());
+        }
         let rules = rules.clone();
         self.netfilter
             .run(
@@ -416,6 +428,16 @@ enum Restart {
     At(Instant),
 }
 
+/// Тестовый режим операций с правилами перехвата в `Daemon`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewayTest {
+    /// Обычный вызов `nft`/`ip`.
+    System,
+    /// Операции считаются успешными без вызова `nft`/`ip`.
+    Stub,
+}
+
 struct Daemon {
     config: Config,
     /// Файл настроек: его перечитывают `POST /v1/reload` и `PATCH /v1/settings`.
@@ -429,6 +451,8 @@ struct Daemon {
     speedtest: SpeedtestInbound,
     /// Тест скорости идёт: закрепление узла меняется только им и не записывается на диск.
     speedtest_active: bool,
+    /// Узел, выбранный до временного закрепления теста: вернётся после неудачного теста.
+    speedtest_previous_selection: Option<String>,
     subs: Vec<Sub>,
     process: Process,
     /// Конфиг, который записан для xray, и число узлов в нём.
@@ -447,6 +471,9 @@ struct Daemon {
     /// Тест: замена правил перехвата отказывает с этим текстом, как если бы netfilter молчал.
     #[cfg(test)]
     rules_refusal: Option<&'static str>,
+    /// Тест: операции netfilter считаются успешными без вызова `nft`/`ip`.
+    #[cfg(test)]
+    gateway_test: GatewayTest,
     next_guard: Instant,
     /// Когда в следующий раз пересчитать автоматическую локальную сеть.
     next_lan_check: Instant,
@@ -526,7 +553,7 @@ impl Daemon {
         let pin = stored_pin(&store, &config);
         let mut selector = Selector::new(selection::settings(&config, pin), Vec::new());
         selector.set_speeds(stored_speeds(&store));
-        let resumed_at = now_unix();
+        let (resumed_at, urls) = (now_unix(), config_urls(&config));
         let subs = config
             .subscriptions
             .iter()
@@ -553,7 +580,9 @@ impl Daemon {
                         .as_ref()
                         .map(|resume| resume.next_update)
                         .filter(|&at| at > 0),
-                    last_error: resume.and_then(|resume| resume.last_error),
+                    last_error: resume
+                        .and_then(|resume| resume.last_error)
+                        .map(|text| scrub(&text, &urls)),
                     stub: None,
                     provider_interval: None,
                     interval_epoch: 0,
@@ -575,6 +604,7 @@ impl Daemon {
             api_socket,
             speedtest,
             speedtest_active: false,
+            speedtest_previous_selection: None,
             subs,
             process,
             applied: None,
@@ -587,6 +617,8 @@ impl Daemon {
             _netfilter_lock: netfilter_lock,
             #[cfg(test)]
             rules_refusal: None,
+            #[cfg(test)]
+            gateway_test: GatewayTest::System,
             next_guard: now + gateway::GUARD_INTERVAL,
             next_lan_check: now + gateway::LAN_REFRESH_INTERVAL,
             lan_refresh_interval: gateway::LAN_REFRESH_INTERVAL,
@@ -620,6 +652,7 @@ impl Daemon {
     /// всех подписок, чтобы запустить xray один раз, а не по разу на каждую.
     fn load_caches(&mut self) {
         let store = self.store.clone();
+        let urls = config_urls(&self.config);
         for sub in &mut self.subs {
             let name = sub.source.config().name.clone();
             if let Some(cached) = sub.source.cached(&store) {
@@ -629,7 +662,11 @@ impl Daemon {
                     cached.nodes.len()
                 );
                 sub.nodes = cached.nodes;
-                sub.title = cached.info.title;
+                sub.title = cached
+                    .info
+                    .title
+                    .as_deref()
+                    .map(|title| scrub(title, &urls));
                 sub.usage = cached.info.usage;
                 sub.provider_interval = cached.info.update_interval;
                 sub.routing = cached.info.routing;
@@ -674,7 +711,11 @@ impl Daemon {
         ) {
             Ok(plan) => plan,
             Err(error) => {
-                let text = format!("конфиг xray не собран: {error:#}");
+                let urls = config_urls(&self.config);
+                let text = format!(
+                    "конфиг xray не собран: {}",
+                    scrub(&format!("{error:#}"), &urls)
+                );
                 log::write(self.plan_problem.level(&text), format_args!("{text}"));
                 // Пока рабочего конфига ещё не было, применять нечего: перечитывание
                 // остальных ключей не должно падать из-за пустых подписок. Если же
@@ -687,6 +728,8 @@ impl Daemon {
         };
         self.plan_problem.clear();
         if let Some(text) = provider_news(&mut self.provider_digest, plan.provider.as_ref()) {
+            let urls = config_urls(&self.config);
+            let text = scrub(&text, &urls);
             if plan
                 .provider
                 .as_ref()
@@ -734,6 +777,10 @@ impl Daemon {
             let first = self.applied.is_none();
             // Теги узлов в запущенном xray теперь не те: выбор ждёт его перезапуска.
             self.xray_current = false;
+            // Старый тег в балансировщике относится к прежнему конфигу: тест скорости
+            // не должен принять его за применение нового узла.
+            self.pinned_in_xray = None;
+            self.shared.set_xray_pin(None);
             self.applied = Some(plan.json);
             self.applied_nodes = plan.nodes;
             if first {
@@ -1098,7 +1145,8 @@ impl Daemon {
         let Some(next_in) = self.schedule_after_refresh(index, &name, &refresh) else {
             return;
         };
-        let result = update_result(&name, &refresh.outcome);
+        let urls = config_urls(&self.config);
+        let result = update_result(&name, &refresh.outcome, &urls);
         self.shared.emit(if result.ok {
             Event::SubscriptionUpdated {
                 subscription: name.clone(),
@@ -1121,26 +1169,34 @@ impl Daemon {
                 sub.last_error = None;
                 sub.stub = None;
                 sub.updated_at = Some(now_unix());
-                sub.title.clone_from(&analysis.info.title);
+                sub.title = analysis
+                    .info
+                    .title
+                    .as_deref()
+                    .map(|title| scrub(title, &urls));
                 sub.usage.clone_from(&analysis.info.usage);
                 sub.provider_interval = analysis.info.update_interval;
                 sub.routing.clone_from(&analysis.info.routing);
-                let url = sub.source.config().url.expose();
-                let summary = redact_in(
-                    &updater::summary(&analysis.info, analysis.nodes.len(), local_zone()),
-                    &[url],
+                let summary = scrub(
+                    &updater::summary(&analysis.info, analysis.nodes.len(), local_zone(), &urls),
+                    &urls,
                 );
                 if sub.problem.clear() {
-                    info!("{}", report::recovered(&name, &summary, next_in));
+                    info!("{}", report::recovered(&name, &summary, next_in, &urls));
                 } else {
-                    info!("{}", report::updated(&name, &summary, next_in));
+                    info!("{}", report::updated(&name, &summary, next_in, &urls));
                 }
-                for (level, text) in report::new_warnings(&name, &sub.warned, &analysis.warnings) {
+                let warnings: Vec<String> = analysis
+                    .warnings
+                    .iter()
+                    .map(|warning| scrub(warning, &urls))
+                    .collect();
+                for (level, text) in report::new_warnings(&name, &sub.warned, &warnings, &urls) {
                     log::write(level, format_args!("{text}"));
                 }
-                sub.warned.clone_from(&analysis.warnings);
+                sub.warned = warnings;
                 if let Some(announce) = analysis.info.announce.as_deref() {
-                    let announce = redact_in(announce, &[url]);
+                    let announce = scrub(announce, &urls);
                     if sub.announce.as_deref() != Some(announce.as_str()) {
                         info!("подписка «{name}»: объявление провайдера: {announce}");
                         sub.announce = Some(announce);
@@ -1154,19 +1210,21 @@ impl Daemon {
             Outcome::Rejected(reason) => {
                 sub.failures = 0;
                 match answer {
-                    Some(answer) => apply_stub(sub, &answer),
+                    Some(answer) => apply_stub(sub, &answer, &urls),
                     None => sub.stub = None,
                 }
+                let reason = scrub(&reason, &urls);
                 let level = sub.problem.level(&reason);
-                let line = report::rejected(&name, &reason, next_in);
+                let line = report::rejected(&name, &reason, next_in, &urls);
                 sub.last_error = Some(reason);
                 log::write(level, format_args!("{line}"));
             }
             Outcome::Failed(message) => {
                 sub.failures = sub.failures.saturating_add(1);
                 sub.stub = None;
+                let message = scrub(&message, &urls);
                 let level = sub.problem.level(&message);
-                let line = report::failed(&name, &message, next_in);
+                let line = report::failed(&name, &message, next_in, &urls);
                 sub.last_error = Some(message);
                 log::write(level, format_args!("{line}"));
             }
@@ -1178,7 +1236,7 @@ impl Daemon {
     }
 }
 
-fn update_result(name: &str, outcome: &Outcome) -> UpdateResult {
+fn update_result(name: &str, outcome: &Outcome, urls: &[&str]) -> UpdateResult {
     match outcome {
         Outcome::Applied(analysis) => UpdateResult {
             subscription: name.to_owned(),
@@ -1189,7 +1247,7 @@ fn update_result(name: &str, outcome: &Outcome) -> UpdateResult {
         Outcome::Rejected(message) | Outcome::Failed(message) => UpdateResult {
             subscription: name.to_owned(),
             ok: false,
-            message: message.clone(),
+            message: scrub(message, urls),
             nodes: None,
         },
     }
@@ -1197,12 +1255,11 @@ fn update_result(name: &str, outcome: &Outcome) -> UpdateResult {
 
 /// Заглушка приносит сведения провайдера (срок, трафик, объявление), но не узлы:
 /// узлы последнего рабочего ответа остаются.
-fn apply_stub(sub: &mut Sub, answer: &updater::Stub) {
-    let url = sub.source.config().url.expose();
-    sub.title.clone_from(&answer.info.title);
+fn apply_stub(sub: &mut Sub, answer: &updater::Stub, urls: &[&str]) {
+    sub.title = answer.info.title.as_deref().map(|title| scrub(title, urls));
     sub.usage.clone_from(&answer.info.usage);
     if let Some(announce) = answer.info.announce.as_deref() {
-        sub.announce = Some(redact_in(announce, &[url]));
+        sub.announce = Some(scrub(announce, urls));
     }
     if answer.info.update_interval.is_some() {
         sub.provider_interval = answer.info.update_interval;
@@ -1294,8 +1351,15 @@ mod tests {
     }
 
     fn applied(links: &str) -> Refresh {
-        let analysis = analyze(200, &[], links.as_bytes());
+        applied_with_urls(links, &[])
+    }
+
+    fn applied_with_urls(links: &str, urls: &[&str]) -> Refresh {
+        let mut analysis = analyze(200, &[], links.as_bytes());
         assert!(analysis.problem.is_none());
+        for node in &mut analysis.nodes {
+            node.name = crate::util::scrub(&node.name, urls);
+        }
         Refresh {
             outcome: Outcome::Applied(Box::new(analysis)),
             next_in: Duration::from_secs(43_200),
@@ -1643,6 +1707,198 @@ mod tests {
         let sub = &daemon.status().subscriptions[0];
         assert_eq!(sub.last_error.as_deref(), Some("нет связи"));
         assert_eq!(sub.nodes, 1);
+    }
+
+    #[test]
+    fn provider_text_is_scrubbed_when_stored_and_returned() {
+        let temp = TempDir::new("provider-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        let url = "https://a.example.com/sub/token1234";
+        let mut analysis = analyze(200, &[], ONE.as_bytes());
+        analysis.info.title = Some(format!("VPN {url} token1234\u{1b}[31m"));
+        analysis.info.announce = Some(format!("акция token1234 {url}\u{7}"));
+        analysis.warnings = vec![format!("узел «token1234»: {url}")];
+        let refresh = Refresh {
+            outcome: Outcome::Applied(Box::new(analysis)),
+            next_in: Duration::from_secs(60),
+            stub: None,
+        };
+        daemon.finished("a", refresh);
+
+        let sub = &daemon.subs[0];
+        let title = sub.title.as_deref().unwrap_or_default();
+        let announce = sub.announce.as_deref().unwrap_or_default();
+        assert!(
+            !title.contains("token1234") && !title.contains(url),
+            "{title}"
+        );
+        assert!(
+            title.contains("<ссылка скрыта>") && title.contains("…1234"),
+            "{title}"
+        );
+        assert!(!title.chars().any(char::is_control), "{title:?}");
+        assert!(
+            !announce.contains("token1234") && !announce.contains(url),
+            "{announce}"
+        );
+        assert!(!announce.chars().any(char::is_control), "{announce:?}");
+        assert_eq!(sub.warned.len(), 1);
+        assert!(
+            !sub.warned[0].contains("token1234") && !sub.warned[0].contains(url),
+            "{}",
+            sub.warned[0]
+        );
+
+        let status = daemon.status();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("token1234"), "{json}");
+        assert!(!json.contains("https://a.example.com/sub/"), "{json}");
+        let shown = &status.subscriptions[0];
+        assert!(
+            !shown
+                .title
+                .as_deref()
+                .unwrap_or_default()
+                .contains("token1234"),
+            "{shown:?}"
+        );
+        assert!(
+            !shown
+                .announce
+                .as_deref()
+                .unwrap_or_default()
+                .contains("token1234"),
+            "{shown:?}"
+        );
+
+        let failed = Refresh {
+            outcome: Outcome::Failed(format!("сбой {url} token1234\n\u{1b}[31m")),
+            next_in: Duration::from_secs(30),
+            stub: None,
+        };
+        daemon.finished("a", failed);
+        let sub = &daemon.subs[0];
+        let error = sub.last_error.as_deref().unwrap_or_default();
+        assert!(
+            !error.contains("token1234") && !error.contains(url),
+            "{error}"
+        );
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+        let status = daemon.status();
+        let status_error = status.subscriptions[0]
+            .last_error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            !status_error.contains("token1234") && !status_error.contains(url),
+            "{status_error}"
+        );
+    }
+
+    #[test]
+    fn a_provider_stub_scrubs_title_and_announce() {
+        let temp = TempDir::new("stub-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        let url = "https://a.example.com/sub/token1234";
+        let info = raycat_subscription::ProviderInfo {
+            title: Some(format!("VPN {url} token1234")),
+            announce: Some(format!("акция token1234 {url}\u{1b}[31m")),
+            ..Default::default()
+        };
+        daemon.finished("a", stub(info, false));
+        let sub = &daemon.subs[0];
+        let title = sub.title.as_deref().unwrap_or_default();
+        let announce = sub.announce.as_deref().unwrap_or_default();
+        assert!(
+            !title.contains("token1234") && !title.contains(url),
+            "{title}"
+        );
+        assert!(
+            !announce.contains("token1234") && !announce.contains(url),
+            "{announce}"
+        );
+        assert!(!announce.chars().any(char::is_control), "{announce:?}");
+    }
+
+    #[test]
+    fn provider_node_names_are_scrubbed_in_status_and_nodes() {
+        let temp = TempDir::new("node-name-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        let links =
+            "ss://aes-128-gcm:secret@203.0.113.5:8388#https://panel.example.com/SECRET1234\n";
+        daemon.finished("a", applied(links));
+        let stored = &daemon.subs[0].nodes[0].name;
+        assert!(!stored.contains("SECRET1234"), "{stored}");
+        assert!(stored.contains("<ссылка скрыта>"), "{stored}");
+        choice(&mut daemon);
+        let status = daemon.status();
+        let node = status.node.unwrap();
+        assert!(!node.name.contains("SECRET1234"), "{}", node.name);
+        assert!(!node.id.contains("SECRET1234"), "{}", node.id);
+        assert!(node.name.contains("<ссылка скрыта>"), "{}", node.name);
+        let view = daemon.nodes_view();
+        let shown = view.nodes.iter().find(|node| !node.excluded).unwrap();
+        assert!(!shown.name.contains("SECRET1234"), "{}", shown.name);
+        assert!(!shown.id.contains("SECRET1234"), "{}", shown.id);
+    }
+
+    #[test]
+    fn scrubbed_node_names_round_trip_through_pin_speedtest_and_deny() {
+        let temp = TempDir::new("node-name-roundtrip");
+        let url = "https://a.example.com/sub/token1234";
+        let links = "ss://aes-128-gcm:secret@203.0.113.5:8388#Node-token1234\n";
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied_with_urls(links, &[url]));
+        assert_eq!(daemon.subs[0].nodes[0].name, "Node-…1234");
+        choice(&mut daemon);
+
+        let view = daemon.nodes_view();
+        let shown = view.nodes.iter().find(|node| !node.excluded).unwrap();
+        assert_eq!(
+            (shown.id.as_str(), shown.name.as_str()),
+            ("a/Node-…1234", "Node-…1234")
+        );
+        let status = daemon.status();
+        let current = status.node.unwrap();
+        assert_eq!(
+            (current.id.as_str(), current.name.as_str()),
+            ("a/Node-…1234", "Node-…1234")
+        );
+
+        let pinned = daemon.set_pin(Some(&shown.id)).unwrap();
+        assert_eq!(pinned.node.as_deref(), Some("a/Node-…1234"));
+        assert_eq!(
+            daemon.store.load_pin(),
+            StoredPin::Node("a/Node-…1234".to_owned())
+        );
+        let selected = daemon.speedtest_node(Some(&shown.id)).unwrap();
+        assert_eq!(
+            (selected.id.as_str(), selected.name.as_str()),
+            ("a/Node-…1234", "Node-…1234")
+        );
+        let unknown = daemon.speedtest_node(Some("a/token1234")).unwrap_err();
+        let Refusal::NotFound(text) = unknown else {
+            panic!("ожидался отказ NotFound");
+        };
+        assert!(!text.contains("token1234"), "{text}");
+        assert!(text.contains("a/…1234"), "{text}");
+
+        let denied_temp = TempDir::new("node-name-deny");
+        let mut denied = daemon_with(&["a"], "deny = [\"Node-…1234\"]\n", &denied_temp);
+        denied.load_caches();
+        denied.finished("a", applied_with_urls(links, &[url]));
+        let view = denied.nodes_view();
+        assert!(view.selected.is_none());
+        let excluded: Vec<(&str, &str)> = view
+            .nodes
+            .iter()
+            .filter(|node| node.excluded)
+            .map(|node| (node.id.as_str(), node.name.as_str()))
+            .collect();
+        assert_eq!(excluded, [("a/Node-…1234", "Node-…1234")]);
     }
 
     #[test]
@@ -3152,6 +3408,194 @@ mod tests {
         });
         assert_eq!(daemon.gateway, Some(late_rules));
     }
+    #[test]
+    fn apply_config_reconcile_failure_rolls_back_runtime_and_gateway() {
+        let temp = TempDir::new("apply-rollback");
+        let mut daemon = daemon_with(
+            &["a", "b"],
+            "[mode]\ntype = \"gateway\"\nkill_switch = true\n",
+            &temp,
+        );
+        daemon.gateway_test = GatewayTest::Stub;
+        daemon.load_caches();
+        daemon.finished("a", applied(ONE));
+        daemon.finished("b", applied(TWO));
+        daemon.restart = Restart::Idle;
+        daemon.shared.set_xray_pin(Some("node-old".to_owned()));
+        daemon.pinned_in_xray = Some("node-old".to_owned());
+        let before_config = daemon.config.clone();
+        let before_gateway = daemon.gateway.clone();
+        let before_applied = daemon.applied.clone();
+        let before_settings = daemon.selector.settings().clone();
+        let before_next_select = daemon.next_select;
+        let before_pin = daemon.shared.xray_pin();
+        let before_order: Vec<String> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.name().to_owned())
+            .collect();
+        let before_sources: Vec<_> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.config().clone())
+            .collect();
+        let before_nodes = daemon.node_details.clone();
+
+        let xray_file = temp.path().join("xray.json");
+        std::fs::remove_file(&xray_file).unwrap();
+        std::fs::create_dir(&xray_file).unwrap();
+
+        let mut text = subs_text(&["b", "a"]);
+        text = text.replacen(
+            "priority = [\"Two\"]\n",
+            "priority = [\"Two\"]\ndeny = [\"One\"]\n",
+            1,
+        );
+        text.push_str(
+            "[selection]\nfailures = 9\n\n[mode]\ntype = \"gateway\"\nkill_switch = false\n",
+        );
+        let next = Config::from_toml_str(&text, &Env::new()).unwrap();
+        let error = run(daemon.apply_config(&next)).unwrap_err();
+        assert!(
+            matches!(&error, Refusal::Unavailable(text) if text.contains("не удалось записать конфиг xray")),
+            "{error:?}"
+        );
+
+        assert_eq!(daemon.config, before_config);
+        assert_eq!(daemon.gateway, before_gateway);
+        assert_eq!(daemon.applied, before_applied);
+        assert_eq!(daemon.selector.settings(), &before_settings);
+        assert_eq!(daemon.next_select, before_next_select);
+        assert_eq!(daemon.restart, Restart::Idle);
+        assert_eq!(daemon.node_details, before_nodes);
+        assert_eq!(daemon.shared.xray_pin(), before_pin);
+        assert_eq!(daemon.pinned_in_xray.as_deref(), Some("node-old"));
+        let order: Vec<String> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.name().to_owned())
+            .collect();
+        assert_eq!(order, before_order);
+        let sources: Vec<_> = daemon
+            .subs
+            .iter()
+            .map(|sub| sub.source.config().clone())
+            .collect();
+        assert_eq!(sources, before_sources);
+    }
+
+    #[test]
+    fn patch_reports_saved_but_not_applied_and_keeps_previous_runtime() {
+        let temp = TempDir::new("patch-rollback");
+        let (mut daemon, path) = file_daemon(&temp, &config_text("", ""));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.restart = Restart::Idle;
+        let before_config = daemon.config.clone();
+        let before_applied = daemon.applied.clone();
+        let before_settings = daemon.selector.settings().clone();
+        let xray_file = temp.path().join("xray.json");
+        std::fs::remove_file(&xray_file).unwrap();
+        std::fs::create_dir(&xray_file).unwrap();
+
+        let deny = SettingChange {
+            table: None,
+            subscription: Some("a".to_owned()),
+            key: "deny".to_owned(),
+            value: SettingValue::Texts(vec!["Two".to_owned()]),
+        };
+        let error = run(daemon.patch(patch(vec![deny], false))).unwrap_err();
+        let Refusal::Unavailable(text) = error else {
+            panic!("ожидался отказ Unavailable");
+        };
+        assert!(text.starts_with("сохранено, но не применено:"), "{text}");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("deny = [\"Two\"]")
+        );
+        assert_eq!(daemon.config, before_config);
+        assert_eq!(daemon.applied, before_applied);
+        assert_eq!(daemon.selector.settings(), &before_settings);
+        assert_eq!(daemon.restart, Restart::Idle);
+    }
+
+    #[test]
+    fn finishing_a_speedtest_uses_the_current_pin_not_the_captured_one() {
+        let temp = TempDir::new("speedtest-pin-finish");
+        let (mut daemon, _path) =
+            file_daemon(&temp, &config_text("", "[selection]\npin = \"a/Two\"\n"));
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.speedtest_active = true;
+        let temporary = PinTarget {
+            subscription: "a".to_owned(),
+            node: "One".to_owned(),
+        };
+        daemon.selector.set_pin(Some(temporary.clone()));
+        let next = parsed(&config_text("", "[selection]\npin = \"a/One\"\n"));
+        run(daemon.apply_config(&next)).unwrap();
+        assert_eq!(daemon.selector.settings().pin, Some(temporary));
+
+        let stale = Some(PinTarget {
+            subscription: "a".to_owned(),
+            node: "Two".to_owned(),
+        });
+        let (ack, mut done) = oneshot::channel();
+        daemon.finish_speedtest(stale, None, ack);
+        assert!(done.try_recv().is_ok());
+        assert_eq!(
+            daemon.selector.settings().pin,
+            Some(PinTarget {
+                subscription: "a".to_owned(),
+                node: "One".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_speedtest_returns_to_the_previously_selected_node() {
+        let temp = TempDir::new("speedtest-previous-selection");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        let previous = daemon
+            .selector
+            .step(selection::now(), &[])
+            .selected_id
+            .unwrap();
+        assert_eq!(previous, "a/Two");
+        daemon.speedtest_active = true;
+        daemon.speedtest_previous_selection = Some(previous.clone());
+        daemon.selector.set_pin(Some(PinTarget {
+            subscription: "a".to_owned(),
+            node: "One".to_owned(),
+        }));
+        let _ = daemon.selector.step(selection::now(), &[]);
+        assert_eq!(daemon.selector.current_id(), Some("a/One"));
+
+        let (ack, mut done) = oneshot::channel();
+        daemon.finish_speedtest(None, None, ack);
+        assert!(done.try_recv().is_ok());
+        assert_eq!(daemon.selector.settings().pin, None);
+        assert_eq!(daemon.selector.current_id(), Some(previous.as_str()));
+    }
+
+    #[test]
+    fn a_config_change_clears_the_stale_xray_pin() {
+        let temp = TempDir::new("reconcile-clears-xray-pin");
+        let mut daemon = daemon(&["a"], &temp);
+        daemon.load_caches();
+        daemon.finished("a", applied(BOTH));
+        daemon.shared.set_xray_pin(Some("node-001-main".to_owned()));
+        daemon.pinned_in_xray = Some("node-001-main".to_owned());
+        let reloaded =
+            run(daemon.apply_config(&parsed(&config_text("deny = [\"Two\"]\n", "")))).unwrap();
+        assert!(reloaded.xray_restart);
+        assert_eq!(daemon.shared.xray_pin(), None);
+        assert_eq!(daemon.pinned_in_xray, None);
+    }
+
     #[test]
     fn apply_config_reuses_lan_rules_when_the_lan_section_did_not_change() {
         let temp = TempDir::new("lan-reuse");

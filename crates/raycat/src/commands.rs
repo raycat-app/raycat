@@ -8,9 +8,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ArgMatches;
 use raycat_config::{Config, Env, Routing, Subscription};
-use raycat_http::{Response, Url, redact};
+use raycat_http::{Response, Url};
 use raycat_netfilter::{NetfilterLock, Rules};
-use raycat_subscription::{ProviderInfo, analyze, redact as redact_text, redact_in};
+use raycat_subscription::{ProviderInfo, RoutingProfile, analyze};
 use raycat_xray::Node;
 use serde_json::Value;
 
@@ -23,7 +23,7 @@ use crate::store::Store;
 use crate::tuning;
 use crate::updater::{self, Source};
 use crate::util::{
-    format_bytes, format_date, format_duration, local_zone, moment, now_unix, sanitize,
+    config_urls, format_bytes, format_date, format_duration, local_zone, moment, now_unix, scrub,
 };
 use crate::xray;
 
@@ -41,8 +41,9 @@ macro_rules! say {
 pub(crate) fn check(config: &Config, store: &Store, api_socket: &Path) -> Result<()> {
     let rules = plan::gateway_rules(config)?;
     let machine_id = store.machine_id()?;
+    let urls = config_urls(config);
     for warning in &config.warnings {
-        say!("Предупреждение: {warning}");
+        say!("Предупреждение: {}", scrub(warning, &urls));
     }
     say!(
         "Настройки в порядке: подписок {}, {}",
@@ -80,12 +81,8 @@ pub(crate) fn check(config: &Config, store: &Store, api_socket: &Path) -> Result
             answers.push(None);
         }
     }
-    let provider =
-        plan::provider_profile(config, answers.iter().map(Option::as_ref)).map(plan::translate);
-    let provider_text = config.routing.provider.then(|| match &provider {
-        Some((provider, _)) => plan::provider_summary(provider),
-        None => "провайдер: профиля нет".to_owned(),
-    });
+    let profile = plan::provider_profile(config, answers.iter().map(Option::as_ref));
+    let provider_text = provider_summary_text(config, profile);
     say!(
         "{}",
         routing_line(
@@ -138,6 +135,23 @@ pub(crate) fn check(config: &Config, store: &Store, api_socket: &Path) -> Result
     Ok(())
 }
 
+/// Строка профиля провайдера для `check`: секреты ссылок подписок вычищаются до вывода.
+fn provider_summary_text(config: &Config, profile: Option<&RoutingProfile>) -> Option<String> {
+    if !config.routing.provider {
+        return None;
+    }
+    let Some(profile) = profile else {
+        return Some("провайдер: профиля нет".to_owned());
+    };
+    let urls: Vec<&str> = config
+        .subscriptions
+        .iter()
+        .map(|subscription| subscription.url.expose())
+        .collect();
+    let (provider, _) = plan::translate_with_urls(profile, &urls);
+    Some(plan::provider_summary(&provider))
+}
+
 /// Итог маршрутизации: пресет «Россия напрямую», свои правила и профиль провайдера.
 fn routing_line(
     routing: &Routing,
@@ -184,33 +198,37 @@ pub(crate) fn fetch(config: &Config, store: &Store, name: &str) -> Result<()> {
     let source = Source::new(config, subscription, &store.machine_id()?)?;
     let start = Url::parse(subscription.url.expose()).context("некорректная ссылка подписки")?;
     let hwid = source.emulation().device_info().hwid;
+    let urls = config_urls(config);
     say!("Подписка «{name}»: {}", subscription.masked_url());
     let deadline = Instant::now() + updater::REFRESH_BUDGET;
     let mut send = |url: &Url, provider: bool| -> Result<Response> {
         let headers = source.headers(url);
-        say!("Запрос GET {}", redact(url));
+        say!("Запрос GET {}", scrub(&url.to_string(), &urls));
         for (key, value) in shown_headers(&headers, &hwid) {
-            say!("  {key}: {value}");
+            say!("  {}: {}", scrub(&key, &urls), scrub(&value, &urls));
         }
         say!("  (идентификаторы устройства скрыты; полностью — raycat identity)");
         source.send_hop_with(url, &headers, provider, deadline)
     };
     let start = updater::Candidate::configured(start);
     let (response, served) = updater::follow(&start, &mut send, deadline)?;
-    say!("Ответ: HTTP {} от {}", response.status, redact(&served));
+    say!(
+        "Ответ: HTTP {} от {}",
+        response.status,
+        scrub(&served.to_string(), &urls)
+    );
 
     let analysis = analyze(response.status, &response.headers, &response.body);
-    let secret = subscription.url.expose();
-    print_provider(&analysis.info, secret);
-    print_nodes(&analysis.nodes);
+    print_provider(&analysis.info, &urls);
+    print_nodes(&analysis.nodes, &urls);
     if !analysis.warnings.is_empty() {
         say!("Предупреждения ({}):", analysis.warnings.len());
         for warning in &analysis.warnings {
-            say!("  - {}", sanitize(warning));
+            say!("  - {}", scrub(warning, &urls));
         }
     }
     if let Some(problem) = &analysis.problem {
-        say!("Проблема: {}", redact_in(problem.message(), &[secret]));
+        say!("Проблема: {}", scrub(problem.message(), &urls));
         return Err(anyhow!("ответ подписки нельзя применить"));
     }
     say!("Проблем нет: ответ можно применять");
@@ -274,11 +292,18 @@ fn unknown_subscription(config: &Config, name: &str) -> String {
     )
 }
 
-fn print_provider(info: &ProviderInfo, secret: &str) {
-    let hide = |text: &str| redact_in(text, &[secret]);
-    say!("Провайдер:");
+fn print_provider(info: &ProviderInfo, urls: &[&str]) {
+    for line in provider_lines(info, urls) {
+        say!("{line}");
+    }
+}
+
+/// Строки профиля провайдера: все тексты и ссылки проходят общую очистку.
+fn provider_lines(info: &ProviderInfo, urls: &[&str]) -> Vec<String> {
+    let hide = |text: &str| scrub(text, urls);
+    let mut lines = vec!["Провайдер:".to_owned()];
     if let Some(title) = &info.title {
-        say!("  название: {}", hide(title));
+        lines.push(format!("  название: {}", hide(title)));
     }
     if let Some(usage) = &info.usage {
         let total = if usage.total == 0 {
@@ -286,48 +311,61 @@ fn print_provider(info: &ProviderInfo, secret: &str) {
         } else {
             format_bytes(usage.total)
         };
-        say!(
+        lines.push(format!(
             "  трафик: использовано {} из {total}",
             format_bytes(usage.used())
-        );
+        ));
         if usage.expire != 0 {
-            say!(
+            lines.push(format!(
                 "  срок подписки: до {}",
                 format_date(usage.expire, local_zone())
-            );
+            ));
         }
     }
     if let Some(interval) = info.update_interval {
-        say!("  интервал обновления: {}", format_duration(interval));
+        lines.push(format!(
+            "  интервал обновления: {}",
+            format_duration(interval)
+        ));
     }
     if let Some(announce) = &info.announce {
-        say!("  объявление: {}", hide(announce));
+        lines.push(format!("  объявление: {}", hide(announce)));
     }
     if let Some(url) = &info.support_url {
-        say!("  поддержка: {}", hide(url));
+        lines.push(format!("  поддержка: {}", hide(url)));
     }
     if let Some(url) = &info.web_page_url {
-        say!("  страница: {}", hide(url));
+        lines.push(format!("  страница: {}", hide(url)));
     }
     if let Some(url) = &info.fallback_url {
-        say!("  запасной адрес: {}", redact_text(url));
+        lines.push(format!("  запасной адрес: {}", hide(url)));
     }
     if let Some(domain) = &info.new_domain {
-        say!("  провайдер переехал на домен: {}", hide(domain));
+        lines.push(format!("  провайдер переехал на домен: {}", hide(domain)));
     }
     if let Some(url) = &info.new_url {
-        say!("  провайдер переехал на адрес: {}", redact_text(url));
+        lines.push(format!("  провайдер переехал на адрес: {}", hide(url)));
     }
     if info.hwid.active {
-        say!("  лимит устройств: панель его проверяет");
+        lines.push("  лимит устройств: панель его проверяет".to_owned());
     }
     if info.routing.is_some() {
-        say!("  маршрутизация провайдера: есть (применяется, только если включена в настройках)");
+        lines.push(
+            "  маршрутизация провайдера: есть (применяется, только если включена в настройках)"
+                .to_owned(),
+        );
+    }
+    lines
+}
+
+fn print_nodes(nodes: &[Node], urls: &[&str]) {
+    for line in node_lines(nodes, urls) {
+        say!("{line}");
     }
 }
 
-fn print_nodes(nodes: &[Node]) {
-    say!("Узлы ({}):", nodes.len());
+fn node_lines(nodes: &[Node], urls: &[&str]) -> Vec<String> {
+    let mut lines = vec![format!("Узлы ({}):", nodes.len())];
     for (index, node) in nodes.iter().take(MAX_LISTED_NODES).enumerate() {
         let protocol = node
             .outbounds
@@ -335,11 +373,17 @@ fn print_nodes(nodes: &[Node]) {
             .and_then(|outbound| outbound.get("protocol"))
             .and_then(Value::as_str)
             .unwrap_or("?");
-        say!("  {}. {} [{protocol}]", index + 1, sanitize(&node.name));
+        lines.push(format!(
+            "  {}. {} [{}]",
+            index + 1,
+            scrub(&node.name, urls),
+            scrub(protocol, urls)
+        ));
     }
     if nodes.len() > MAX_LISTED_NODES {
-        say!("  … и ещё {}", nodes.len() - MAX_LISTED_NODES);
+        lines.push(format!("  … и ещё {}", nodes.len() - MAX_LISTED_NODES));
     }
+    lines
 }
 
 /// `raycat identity`: каким устройством raycat представляется каждой подписке.
@@ -664,6 +708,42 @@ mod tests {
         assert_eq!(shown_headers(&headers, "")[0].1, "text/html");
     }
 
+    #[test]
+    fn fetch_provider_and_node_text_are_scrubbed() {
+        let url = "https://sub.example.com/sub/SECRET1234";
+        let info = ProviderInfo {
+            title: Some(format!("VPN {url}\n\u{1b}[31m")),
+            announce: Some("акция SECRET1234\u{7}".to_owned()),
+            support_url: Some(url.to_owned()),
+            fallback_url: Some(format!("{url}/fallback")),
+            new_url: Some(format!("{url}/moved")),
+            ..Default::default()
+        };
+        let lines = provider_lines(&info, &[url]);
+        let text = lines.join("\n");
+        assert!(!text.contains("SECRET1234"), "{text}");
+        assert!(!text.contains("https://"), "{text}");
+        assert!(
+            !lines.iter().any(|line| line.chars().any(char::is_control)),
+            "{lines:?}"
+        );
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
+        assert!(text.contains("…1234"), "{text}");
+
+        let node = Node {
+            name: format!("Узел {url} SECRET1234"),
+            outbounds: vec![serde_json::json!({"protocol": format!("vless\u{1b}[31m {url}")})],
+        };
+        let lines = node_lines(&[node], &[url]);
+        let text = lines.join("\n");
+        assert!(!text.contains("SECRET1234"), "{text}");
+        assert!(!text.contains("https://"), "{text}");
+        assert!(
+            !lines.iter().any(|line| line.chars().any(char::is_control)),
+            "{lines:?}"
+        );
+    }
+
     fn rule() -> Rule {
         Rule {
             domains: Vec::new(),
@@ -699,6 +779,36 @@ mod tests {
             routing_line(&routing, 8, 8655, None, None),
             "Маршрутизация: Россия напрямую (зон 8, подсетей 8655)"
         );
+    }
+
+    #[test]
+    fn check_provider_summary_hides_subscription_secrets() {
+        let config = Config::from_toml_str(
+            "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/s/SECRET1234?token=TOKEN5678\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7891\"\n\n[routing]\nprovider = true\n",
+            &Env::new(),
+        )
+        .unwrap();
+        let profile = RoutingProfile {
+            name: "Панель https://a.example.com/s/SECRET1234 T=TOKEN5678".to_owned(),
+            block_sites: vec!["bad TOKEN5678".to_owned()],
+            direct_sites: vec!["example.ru".to_owned()],
+            ..RoutingProfile::default()
+        };
+        let summary = provider_summary_text(&config, Some(&profile)).unwrap();
+        assert!(!summary.contains("SECRET1234"), "{summary}");
+        assert!(!summary.contains("TOKEN5678"), "{summary}");
+        assert!(!summary.contains("https://"), "{summary}");
+        assert_eq!(
+            provider_summary_text(&config, None).as_deref(),
+            Some("провайдер: профиля нет")
+        );
+
+        let off = Config::from_toml_str(
+            "[[subscription]]\nname = \"a\"\nurl = \"https://a.example.com/s/SECRET1234\"\napp = \"happ\"\nplatform = \"windows\"\n\n[mode]\ntype = \"proxy\"\nlisten = \"127.0.0.1:7891\"\n",
+            &Env::new(),
+        )
+        .unwrap();
+        assert_eq!(provider_summary_text(&off, Some(&profile)), None);
     }
 
     #[test]

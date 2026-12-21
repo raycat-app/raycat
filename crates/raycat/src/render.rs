@@ -12,7 +12,7 @@ use raycat_proto::{
 
 use crate::names::{NameStyle, display_name, node_reason};
 use crate::term::{Align, Cell, Column, Term, Tone, display_width, pad, table, truncate};
-use crate::util::{format_bytes, format_date, format_duration, format_moment, sanitize};
+use crate::util::{format_bytes, format_date, format_duration, format_moment, scrub};
 
 const LABEL_WIDTH: usize = 14;
 const DAY: u64 = 86_400;
@@ -224,7 +224,7 @@ fn header_lines(term: Term, status: &Status) -> Vec<String> {
     }
     lines.push(term.paint(
         Tone::Header,
-        &format!("raycat {}", sanitize(&status.version)),
+        &format!("raycat {}", scrub(&status.version, &[])),
     ));
     lines.push(field(term, 2, "режим:", mode_name(status.mode)));
     lines.push(field(term, 2, "время работы:", &span(status.uptime_secs)));
@@ -264,9 +264,12 @@ fn node_lines(term: Term, node: Option<&CurrentNode>) -> Vec<String> {
         term,
         2,
         "имя:",
-        &term.paint(Tone::Bold, &display_name(&node.name, NameStyle::Country)),
+        &term.paint(
+            Tone::Bold,
+            &display_name(&scrub(&node.name, &[]), NameStyle::Country),
+        ),
     ));
-    lines.push(field(term, 2, "подписка:", &sanitize(&node.subscription)));
+    lines.push(field(term, 2, "подписка:", &scrub(&node.subscription, &[])));
     let latency = node
         .latency_ms
         .map_or_else(|| "нет данных".to_owned(), |ms| format!("{ms} мс"));
@@ -285,7 +288,7 @@ fn node_lines(term: Term, node: Option<&CurrentNode>) -> Vec<String> {
             term,
             2,
             "причина:",
-            &display_name(reason, NameStyle::Country),
+            &display_name(&scrub(reason, &[]), NameStyle::Country),
         ));
     }
     lines
@@ -301,10 +304,10 @@ fn subscription_lines(
         .title
         .as_deref()
         .filter(|text| !text.is_empty())
-        .map_or_else(String::new, |text| format!("  «{}»", sanitize(text)));
+        .map_or_else(String::new, |text| format!("  «{}»", scrub(text, &[])));
     let title = format!(
         "  {}{provider}",
-        term.paint(Tone::Bold, &sanitize(&sub.name))
+        term.paint(Tone::Bold, &scrub(&sub.name, &[]))
     );
     let mut lines = vec![title, field(term, 4, "узлов:", &sub.nodes.to_string())];
     if let Some(used) = sub.used_bytes {
@@ -341,18 +344,18 @@ fn subscription_lines(
             term,
             4,
             "узлов нет:",
-            &term.paint(Tone::Red, &sanitize(note)),
+            &term.paint(Tone::Red, &scrub(note, &[])),
         ));
     }
     if let Some(announce) = &sub.announce {
-        lines.push(field(term, 4, "объявление:", &sanitize(announce)));
+        lines.push(field(term, 4, "объявление:", &scrub(announce, &[])));
     }
     if let Some(error) = &sub.last_error {
         lines.push(field(
             term,
             4,
             "ошибка:",
-            &term.paint(Tone::Red, &sanitize(error)),
+            &term.paint(Tone::Red, &scrub(error, &[])),
         ));
     }
     lines
@@ -495,8 +498,11 @@ fn node_row(node: &Node) -> Vec<Cell> {
     };
     vec![
         Cell::new(mark, mark_tone),
-        Cell::new(sanitize(&node.subscription), Tone::Plain),
-        Cell::new(display_name(&node.name, NameStyle::Country), name_tone),
+        Cell::new(scrub(&node.subscription, &[]), Tone::Plain),
+        Cell::new(
+            display_name(&scrub(&node.name, &[]), NameStyle::Country),
+            name_tone,
+        ),
         Cell::new(status_text, status_tone),
         Cell::new(latency_text(node.latency_ms), latency_tone(node.latency_ms)),
         Cell::new(node.failures.to_string(), failures_tone),
@@ -525,7 +531,7 @@ fn pin_hint(shown: &[&Node]) -> String {
     let base = "Закрепить узел: raycat use <подписка>/<узел>";
     match shown.iter().find(|node| node.status == NodeStatus::Alive) {
         Some(node) => {
-            let id = sanitize(&node.id);
+            let id = scrub(&node.id, &[]);
             let example = if id.contains(' ') {
                 format!("\"{id}\"")
             } else {
@@ -603,8 +609,8 @@ pub(crate) fn updates(term: Term, updates: &Updates) -> String {
             format!(
                 "{} {}: {}",
                 term.paint(tone, mark),
-                sanitize(&result.subscription),
-                sanitize(&result.message)
+                scrub(&result.subscription, &[]),
+                scrub(&result.message, &[])
             )
         })
         .collect::<Vec<_>>()
@@ -652,8 +658,8 @@ pub(crate) fn speedtest(term: Term, result: &SpeedtestResult) -> String {
         })
         .collect();
     let mut lines = vec![
-        format!("Тест скорости через «{}»", sanitize(&result.node)),
-        format!("Сервер: {}", sanitize(&result.url)),
+        format!("Тест скорости через «{}»", scrub(&result.node, &[])),
+        format!("Сервер: {}", scrub(&result.url, &[])),
         String::new(),
         table(term, &columns, &rows),
     ];
@@ -679,7 +685,7 @@ pub(crate) fn speedtest_progress(progress: &SpeedtestProgress) -> String {
 fn node_or_dash(node: Option<&str>) -> String {
     node.map_or_else(
         || "—".to_owned(),
-        |name| display_name(name, NameStyle::Country),
+        |name| display_name(&scrub(name, &[]), NameStyle::Country),
     )
 }
 
@@ -699,7 +705,7 @@ pub(crate) fn reloaded(reloaded: &Reloaded) -> String {
         lines.push("конфиг xray изменился: xray перезапустится".to_owned());
     }
     for key in &reloaded.restart_required {
-        lines.push(format!("  ждёт перезапуска: {}", sanitize(key)));
+        lines.push(format!("  ждёт перезапуска: {}", scrub(key, &[])));
     }
     if restart {
         lines.push(RESTART_HINT.to_owned());
@@ -728,7 +734,7 @@ fn event_body(event: &Event, with_level: bool) -> (Tone, String) {
     match event {
         Event::Hello { version } => (
             Tone::Dim,
-            format!("подключено к демону, версия {}", sanitize(version)),
+            format!("подключено к демону, версия {}", scrub(version, &[])),
         ),
         Event::NodeChanged { from, to, reason } => (
             Tone::Plain,
@@ -736,12 +742,15 @@ fn event_body(event: &Event, with_level: bool) -> (Tone, String) {
                 "узел: {} → {}: {}",
                 node_or_dash(from.as_deref()),
                 node_or_dash(to.as_deref()),
-                sanitize(reason)
+                scrub(reason, &[])
             ),
         ),
         Event::Pin { node: Some(node) } => (
             Tone::Yellow,
-            format!("закреплён узел {}", display_name(node, NameStyle::Country)),
+            format!(
+                "закреплён узел {}",
+                display_name(&scrub(node, &[]), NameStyle::Country)
+            ),
         ),
         Event::Pin { node: None } => (Tone::Plain, "закрепление снято".to_owned()),
         Event::SubscriptionUpdated {
@@ -751,7 +760,7 @@ fn event_body(event: &Event, with_level: bool) -> (Tone, String) {
             Tone::Green,
             format!(
                 "подписка «{}» обновлена, узлов: {nodes}",
-                sanitize(subscription)
+                scrub(subscription, &[])
             ),
         ),
         Event::SubscriptionFailed {
@@ -759,14 +768,18 @@ fn event_body(event: &Event, with_level: bool) -> (Tone, String) {
             error,
         } => (
             Tone::Red,
-            format!("подписка «{}»: {}", sanitize(subscription), sanitize(error)),
+            format!(
+                "подписка «{}»: {}",
+                scrub(subscription, &[]),
+                scrub(error, &[])
+            ),
         ),
         Event::Xray { state, message } => {
             let (tone, name) = match state {
                 XrayState::Started => (Tone::Green, "xray запущен"),
                 XrayState::Exited => (Tone::Red, "xray завершился"),
             };
-            (tone, format!("{name}: {}", sanitize(message)))
+            (tone, format!("{name}: {}", scrub(message, &[])))
         }
         Event::Warning { level, message } => {
             let tone = if level.eq_ignore_ascii_case("error") {
@@ -775,9 +788,13 @@ fn event_body(event: &Event, with_level: bool) -> (Tone, String) {
                 Tone::Yellow
             };
             let text = if with_level {
-                format!("{}: {}", sanitize(&level.to_uppercase()), sanitize(message))
+                format!(
+                    "{}: {}",
+                    scrub(&level.to_uppercase(), &[]),
+                    scrub(message, &[])
+                )
             } else {
-                sanitize(message)
+                scrub(message, &[])
             };
             (tone, text)
         }
@@ -1106,14 +1123,22 @@ mod tests {
     #[test]
     fn provider_text_cannot_steer_the_terminal() {
         let mut data = sample_status();
-        data.subscriptions[0].title = Some("\x1b]0;взлом\x07Мой".to_owned());
-        data.subscriptions[0].last_error = Some("a\x1b[2Jb".to_owned());
+        data.subscriptions[0].title =
+            Some("\x1b]0;взлом\x07Мой https://sub.example.com/SECRET1234".to_owned());
+        data.subscriptions[0].last_error =
+            Some("a\x1b[2Jb https://sub.example.com/SECRET5678".to_owned());
+        data.subscriptions[0].announce =
+            Some("акция https://sub.example.com/SECRET9999\x1b[31m".to_owned());
         if let Some(node) = &mut data.node {
             node.name = "NL\x1b[31m".to_owned();
         }
         let text = status(plain(), &data, NOW, &TimeZone::UTC);
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
+        assert!(!text.contains("SECRET1234"), "{text}");
+        assert!(!text.contains("SECRET5678"), "{text}");
+        assert!(!text.contains("SECRET9999"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
     }
 
     #[test]

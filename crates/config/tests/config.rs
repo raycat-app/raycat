@@ -417,6 +417,46 @@ fn lan_details_are_not_checked_without_the_lan_gateway() {
 }
 
 #[test]
+fn lan_subnets_count_matches_the_schema_in_every_mode() {
+    let subnets = |count: usize| {
+        (0..count)
+            .map(|index| format!("\"10.0.{index}.0/24\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for count in [0usize, 33] {
+        let proxy = format!("{OK_SUB}\n[mode]\nlan_subnets = [{}]\n", subnets(count));
+        let list = problems(&proxy);
+        assert!(has(&list, "mode.lan_subnets"), "{count}: {list:?}");
+        let gateway = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = false\nlan_subnets = [{}]\n",
+            subnets(count)
+        );
+        let list = problems(&gateway);
+        assert!(has(&list, "mode.lan_subnets"), "{count}: {list:?}");
+        let active = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [{}]\n",
+            subnets(count)
+        );
+        let list = problems(&active);
+        assert!(has(&list, "mode.lan_subnets"), "{count}: {list:?}");
+    }
+    for count in [1usize, 32] {
+        let active = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [{}]\n",
+            subnets(count)
+        );
+        let config = parse(&active);
+        assert_eq!(config.lan.subnets.len(), count);
+    }
+    let proxy = format!("{OK_SUB}\n[mode]\nlan_subnets = [\"10.0.0.0/24\"]\n");
+    assert_eq!(
+        parse(&proxy).warnings,
+        ["mode.lan_subnets действует только при mode.lan = true"]
+    );
+}
+
+#[test]
 fn proxy_warns_about_gateway_keys() {
     let text = format!("{OK_SUB}\n[mode]\nkill_switch = false\nlan = true\n");
     let config = parse(&text);
@@ -1515,6 +1555,46 @@ fn exit_errors_name_the_field() {
         let list = problems(&text);
         assert!(has(&list, field), "{field}: {list:?}\n{text}");
     }
+}
+
+#[test]
+fn exit_gateway_rejects_lock_port_and_ipv6_sources() {
+    let lock_port = problems(&format!(
+        "{OK_SUB}\n[mode]\ntype = \"gateway\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:1023\"\nsubscription = \"основная\"\n"
+    ));
+    assert!(has(&lock_port, "exit[0].listen"), "{lock_port:?}");
+    assert!(
+        lock_port
+            .iter()
+            .any(|line| line.contains("1023") && line.contains("блокировк")),
+        "{lock_port:?}"
+    );
+
+    let proxy_lock_port = parse(&format!(
+        "{OK_SUB}\n[mode]\ntype = \"proxy\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:1023\"\nsubscription = \"основная\"\n"
+    ));
+    assert_eq!(proxy_lock_port.exits.len(), 1);
+
+    let ipv6 = problems(&format!(
+        "{OK_SUB}\n[mode]\ntype = \"gateway\"\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"2001:db8::/32\"]\nsubscription = \"основная\"\n"
+    ));
+    assert!(has(&ipv6, "exit[0].sources[0]"), "{ipv6:?}");
+    assert!(
+        ipv6.iter()
+            .any(|line| line.contains("IPv4") && line.contains("IPv6")),
+        "{ipv6:?}"
+    );
+
+    let proxy_ipv6 = parse(&format!(
+        "{OK_SUB}\n[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [\"2001:db8::/32\"]\nsubscription = \"основная\"\n"
+    ));
+    assert_eq!(proxy_ipv6.exits.len(), 1);
+    assert_eq!(proxy_ipv6.warnings.len(), 1);
+    assert!(
+        proxy_ipv6.warnings[0].contains("exit[0].sources действует только в режиме gateway"),
+        "{:?}",
+        proxy_ipv6.warnings
+    );
 }
 
 #[test]

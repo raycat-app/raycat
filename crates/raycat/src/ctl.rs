@@ -17,7 +17,7 @@ use crate::paths;
 use crate::render;
 use crate::speedtest;
 use crate::term::{Term, Tone};
-use crate::util::{local_zone, now_unix, sanitize};
+use crate::util::{local_zone, now_unix, scrub};
 
 const MAX_LISTED: usize = 10;
 /// Меньше `timeout` в HEALTHCHECK образа: ответ о неготовности должен прийти раньше,
@@ -45,16 +45,16 @@ impl fmt::Display for ResolveError {
             Self::NotFound(query) => write!(
                 f,
                 "узла «{}» нет среди узлов подписок (список: raycat nodes --all)",
-                sanitize(query)
+                scrub(query, &[])
             ),
             Self::Ambiguous { query, ids } => {
                 write!(
                     f,
                     "«{}» подходит к нескольким узлам, уточните запрос:",
-                    sanitize(query)
+                    scrub(query, &[])
                 )?;
                 for id in ids.iter().take(MAX_LISTED) {
-                    write!(f, "\n  {}", sanitize(id))?;
+                    write!(f, "\n  {}", scrub(id, &[]))?;
                 }
                 if ids.len() > MAX_LISTED {
                     write!(f, "\n  … и ещё {}", ids.len() - MAX_LISTED)?;
@@ -174,7 +174,10 @@ async fn ready(client: &Client) -> Result<String> {
     let Some(node) = &status.node else {
         bail!("узел не выбран: подписки ещё не дали рабочих узлов; подробности: raycat status");
     };
-    Ok(format!("готов: xray работает, узел {}", sanitize(&node.id)))
+    Ok(format!(
+        "готов: xray работает, узел {}",
+        scrub(&node.id, &[])
+    ))
 }
 
 async fn dispatch(
@@ -258,13 +261,13 @@ fn subscription_name(names: &[String], wanted: &str) -> Result<String> {
     if names.is_empty() {
         bail!(
             "подписки «{}» нет: подписок ещё нет (см. raycat status)",
-            sanitize(wanted)
+            scrub(wanted, &[])
         );
     }
-    let known: Vec<String> = names.iter().map(|name| sanitize(name)).collect();
+    let known: Vec<String> = names.iter().map(|name| scrub(name, &[])).collect();
     bail!(
         "подписки «{}» нет; есть: {}",
-        sanitize(wanted),
+        scrub(wanted, &[]),
         known.join(", ")
     )
 }
@@ -279,7 +282,7 @@ async fn use_node(client: &Client, term: Term, json: bool, query: &str) -> Resul
         if node.excluded {
             bail!(
                 "узел «{}» исключён маской deny: закрепить его нельзя, сначала снимите исключение",
-                sanitize(&node.id)
+                scrub(&node.id, &[])
             );
         }
         unresponsive = node.status == NodeStatus::Dead;
@@ -293,7 +296,7 @@ async fn use_node(client: &Client, term: Term, json: bool, query: &str) -> Resul
         Some(id) => {
             out(&format!(
                 "Узел «{}» закреплён. Вернуть автоматический выбор: raycat use auto",
-                sanitize(id)
+                scrub(id, &[])
             ));
             if unresponsive {
                 out(&term.paint(Tone::Yellow, "Внимание: сейчас этот узел не отвечает."));
@@ -393,7 +396,7 @@ async fn speedtest_command(
                 let _ = writeln!(
                     io::stderr(),
                     "На время теста весь трафик пойдёт через «{}»",
-                    sanitize(&id)
+                    scrub(&id, &[])
                 );
             }
             Some(id)
@@ -452,7 +455,7 @@ async fn speedtest_all(
                 "\r\x1b[2KТест скорости {}/{}: «{}»…",
                 index + 1,
                 total,
-                sanitize(&id)
+                scrub(&id, &[])
             );
             let _ = io::stderr().flush();
         }
@@ -480,9 +483,9 @@ async fn speedtest_all(
             }
             Err(error) => {
                 failed += 1;
-                let message = sanitize(&error.to_string());
+                let message = scrub(&error.to_string(), &[]);
                 if first_error.is_none() {
-                    first_error = Some(format!("{}: {message}", sanitize(&id)));
+                    first_error = Some(format!("{}: {message}", scrub(&id, &[])));
                 }
                 if json {
                     entries.push(SpeedtestAllEntry {
@@ -492,7 +495,7 @@ async fn speedtest_all(
                         error: Some(message),
                     });
                 } else if show_progress {
-                    let _ = writeln!(io::stderr(), "\r\x1b[2K{}: {message}", sanitize(&id));
+                    let _ = writeln!(io::stderr(), "\r\x1b[2K{}: {message}", scrub(&id, &[]));
                 }
             }
         }
@@ -767,6 +770,24 @@ mod tests {
         let names = vec!["main".to_owned()];
         let error = subscription_name(&names, "\x1b[2J").unwrap_err();
         assert!(!error.to_string().contains('\x1b'));
+    }
+
+    #[test]
+    fn a_link_query_in_use_or_speedtest_errors_does_not_leak() {
+        let nodes = sample();
+        for query in [
+            "https://sub.example.com/sub/SECRET1234",
+            "main/https://sub.example.com/sub/SECRET1234",
+        ] {
+            let error = resolve(&nodes, query).unwrap_err().to_string();
+            assert!(!error.contains("SECRET1234"), "{error}");
+            assert!(error.contains("<ссылка скрыта>"), "{error}");
+        }
+        let error = subscription_name(&["main".to_owned()], "https://sub.example.com/SECRET1234")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("SECRET1234"), "{error}");
+        assert!(error.contains("<ссылка скрыта>"), "{error}");
     }
 
     #[test]

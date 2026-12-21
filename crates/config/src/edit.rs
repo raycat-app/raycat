@@ -1,15 +1,19 @@
 //! Правка файла настроек без потери комментариев: `toml_edit` меняет только нужные ключи,
 //! закомментированный образец из примера раскомментируется, запись атомарная.
 
+use std::ffi::{CString, OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
+
+use crate::secure::{self, OpenError};
 
 /// Что меняем: таблица верхнего уровня или подписка по имени (`main`, `backup`, `3`…).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +68,8 @@ impl fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 /// Имя подписки, как его видит raycat: явное `name`, иначе по порядку main, backup, 3…
 fn subscription_name(index: usize, table: &Table) -> String {
     match table.get("name").and_then(Item::as_str) {
@@ -76,9 +82,110 @@ fn subscription_name(index: usize, table: &Table) -> String {
     }
 }
 
+/// Разбирает TOML без цитаты строки: в ошибке только строка, столбец и, если его можно
+/// выделить, имя ключа. В значениях могут быть ссылка подписки, seed или пароль.
+fn parse_document(text: &str) -> Result<DocumentMut, Error> {
+    text.parse::<DocumentMut>()
+        .map_err(|error: toml_edit::TomlError| parse_error(text, &error))
+}
+
+fn parse_error(text: &str, error: &toml_edit::TomlError) -> Error {
+    let Some(span) = error.span() else {
+        return Error::Parse("ошибка синтаксиса TOML".to_owned());
+    };
+    let mut offset = span.start.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = text.get(..offset).unwrap_or_default();
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let column = before
+        .get(line_start..)
+        .map_or(1, |part| part.chars().count() + 1);
+    let key = text
+        .get(line_start..)
+        .and_then(|rest| rest.lines().next())
+        .and_then(|line| line.split_once('='))
+        .map(|(key, _)| key.trim())
+        .filter(|key| {
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        });
+    let message = match key {
+        Some(key) => format!("строка {line}, столбец {column} ({key}): ошибка синтаксиса TOML"),
+        None => format!("строка {line}, столбец {column}: ошибка синтаксиса TOML"),
+    };
+    Error::Parse(message)
+}
+
+fn subscription_header_lines(lines: &[String]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim_start().starts_with("[[subscription]]"))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Материализует явные `name` у безымянных подписок по номерам до правки. Иначе
+/// перестановка или удаление подписки меняет имя соседней: `main`, `backup`, `3`…
+/// считаются по позиции.
+fn materialize_subscription_names(text: &str) -> Result<String, Error> {
+    let mut doc = parse_document(text)?;
+    let Some(tables) = doc.get("subscription").and_then(Item::as_array_of_tables) else {
+        return Ok(text.to_owned());
+    };
+    let resolved: Vec<Option<String>> = tables
+        .iter()
+        .enumerate()
+        .map(|(index, table)| {
+            table
+                .get("name")
+                .is_none()
+                .then(|| subscription_name(index, table))
+        })
+        .collect();
+    if resolved.iter().all(Option::is_none) {
+        return Ok(text.to_owned());
+    }
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let headers = subscription_header_lines(&lines);
+    if headers.len() == tables.len() {
+        for (index, header) in headers.iter().enumerate().rev() {
+            let Some(name) = &resolved[index] else {
+                continue;
+            };
+            let indent: String = lines[*header]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .collect();
+            let value = string_value(name).to_string();
+            lines.insert(*header + 1, format!("{indent}name = {value}"));
+        }
+        return Ok(join(text, &lines));
+    }
+    // Заголовки записаны нестандартно: имена всё равно нужны, правим таблицы через toml_edit.
+    let Some(subscriptions) = doc
+        .as_table_mut()
+        .get_mut("subscription")
+        .and_then(Item::as_array_of_tables_mut)
+    else {
+        return Ok(text.to_owned());
+    };
+    for (index, table) in subscriptions.iter_mut().enumerate() {
+        if let Some(name) = resolved.get(index).and_then(Option::as_deref) {
+            set(table, "name", string_value(name));
+        }
+    }
+    Ok(doc.to_string())
+}
+
 /// Записан ли ключ в файле (а не взят по умолчанию). Закомментированный образец — не запись.
 pub fn has_key(text: &str, target: &Target, key: &str) -> bool {
-    let Ok(doc) = text.parse::<DocumentMut>() else {
+    let Ok(doc) = parse_document(text) else {
         return false;
     };
     match target {
@@ -112,9 +219,7 @@ pub fn apply(text: &str, changes: &[Change]) -> Result<String, Error> {
             (Target::Subscription(_), Some(_)) => {}
         }
     }
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let mut doc = parse_document(&text)?;
     for change in changes {
         match &change.target {
             Target::Table(name) => {
@@ -270,9 +375,7 @@ fn comment_out(text: &str, table: &str, key: &str) -> String {
 /// То же для ключа подписки `name`: её строка становится образцом, соседние строки и
 /// комментарии остаются. Массив на несколько строк закомментируется целиком.
 fn comment_out_subscription(text: &str, name: &str, key: &str) -> Result<String, Error> {
-    let doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let doc = parse_document(text)?;
     let tables = doc
         .get("subscription")
         .and_then(Item::as_array_of_tables)
@@ -283,12 +386,7 @@ fn comment_out_subscription(text: &str, name: &str, key: &str) -> Result<String,
         .position(|(index, table)| subscription_name(index, table) == name)
         .ok_or_else(|| Error::NoSubscription(name.to_owned()))?;
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let headers: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.trim_start().starts_with("[[subscription]]"))
-        .map(|(number, _)| number)
-        .collect();
+    let headers = subscription_header_lines(&lines);
     if headers.len() != tables.len() {
         return Err(Error::Parse(
             "заголовки [[subscription]] записаны нестандартно, маска не снята".to_owned(),
@@ -351,9 +449,8 @@ fn closes_array(text: &str) -> bool {
 /// подряд; комментарии сразу над заголовком едут вместе с блоком, пустые строки между
 /// блоками остаются на своих местах.
 pub fn move_subscription(text: &str, name: &str, to: usize) -> Result<String, Error> {
-    let doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let text = materialize_subscription_names(text)?;
+    let doc = parse_document(&text)?;
     let tables = doc
         .get("subscription")
         .and_then(Item::as_array_of_tables)
@@ -368,12 +465,7 @@ pub fn move_subscription(text: &str, name: &str, to: usize) -> Result<String, Er
         .position(|candidate| candidate == name)
         .ok_or_else(|| Error::NoSubscription(name.to_owned()))?;
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let headers: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.trim().starts_with("[[subscription]]"))
-        .map(|(index, _)| index)
-        .collect();
+    let headers = subscription_header_lines(&lines);
     if headers.len() != names.len() {
         return Err(Error::Parse(
             "заголовки [[subscription]] записаны нестандартно, подписки не переставлены".to_owned(),
@@ -422,10 +514,8 @@ pub fn move_subscription(text: &str, name: &str, to: usize) -> Result<String, Er
         out.extend_from_slice(&lines[slot_content_end..slot_end]);
     }
     out.extend_from_slice(&lines[tail..]);
-    let result = join(text, &out);
-    result
-        .parse::<DocumentMut>()
-        .map_err(|error| Error::Parse(error.to_string()))?;
+    let result = join(&text, &out);
+    let _ = parse_document(&result)?;
     Ok(result)
 }
 
@@ -465,9 +555,7 @@ pub fn add_subscription(
     app: &str,
     platform: &str,
 ) -> Result<String, Error> {
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let mut doc = parse_document(text)?;
     let root = doc.as_table_mut();
     let subscriptions = root
         .entry("subscription")
@@ -499,9 +587,7 @@ pub fn edit_subscription(
     app: Option<&str>,
     platform: Option<&str>,
 ) -> Result<String, Error> {
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let mut doc = parse_document(text)?;
     let subscriptions = doc
         .as_table_mut()
         .get_mut("subscription")
@@ -531,9 +617,8 @@ pub fn edit_subscription(
 /// Удаляет блок подписки с её именем. Последняя подписка не даст разобрать конфиг, и
 /// проверка после правки вернёт понятную ошибку до записи файла.
 pub fn remove_subscription(text: &str, name: &str) -> Result<String, Error> {
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let text = materialize_subscription_names(text)?;
+    let mut doc = parse_document(&text)?;
     let root = doc.as_table_mut();
     let subscriptions = root
         .get_mut("subscription")
@@ -603,9 +688,7 @@ fn fill_rule(table: &mut Table, rule: &RuleEdit) {
 /// Заменяет список `[[routing.rule]]`, по возможности сохраняя блоки и комментарии
 /// неизменившихся правил.
 pub fn set_rules(text: &str, rules: &[RuleEdit]) -> Result<String, Error> {
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| Error::Parse(error.to_string()))?;
+    let mut doc = parse_document(text)?;
     let old: Vec<Table> = doc
         .get("routing")
         .and_then(Item::as_table)
@@ -661,20 +744,146 @@ pub fn set_rules(text: &str, rules: &[RuleEdit]) -> Result<String, Error> {
 }
 
 /// Пишет файл через временный файл рядом с настоящим файлом и атомарную замену
-/// (`renameat2`) поверх него. Читатель видит либо старый, либо новый файл. Симлинк
-/// остаётся симлинком: пишется файл, на который он указывает. Временный файл получает
-/// случайное имя и создаётся с `O_CREAT|O_EXCL|O_NOFOLLOW` и правами 0600 сразу; владелец
-/// и права выставляются через `fchown`/`fchmod` на открытом fd до переименования, поэтому
-/// подменить путь между проверкой и сменой прав нельзя. Файл только для чтения —
-/// понятная ошибка.
+/// (`renameat2`) поверх него. Читатель видит либо старый, либо новый файл. Обычный
+/// пользователь сохраняет симлинк: пишется файл, на который он указывает. Root по
+/// ссылкам не ходит: путь и каталог открываются через `openat`/`O_NOFOLLOW`, временный
+/// файл создаётся и переименовывается относительно дескриптора проверенного каталога.
+/// Временный файл получает случайное имя и права 0600 сразу; владелец и права
+/// выставляются через `fchown`/`fchmod` на открытом fd до переименования. Файл только
+/// для чтения — понятная ошибка.
 pub fn write(path: &Path, text: &str) -> Result<(), Error> {
+    write_with_root(path, text, effective_root())
+}
+
+fn write_with_root(path: &Path, text: &str, root: bool) -> Result<(), Error> {
+    if root {
+        write_root(path, text.as_bytes())
+    } else {
+        write_user(path, text.as_bytes())
+    }
+}
+
+fn write_user(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let (target, meta) = writable_target(path)?;
     // Остаток временного файла старой версии с фиксированным именем не блокирует запись.
     let _ = fs::remove_file(target.with_extension("raycat-tmp"));
     let (tmp, file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
-    let result = replace(&target, &tmp, file, text, &meta);
+    let result = replace(&target, &tmp, file, bytes, &meta);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[allow(unsafe_code)]
+fn effective_root() -> bool {
+    // SAFETY: geteuid не имеет побочных эффектов и не обращается к памяти процесса.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn write_root(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let target = root_target(path)?;
+    write_safe_parent(&target.parent, &target.meta, bytes)
+}
+
+/// Атомарно пишет приватный файл (0600) по пути, создавая его при отсутствии и
+/// заменяя существующий. Для root действует та же политика, что у [`write`]: путь и
+/// каталог открываются через `openat`/`O_NOFOLLOW`, временный файл создаётся и
+/// переименовывается относительно дескриптора проверенного каталога, файл и каталог
+/// синхронизируются; символические ссылки и небезопасные каталоги отклоняются.
+/// Обычный пользователь пишет файл обычным образом (через временный файл и `rename`).
+pub fn write_private(path: &Path, bytes: &[u8], root: bool) -> Result<(), Error> {
+    if root {
+        write_private_root(path, bytes)
+    } else {
+        write_private_user(path, bytes)
+    }
+}
+
+fn write_private_user(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let target = private_target_user(path)?;
+    let (tmp, mut file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
+    let fail = |error: io::Error| classify(&target, &error);
+    let result = (|| {
+        file.write_all(bytes).map_err(fail)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(fail)?;
+        file.sync_all().map_err(fail)?;
+        rename_atomic(&tmp, &target).map_err(fail)?;
+        drop(file);
+        let dir = parent_dir(&target);
+        fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(fail)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Существующий файл (в том числе цель символической ссылки) пишется по раскрытому
+/// пути: проверяются права и отдельное монтирование, временный файл создаётся рядом
+/// с настоящим файлом, а ссылка остаётся на месте. Висячая ссылка — ошибка, а не
+/// новый файл на её месте.
+fn private_target_user(path: &Path) -> Result<PathBuf, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => writable_target(path).map(|(target, _)| target),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(classify(path, &error)),
+    }
+}
+
+fn write_private_root(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    secure::create_parent_dirs_root(path).map_err(|error| map_open_error(path, error))?;
+    let parent = secure::open_parent_root(path).map_err(|error| map_open_error(path, error))?;
+    let meta = match secure::target_metadata(&parent.dir, &parent.name, &parent.display) {
+        Ok(meta) => Some(meta),
+        Err(OpenError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(map_open_error(&parent.display, error)),
+    };
+    if let Some(meta) = &meta {
+        if meta.permissions().readonly() {
+            return Err(Error::ReadOnly(parent.display.display().to_string()));
+        }
+        let dir_meta = parent
+            .dir
+            .metadata()
+            .map_err(|error| Error::Io(format!("{}: {error}", parent.display.display())))?;
+        if single_file_mount(meta.dev(), dir_meta.dev()) {
+            return Err(Error::SingleFileMount);
+        }
+    }
+    let legacy = Path::new(&parent.name)
+        .with_extension("raycat-tmp")
+        .into_os_string();
+    let _ = secure::unlink_at(&parent.dir, &legacy);
+    let (tmp, file) = create_tmp_at(&parent.dir, &parent.name)
+        .map_err(|error| classify(&parent.display, &error))?;
+    let result = match meta {
+        Some(meta) => replace_root(&parent, &tmp, file, bytes, &meta),
+        None => replace_root_new(&parent, &tmp, file, bytes),
+    };
+    if result.is_err() {
+        let _ = secure::unlink_at(&parent.dir, &tmp);
+    }
+    result
+}
+
+fn write_safe_parent(
+    parent: &secure::RootParent,
+    meta: &fs::Metadata,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let legacy = Path::new(&parent.name)
+        .with_extension("raycat-tmp")
+        .into_os_string();
+    let _ = secure::unlink_at(&parent.dir, &legacy);
+    let (tmp, file) = create_tmp_at(&parent.dir, &parent.name)
+        .map_err(|error| classify(&parent.display, &error))?;
+    let result = replace_root(parent, &tmp, file, bytes, meta);
+    if result.is_err() {
+        let _ = secure::unlink_at(&parent.dir, &tmp);
     }
     result
 }
@@ -682,10 +891,52 @@ pub fn write(path: &Path, text: &str) -> Result<(), Error> {
 /// Можно ли записать файл настроек. Проверка та же, что у `write`: в каталоге создаётся и
 /// сразу удаляется временный файл, так видны права каталога и файловая система только для чтения.
 pub fn writable(path: &Path) -> Result<(), Error> {
-    let (target, _) = writable_target(path)?;
-    let (tmp, file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
-    drop(file);
-    fs::remove_file(&tmp).map_err(|error| classify(&target, &error))
+    writable_with_root(path, effective_root())
+}
+
+fn writable_with_root(path: &Path, root: bool) -> Result<(), Error> {
+    if root {
+        let target = root_target(path)?;
+        let (tmp, file) = create_tmp_at(&target.parent.dir, &target.parent.name)
+            .map_err(|error| classify(&target.parent.display, &error))?;
+        drop(file);
+        secure::unlink_at(&target.parent.dir, &tmp)
+            .map_err(|error| classify(&target.parent.display, &error))
+    } else {
+        let (target, _) = writable_target(path)?;
+        let (tmp, file) = create_tmp(&target).map_err(|error| classify(&target, &error))?;
+        drop(file);
+        fs::remove_file(&tmp).map_err(|error| classify(&target, &error))
+    }
+}
+
+struct RootTarget {
+    parent: secure::RootParent,
+    meta: fs::Metadata,
+}
+
+fn root_target(path: &Path) -> Result<RootTarget, Error> {
+    let parent = secure::open_parent_root(path).map_err(|error| map_open_error(path, error))?;
+    let meta = secure::target_metadata(&parent.dir, &parent.name, &parent.display)
+        .map_err(|error| map_open_error(&parent.display, error))?;
+    if meta.permissions().readonly() {
+        return Err(Error::ReadOnly(parent.display.display().to_string()));
+    }
+    let dir_meta = parent
+        .dir
+        .metadata()
+        .map_err(|error| Error::Io(format!("{}: {error}", parent.display.display())))?;
+    if single_file_mount(meta.dev(), dir_meta.dev()) {
+        return Err(Error::SingleFileMount);
+    }
+    Ok(RootTarget { parent, meta })
+}
+
+fn map_open_error(path: &Path, error: OpenError) -> Error {
+    match error {
+        OpenError::Io(error) => Error::Io(format!("{}: {error}", path.display())),
+        OpenError::Insecure(message) => Error::Io(message),
+    }
 }
 
 /// Настоящий путь файла (симлинк раскрыт) и его метаданные. Файл только для чтения — ошибка.
@@ -742,7 +993,7 @@ fn open_tmp(tmp: &Path) -> io::Result<fs::File> {
         .open(tmp)
 }
 
-fn temp_name(target: &Path) -> PathBuf {
+fn temp_component(target: Option<&OsStr>) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut bytes = [0u8; 8];
     if let Ok(mut random) = fs::File::open("/dev/urandom") {
@@ -750,15 +1001,23 @@ fn temp_name(target: &Path) -> PathBuf {
     }
     let random = u64::from_ne_bytes(bytes);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target.file_name().map_or_else(
+    let name = target.map_or_else(
         || "config".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
-    dir.join(format!(
-        ".{name}.{}.{random:016x}.{counter}.tmp",
-        std::process::id()
-    ))
+    format!(".{name}.{}.{random:016x}.{counter}.tmp", std::process::id())
+}
+
+/// Каталог для временного файла и fsync: у голого `config.toml` `parent()` — пустой путь.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn temp_name(target: &Path) -> PathBuf {
+    let dir = parent_dir(target);
+    dir.join(temp_component(target.file_name()))
 }
 
 /// Уникальное имя с `O_EXCL|O_NOFOLLOW`: не переиспользует предсказуемый
@@ -778,30 +1037,86 @@ fn create_tmp(target: &Path) -> io::Result<(PathBuf, fs::File)> {
     ))
 }
 
-fn replace(
-    target: &Path,
-    tmp: &Path,
-    mut file: fs::File,
-    text: &str,
+fn create_tmp_at(dir: &fs::File, target: &OsStr) -> io::Result<(OsString, fs::File)> {
+    for _ in 0..16 {
+        let tmp = OsString::from(temp_component(Some(target)));
+        match secure::create_private_at(dir, &tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "не удалось создать уникальный временный файл",
+    ))
+}
+
+fn fill_temp(
+    file: &mut fs::File,
+    bytes: &[u8],
     meta: &fs::Metadata,
+    target: &Path,
 ) -> Result<(), Error> {
     let fail = |error: io::Error| classify(target, &error);
-    file.write_all(text.as_bytes()).map_err(fail)?;
+    file.write_all(bytes).map_err(fail)?;
     // Владелец и права меняются на открытом fd, а не по пути: между fchown/fchmod и
     // rename путь tmp подменить нельзя, пока мы держим этот inode.
-    keep_owner(&file, meta)
+    keep_owner(file, meta)
         .map_err(|error| Error::Owner(format!("{}: {error}", target.display())))?;
     // Настройки содержат ссылку подписки: права шире 0600 не сохраняем, даже если они
     // были у исходного файла.
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(fail)?;
     file.sync_all().map_err(fail)?;
+    Ok(())
+}
+
+fn replace(
+    target: &Path,
+    tmp: &Path,
+    mut file: fs::File,
+    bytes: &[u8],
+    meta: &fs::Metadata,
+) -> Result<(), Error> {
+    fill_temp(&mut file, bytes, meta, target)?;
+    let fail = |error: io::Error| classify(target, &error);
     rename_atomic(tmp, target).map_err(fail)?;
     drop(file);
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let dir = parent_dir(target);
     fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(fail)
+}
+
+fn replace_root(
+    parent: &secure::RootParent,
+    tmp: &OsStr,
+    mut file: fs::File,
+    bytes: &[u8],
+    meta: &fs::Metadata,
+) -> Result<(), Error> {
+    fill_temp(&mut file, bytes, meta, &parent.display)?;
+    let fail = |error: io::Error| classify(&parent.display, &error);
+    rename_at(&parent.dir, tmp, &parent.name).map_err(fail)?;
+    drop(file);
+    parent.dir.sync_all().map_err(fail)
+}
+
+fn replace_root_new(
+    parent: &secure::RootParent,
+    tmp: &OsStr,
+    mut file: fs::File,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let fail = |error: io::Error| classify(&parent.display, &error);
+    file.write_all(bytes).map_err(fail)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    rename_at(&parent.dir, tmp, &parent.name).map_err(fail)?;
+    drop(file);
+    parent.dir.sync_all().map_err(fail)
 }
 
 /// Временный файл принадлежит процессу. Владелец и группа исходного файла переходят на него,
@@ -829,8 +1144,6 @@ fn fchown(file: &fs::File, uid: u32, gid: u32) -> io::Result<()> {
 /// неявного следования по ссылкам и с единой точкой для будущих флагов.
 #[allow(unsafe_code)]
 fn rename_atomic(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
     let from = CString::new(from.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "путь содержит NUL"))?;
     let to = CString::new(to.as_os_str().as_bytes())
@@ -843,6 +1156,33 @@ fn rename_atomic(from: &Path, to: &Path) -> io::Result<()> {
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
+            to.as_ptr(),
+            0,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// То же для root-записи: оба имени заменяются относительно одного проверенного
+/// дескриптора каталога, поэтому подменить каталог или увести замену по ссылке нельзя.
+#[allow(unsafe_code)]
+fn rename_at(dir: &fs::File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let from = CString::new(from.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "имя содержит NUL"))?;
+    let to = CString::new(to.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "имя содержит NUL"))?;
+    // SAFETY: оба имени — валидные NUL-терминированные строки, dir — живой дескриптор
+    // каталога.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dir.as_raw_fd(),
+            from.as_ptr(),
+            dir.as_raw_fd(),
             to.as_ptr(),
             0,
         )
@@ -951,6 +1291,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn parse_errors_never_expose_secret_source_lines() {
+        let url_text = "[[subscription]]\nurl = \"https://sub.example.com/api/SECRETURL\napp = \"happ\"\nplatform = \"windows\"\n";
+        let seed_text = "[[subscription]]\nurl = \"https://sub.example.com/x\"\napp = \"happ\"\nplatform = \"windows\"\nseed = \"SECRETSEED\n";
+        let change = Change {
+            target: Target::Subscription("main".to_owned()),
+            key: "deny",
+            value: None,
+        };
+        for text in [url_text, seed_text] {
+            let errors = [
+                apply(text, std::slice::from_ref(&change)).unwrap_err(),
+                add_subscription(text, "backup", "https://b.example.com/x", "incy", "android")
+                    .unwrap_err(),
+                edit_subscription(text, "main", Some("https://c.example.com/x"), None, None)
+                    .unwrap_err(),
+                remove_subscription(text, "main").unwrap_err(),
+                move_subscription(text, "main", 0).unwrap_err(),
+                set_rules(text, &[]).unwrap_err(),
+            ];
+            for error in errors {
+                let message = error.to_string();
+                assert!(matches!(&error, Error::Parse(_)), "{error}");
+                assert!(
+                    !message.contains("SECRETURL") && !message.contains("SECRETSEED"),
+                    "{message}"
+                );
+                assert!(message.contains("ошибка синтаксиса TOML"), "{message}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_write_keeps_the_mode_and_a_read_only_file_is_refused() {
@@ -1012,7 +1384,7 @@ mod tests {
         let link = dir.join("config.toml");
         fs::write(&real, "old = 1\n").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        write(&link, "new = 2\n").unwrap();
+        write_with_root(&link, "new = 2\n", false).unwrap();
         assert!(
             fs::symlink_metadata(&link)
                 .unwrap()
@@ -1022,6 +1394,216 @@ mod tests {
         assert_eq!(fs::read_to_string(&real).unwrap(), "new = 2\n");
         assert!(!dir.join("real.raycat-tmp").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_write_rejects_symlinks_and_keeps_them_untouched() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = scratch("root-symlink");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let real = dir.join("real.toml");
+        fs::write(&real, "old = 1\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("config.toml");
+        symlink(&real, &link).unwrap();
+        let error = write_with_root(&link, "new = 2\n", true).unwrap_err();
+        assert!(error.to_string().contains("ссылк"), "{error}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old = 1\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(matches!(writable_with_root(&link, true), Err(Error::Io(_))));
+
+        let real_dir = dir.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = real_dir.join("config.toml");
+        fs::write(&target, "old = 1\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let dir_link = dir.join("link-dir");
+        symlink(&real_dir, &dir_link).unwrap();
+        let error = write_with_root(&dir_link.join("config.toml"), "new = 2\n", true).unwrap_err();
+        assert!(error.to_string().contains("ссылк"), "{error}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old = 1\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_write_replaces_a_regular_file_privately() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("root-write");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "old = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_with_root(&path, "new = 2\n", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new = 2\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        writable_with_root(&path, true).unwrap();
+
+        let open_dir = dir.join("open");
+        fs::create_dir(&open_dir).unwrap();
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let in_open = open_dir.join("config.toml");
+        fs::write(&in_open, "old = 1\n").unwrap();
+        fs::set_permissions(&in_open, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(write_with_root(&in_open, "x = 3\n", true).is_err());
+        assert_eq!(fs::read_to_string(&in_open).unwrap(), "old = 1\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_private_write_creates_files_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = scratch("root-private-write");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let nested = dir.join("etc").join("raycat");
+        let path = nested.join("config.toml");
+        write_private(&path, b"new = 2\n", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new = 2\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let real = dir.join("real.toml");
+        fs::write(&real, "old = 1\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.toml");
+        symlink(&real, &link).unwrap();
+        let error = write_private(&link, b"bad = 1\n", true).unwrap_err();
+        assert!(error.to_string().contains("ссылк"), "{error}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old = 1\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let dangling = dir.join("dangling.toml");
+        let missing = dir.join("missing.toml");
+        symlink(&missing, &dangling).unwrap();
+        let error = write_private(&dangling, b"bad = 1\n", true).unwrap_err();
+        assert!(error.to_string().contains("ссылк"), "{error}");
+        assert!(!missing.exists());
+
+        let parent_link = dir.join("linked-dir");
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&outside, &parent_link).unwrap();
+        assert!(write_private(&parent_link.join("config.toml"), b"x = 1\n", true).is_err());
+        assert!(!outside.join("config.toml").exists());
+
+        let user_path = dir.join("user.toml");
+        write_private(&user_path, b"user = 1\n", false).unwrap();
+        assert_eq!(fs::read_to_string(&user_path).unwrap(), "user = 1\n");
+        assert_eq!(
+            fs::metadata(&user_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_user_private_write_preserves_symlinks_and_checks_the_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = scratch("user-private-write");
+        let real_dir = dir.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let real = real_dir.join("real.toml");
+        fs::write(&real, "old = 1\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("config.toml");
+        symlink(&real, &link).unwrap();
+
+        write_private(&link, b"new = 2\n", false).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new = 2\n");
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::read_dir(&real_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o400)).unwrap();
+        let error = write_private(&link, b"bad = 1\n", false).unwrap_err();
+        assert!(matches!(error, Error::ReadOnly(_)), "{error}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new = 2\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let dangling = dir.join("dangling.toml");
+        let missing = dir.join("missing.toml");
+        symlink(&missing, &dangling).unwrap();
+        let error = write_private(&dangling, b"bad = 1\n", false).unwrap_err();
+        assert!(matches!(error, Error::Io(_)), "{error}");
+        assert!(!missing.exists());
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let new_path = dir.join("new.toml");
+        write_private(&new_path, b"fresh = 1\n", false).unwrap();
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), "fresh = 1\n");
+        assert_eq!(
+            fs::metadata(&new_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let existing = dir.join("existing.toml");
+        fs::write(&existing, "old = 1\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&existing, b"updated = 1\n", false).unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "updated = 1\n");
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o400)).unwrap();
+        let error = write_private(&existing, b"bad = 2\n", false).unwrap_err();
+        assert!(matches!(error, Error::ReadOnly(_)), "{error}");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "updated = 1\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bare_relative_file_syncs_the_current_directory() {
+        assert_eq!(parent_dir(Path::new("config.toml")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("dir/config.toml")), Path::new("dir"));
     }
 
     #[cfg(unix)]
@@ -1114,6 +1696,95 @@ mod tests {
             move_subscription(text, "nope", 0),
             Err(Error::NoSubscription(_))
         ));
+    }
+
+    #[test]
+    fn moving_unnamed_subscriptions_keeps_provider_names() {
+        let text = "[[subscription]]\nurl = \"https://a.example.com/x\"\n\n# вторая\n[[subscription]]\nurl = \"https://b.example.com/x\"\n";
+        let moved = move_subscription(text, "backup", 0).unwrap();
+        let doc: DocumentMut = moved.parse().unwrap();
+        let tables = doc["subscription"].as_array_of_tables().unwrap();
+        assert_eq!(
+            tables.get(0).unwrap().get("name").and_then(Item::as_str),
+            Some("backup")
+        );
+        assert_eq!(
+            tables.get(0).unwrap().get("url").and_then(Item::as_str),
+            Some("https://b.example.com/x")
+        );
+        assert_eq!(
+            tables.get(1).unwrap().get("name").and_then(Item::as_str),
+            Some("main")
+        );
+        assert_eq!(
+            tables.get(1).unwrap().get("url").and_then(Item::as_str),
+            Some("https://a.example.com/x")
+        );
+        assert!(moved.contains("# вторая"), "{moved}");
+        let again = move_subscription(&moved, "main", 1).unwrap();
+        assert_eq!(again.matches("name = \"main\"").count(), 1, "{again}");
+        assert_eq!(again.matches("name = \"backup\"").count(), 1, "{again}");
+    }
+
+    #[test]
+    fn removing_unnamed_subscriptions_keeps_provider_names() {
+        let text = "[[subscription]]\nurl = \"https://a.example.com/x\"\n\n[[subscription]]\nurl = \"https://b.example.com/x\"\n\n[[subscription]]\nurl = \"https://c.example.com/x\"\n";
+        let removed = remove_subscription(text, "backup").unwrap();
+        let doc: DocumentMut = removed.parse().unwrap();
+        let tables = doc["subscription"].as_array_of_tables().unwrap();
+        let entries: Vec<_> = tables
+            .iter()
+            .map(|table| {
+                (
+                    table.get("name").and_then(Item::as_str),
+                    table.get("url").and_then(Item::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (Some("main"), Some("https://a.example.com/x")),
+                (Some("3"), Some("https://c.example.com/x")),
+            ]
+        );
+
+        let removed_first = remove_subscription(text, "main").unwrap();
+        let doc: DocumentMut = removed_first.parse().unwrap();
+        let tables = doc["subscription"].as_array_of_tables().unwrap();
+        assert_eq!(
+            tables.get(0).unwrap().get("name").and_then(Item::as_str),
+            Some("backup")
+        );
+        assert_eq!(
+            tables.get(1).unwrap().get("name").and_then(Item::as_str),
+            Some("3")
+        );
+    }
+
+    #[test]
+    fn moving_and_removing_mixed_names_do_not_collide() {
+        let text = "[[subscription]]\nurl = \"https://a.example.com/x\"\n\n[[subscription]]\nname = \"backup\"\nurl = \"https://b.example.com/x\"\n";
+        let moved = move_subscription(text, "backup", 0).unwrap();
+        let doc: DocumentMut = moved.parse().unwrap();
+        let names: Vec<_> = doc["subscription"]
+            .as_array_of_tables()
+            .unwrap()
+            .iter()
+            .filter_map(|table| table.get("name").and_then(Item::as_str))
+            .collect();
+        assert_eq!(names, vec!["backup", "main"]);
+
+        let three = "[[subscription]]\nname = \"main\"\nurl = \"https://a.example.com/x\"\n\n[[subscription]]\nname = \"backup\"\nurl = \"https://b.example.com/x\"\n\n[[subscription]]\nurl = \"https://c.example.com/x\"\n";
+        let removed = remove_subscription(three, "main").unwrap();
+        let doc: DocumentMut = removed.parse().unwrap();
+        let names: Vec<_> = doc["subscription"]
+            .as_array_of_tables()
+            .unwrap()
+            .iter()
+            .filter_map(|table| table.get("name").and_then(Item::as_str))
+            .collect();
+        assert_eq!(names, vec!["backup", "3"]);
     }
 
     #[test]

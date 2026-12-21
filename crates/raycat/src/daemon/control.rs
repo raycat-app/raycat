@@ -12,14 +12,13 @@ use raycat_proto::{
 use raycat_select::{Decision, Health, Reason, Snapshot, Status as SelectStatus};
 use raycat_subscription::Usage;
 use raycat_xray_api::{ApiError, XrayApi};
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::details;
 use super::{Daemon, PendingUpdate, Restart, Sub};
 use crate::api::{Command, Refusal};
 use crate::log::{self, Level, info, warn};
-use crate::util::{format_date, local_zone, now_unix};
+use crate::util::{config_urls, format_date, local_zone, now_unix, scrub};
 use crate::{plan, schedule, selection};
 
 const API_TIMEOUT: Duration = Duration::from_secs(3);
@@ -29,50 +28,127 @@ const API_GRACE: Duration = Duration::from_secs(10);
 /// через узел по умолчанию.
 pub(super) const FIRST_SELECT_DELAY: Duration = Duration::from_secs(1);
 
+/// Чистит текст отказа перед отправкой в API: ссылки и секретные части настроенных
+/// подписок не должны возвращаться клиенту даже в сообщении об ошибке.
+fn scrub_refusal(refusal: Refusal, urls: &[&str]) -> Refusal {
+    match refusal {
+        Refusal::NotFound(text) => Refusal::NotFound(scrub(&text, urls)),
+        Refusal::Invalid(text) => Refusal::Invalid(scrub(&text, urls)),
+        Refusal::Unavailable(text) => Refusal::Unavailable(scrub(&text, urls)),
+    }
+}
+
+/// Ключ узла «подписка/имя»: имя уже вычищено при загрузке подписки, поэтому здесь
+/// чистится только подписка — повторная чистка имени исказила бы короткие секреты.
+fn shown_id(id: &str, urls: &[&str]) -> String {
+    match id.split_once('/') {
+        Some((subscription, rest)) => format!("{}/{}", scrub(subscription, urls), rest),
+        None => scrub(id, urls),
+    }
+}
+
+/// Причина выбора: имена узлов уже безопасны после загрузки подписки, чистим только
+/// название подписки, иначе повторная чистка может удвоить маску короткого секрета.
+fn scrub_reason(reason: &Reason, urls: &[&str]) -> String {
+    match reason {
+        Reason::ReturnedToSubscription {
+            subscription,
+            from,
+            to,
+        } => Reason::ReturnedToSubscription {
+            subscription: scrub(subscription, urls),
+            from: from.clone(),
+            to: to.clone(),
+        }
+        .to_string(),
+        other => other.to_string(),
+    }
+}
+
 impl Daemon {
     pub(super) async fn command(&mut self, command: Command) {
         match command {
             Command::Pin { node, reply } => {
-                let _ = reply.send(self.set_pin(node.as_deref()));
+                let result = self.set_pin_raw(node.as_deref());
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::Update {
                 subscription,
                 reply,
-            } => self.start_update(subscription.as_deref(), reply),
-            Command::Speedtest { request, reply } => self.start_speedtest(request, reply),
+            } => match self.start_update_raw(subscription.as_deref()) {
+                Ok(waiting) => self.pending_updates.push(PendingUpdate {
+                    waiting,
+                    results: Vec::new(),
+                    reply,
+                }),
+                Err(refusal) => {
+                    let _ = reply.send(Err(self.scrub_refusal(refusal)));
+                }
+            },
+            Command::Speedtest { request, reply } => {
+                match self.speedtest_node_raw(request.node.as_deref()) {
+                    Ok(node) => self.start_speedtest_with_node(request, node, reply),
+                    Err(refusal) => {
+                        self.shared.end_speedtest();
+                        let _ = reply.send(Err(self.scrub_refusal(refusal)));
+                    }
+                }
+            }
             Command::SpeedtestRestore { pin, measured, ack } => {
                 self.finish_speedtest(pin, measured, ack);
             }
             Command::Reload { reply } => {
-                let _ = reply.send(self.reload().await);
+                let result = self.reload().await;
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::Patch { patch, reply } => {
-                let _ = reply.send(self.patch(patch).await);
+                let result = self.patch(patch).await;
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::Settings { reply } => {
-                let _ = reply.send(Ok(self.settings()));
+                let result = Ok(self.settings());
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::AddSubscription { request, reply } => {
-                let _ = reply.send(self.add_subscription(request).await);
+                let result = self.add_subscription(request).await;
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::EditSubscription { request, reply } => {
-                let _ = reply.send(self.edit_subscription(request).await);
+                let result = self.edit_subscription(request).await;
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::RemoveSubscription { request, reply } => {
-                let _ = reply.send(self.remove_subscription(request).await);
+                let result = self.remove_subscription(request).await;
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::RoutingRules { reply } => {
-                let _ = reply.send(Ok(self.routing_rules()));
+                let result = Ok(self.routing_rules());
+                let _ = reply.send(self.scrub_result(result));
             }
             Command::SetRoutingRules { rules, reply } => {
-                let _ = reply.send(self.set_routing_rules(rules).await);
+                let result = self.set_routing_rules(rules).await;
+                let _ = reply.send(self.scrub_result(result));
             }
         }
     }
 
+    pub(super) fn scrub_refusal(&self, refusal: Refusal) -> Refusal {
+        scrub_refusal(refusal, &config_urls(&self.config))
+    }
+
+    fn scrub_result<T>(&self, result: Result<T, Refusal>) -> Result<T, Refusal> {
+        result.map_err(|refusal| self.scrub_refusal(refusal))
+    }
+
     /// Закрепляет узел «подписка/имя» или снимает закрепление. Выбор сохраняется в
     /// каталоге состояния и переживает перезапуск.
+    #[cfg(test)]
     pub(super) fn set_pin(&mut self, node: Option<&str>) -> Result<Pinned, Refusal> {
+        let result = self.set_pin_raw(node);
+        self.scrub_result(result)
+    }
+
+    fn set_pin_raw(&mut self, node: Option<&str>) -> Result<Pinned, Refusal> {
         if self.speedtest_active {
             return Err(Refusal::Unavailable(
                 "идёт тест скорости: закрепление можно изменить после него".to_owned(),
@@ -109,26 +185,43 @@ impl Daemon {
         })?;
         self.selector.set_pin(target);
         self.next_select = Instant::now();
-        match &id {
+        let urls = config_urls(&self.config);
+        let shown = id.as_deref().map(|id| shown_id(id, &urls));
+        match &shown {
             Some(id) => info!("узел закреплён вручную: «{id}»"),
             None => info!("закрепление снято, выбор узла автоматический"),
         }
-        self.shared.emit(Event::Pin { node: id.clone() });
-        Ok(Pinned { node: id })
+        self.shared.emit(Event::Pin {
+            node: shown.clone(),
+        });
+        Ok(Pinned { node: shown })
     }
 
+    #[cfg(test)]
     pub(super) fn start_update(
         &mut self,
         subscription: Option<&str>,
-        reply: oneshot::Sender<Result<Updates, Refusal>>,
+        reply: tokio::sync::oneshot::Sender<Result<Updates, Refusal>>,
     ) {
+        match self.start_update_raw(subscription) {
+            Ok(waiting) => self.pending_updates.push(PendingUpdate {
+                waiting,
+                results: Vec::new(),
+                reply,
+            }),
+            Err(refusal) => {
+                let _ = reply.send(Err(self.scrub_refusal(refusal)));
+            }
+        }
+    }
+
+    fn start_update_raw(&mut self, subscription: Option<&str>) -> Result<Vec<String>, Refusal> {
         let names: Vec<String> = match subscription {
             Some(name) => {
                 if !self.subs.iter().any(|sub| sub.source.name() == name) {
-                    let _ = reply.send(Err(Refusal::NotFound(format!(
+                    return Err(Refusal::NotFound(format!(
                         "подписки «{name}» нет в настройках"
-                    ))));
-                    return;
+                    )));
                 }
                 vec![name.to_owned()]
             }
@@ -149,11 +242,7 @@ impl Daemon {
             }
         }
         info!("обновление подписок по запросу API: {}", names.len());
-        self.pending_updates.push(PendingUpdate {
-            waiting: names,
-            results: Vec::new(),
-            reply,
-        });
+        Ok(names)
     }
 
     /// Отдаёт результат обновления подписки ждущим запросам `POST /v1/update`. Сопоставление
@@ -287,10 +376,11 @@ impl Daemon {
     }
 
     async fn apply_decision(&mut self, api: &XrayApi, decision: Decision) {
+        let urls = config_urls(&self.config);
         let warnings = decision
             .warnings
             .iter()
-            .map(|warning| format!("выбор узла: {warning}"))
+            .map(|warning| scrub(&format!("выбор узла: {warning}"), &urls))
             .collect::<Vec<_>>()
             .join("; ");
         if warnings.is_empty() {
@@ -299,19 +389,26 @@ impl Daemon {
             let level = self.selection_problem.level(&warnings);
             log::write(level, format_args!("{warnings}"));
         }
+        let reason_text = scrub_reason(&decision.reason, &urls);
         if decision.changed || self.last_reason.is_none() {
-            self.last_reason = Some(decision.reason.to_string());
+            self.last_reason = Some(reason_text.clone());
         }
         if decision.changed {
-            info!("узел: {}", decision.reason);
+            info!("узел: {reason_text}");
             // Имя закреплённого узла уже стоит в событии как «до → после».
             let reason = match &decision.reason {
                 Reason::Pinned { .. } => "закреплён вручную".to_owned(),
-                other => other.to_string(),
+                _ => reason_text.clone(),
             };
             self.shared.emit(Event::NodeChanged {
-                from: decision.previous_id.clone(),
-                to: decision.selected_id.clone(),
+                from: decision
+                    .previous_id
+                    .as_deref()
+                    .map(|id| shown_id(id, &urls)),
+                to: decision
+                    .selected_id
+                    .as_deref()
+                    .map(|id| shown_id(id, &urls)),
                 reason,
             });
         }
@@ -355,13 +452,14 @@ impl Daemon {
     }
 
     fn status_of(&self, snapshot: &Snapshot) -> Status {
+        let urls = config_urls(&self.config);
         let selected = snapshot
             .selected_id
             .as_deref()
             .and_then(|id| snapshot.nodes.iter().find(|node| node.id == id));
         let node = selected.map(|node| CurrentNode {
-            id: node.id.clone(),
-            subscription: node.subscription.clone(),
+            id: shown_id(&node.id, &urls),
+            subscription: scrub(&node.subscription, &urls),
             name: node.name.clone(),
             latency_ms: node.latency_ms,
             pinned: node.pinned,
@@ -400,7 +498,7 @@ impl Daemon {
             subscriptions: self
                 .subs
                 .iter()
-                .map(|sub| subscription_status(sub, now))
+                .map(|sub| subscription_status(sub, now, &urls))
                 .collect(),
         }
     }
@@ -411,6 +509,11 @@ impl Daemon {
     }
 
     fn nodes_view_of(&self, snapshot: Snapshot) -> Nodes {
+        let urls = config_urls(&self.config);
+        let selected = snapshot
+            .selected_id
+            .as_deref()
+            .map(|id| shown_id(id, &urls));
         let mut nodes: Vec<ApiNode> = snapshot
             .nodes
             .into_iter()
@@ -422,12 +525,12 @@ impl Daemon {
                 let last_error = node
                     .last_error
                     .as_deref()
-                    .map(|text| details::mask(text, secrets));
+                    .map(|text| scrub(&details::mask(text, secrets), &urls));
                 let checks = self.checks.of(&node.id);
                 ApiNode {
-                    id: node.id,
-                    subscription: node.subscription,
-                    name: node.name,
+                    id: shown_id(&node.id, &urls),
+                    subscription: scrub(&node.subscription, &urls),
+                    name: node.name.clone(),
                     tag: node.tag,
                     status: match node.status {
                         SelectStatus::Alive => NodeStatus::Alive,
@@ -452,46 +555,46 @@ impl Daemon {
                 }
             })
             .collect();
-        nodes.extend(self.excluded_nodes());
-        Nodes {
-            selected: snapshot.selected_id,
-            nodes,
-        }
+        nodes.extend(self.excluded_nodes(&urls));
+        Nodes { selected, nodes }
     }
 
     /// Узлы, которые отсекла маска `deny`. В выборе они не участвуют и xray их не получает;
     /// здесь только имя и подписка, чтобы их можно было показать и снять маску. Собираются
     /// из уже загруженных узлов подписок, отдельно не хранятся.
-    fn excluded_nodes(&self) -> Vec<ApiNode> {
+    fn excluded_nodes(&self, urls: &[&str]) -> Vec<ApiNode> {
         self.subs
             .iter()
             .flat_map(|sub| {
                 let config = sub.source.config();
-                let subscription = config.name.clone();
+                let subscription = scrub(&config.name, urls);
                 sub.nodes
                     .iter()
                     .filter(move |node| config.denies(&node.name))
-                    .map(move |node| ApiNode {
-                        id: format!("{subscription}/{}", node.name),
-                        subscription: subscription.clone(),
-                        name: node.name.clone(),
-                        tag: String::new(),
-                        status: NodeStatus::Unknown,
-                        latency_ms: None,
-                        speed_bps: None,
-                        speed_at: None,
-                        failures: 0,
-                        alive_for_secs: None,
-                        last_error: None,
-                        selected: false,
-                        pinned: false,
-                        uplink_bytes: None,
-                        downlink_bytes: None,
-                        protocol: None,
-                        transport: None,
-                        security: None,
-                        checks: Vec::new(),
-                        excluded: true,
+                    .map(move |node| {
+                        let name = node.name.clone();
+                        ApiNode {
+                            id: format!("{subscription}/{name}"),
+                            subscription: subscription.clone(),
+                            name,
+                            tag: String::new(),
+                            status: NodeStatus::Unknown,
+                            latency_ms: None,
+                            speed_bps: None,
+                            speed_at: None,
+                            failures: 0,
+                            alive_for_secs: None,
+                            last_error: None,
+                            selected: false,
+                            pinned: false,
+                            uplink_bytes: None,
+                            downlink_bytes: None,
+                            protocol: None,
+                            transport: None,
+                            security: None,
+                            checks: Vec::new(),
+                            excluded: true,
+                        }
                     })
             })
             .collect()
@@ -542,19 +645,19 @@ fn sub_note(sub: &Sub, now: u64) -> Option<String> {
     })
 }
 
-fn subscription_status(sub: &Sub, now: u64) -> SubscriptionStatus {
+fn subscription_status(sub: &Sub, now: u64, urls: &[&str]) -> SubscriptionStatus {
     let config = sub.source.config();
     SubscriptionStatus {
         name: sub.source.name().to_owned(),
         url: config.masked_url(),
-        title: sub.title.clone(),
+        title: sub.title.as_deref().map(|title| scrub(title, urls)),
         used_bytes: sub.usage.as_ref().map(Usage::used),
         total_bytes: sub.usage.as_ref().map(|usage| usage.total),
         expire: sub.usage.as_ref().map(|usage| usage.expire),
         nodes: sub.nodes.len(),
         updated_at: sub.updated_at,
         next_update: sub.next_update,
-        last_error: sub.last_error.clone(),
+        last_error: sub.last_error.as_deref().map(|error| scrub(error, urls)),
         updating: sub.in_flight,
         app: config.app.as_str().to_owned(),
         platform: config.platform.as_str().to_owned(),
@@ -565,7 +668,10 @@ fn subscription_status(sub: &Sub, now: u64) -> SubscriptionStatus {
             .filter(|node| !config.allows(&node.name))
             .count(),
         note: sub_note(sub, now),
-        announce: sub.announce.clone(),
+        announce: sub
+            .announce
+            .as_deref()
+            .map(|announce| scrub(announce, urls)),
     }
 }
 
@@ -577,6 +683,7 @@ mod tests {
     use raycat_config::{Config, Env};
     use raycat_proto::SpeedtestRequest;
     use raycat_select::Warning;
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::api::Shared;
@@ -725,6 +832,117 @@ mod tests {
                 .await;
             assert!(restored.try_recv().is_ok());
         });
+    }
+
+    #[test]
+    fn refusals_scrub_user_supplied_links_and_tokens() {
+        let temp = TempDir::new("control-refusal-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        let error = daemon
+            .set_pin(Some("https://panel.example.com/sub/SECRET1234"))
+            .unwrap_err();
+        let Refusal::NotFound(text) = error else {
+            panic!("ожидался отказ NotFound");
+        };
+        assert!(!text.contains("SECRET1234"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
+
+        let (reply, mut answer) = oneshot::channel();
+        daemon.start_update(Some("https://panel.example.com/sub/SECRET1234"), reply);
+        let refusal = answer.try_recv().unwrap().unwrap_err();
+        let Refusal::NotFound(text) = refusal else {
+            panic!("ожидался отказ NotFound");
+        };
+        assert!(!text.contains("SECRET1234"), "{text}");
+        assert!(text.contains("<ссылка скрыта>"), "{text}");
+    }
+
+    #[test]
+    fn command_refusals_scrub_configured_url_tokens() {
+        let temp = TempDir::new("control-refusal-token");
+        let mut daemon = daemon(&["a"], &temp);
+        let token = "token1234";
+        run(async {
+            let (reply, mut answer) = oneshot::channel();
+            daemon
+                .command(Command::Update {
+                    subscription: Some(token.to_owned()),
+                    reply,
+                })
+                .await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            let Refusal::NotFound(text) = refusal else {
+                panic!("ожидался отказ NotFound");
+            };
+            assert!(!text.contains(token), "{text}");
+            assert!(text.contains("…1234"), "{text}");
+
+            let (reply, mut answer) = oneshot::channel();
+            daemon
+                .command(Command::Pin {
+                    node: Some(format!("a/{token}")),
+                    reply,
+                })
+                .await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            let Refusal::NotFound(text) = refusal else {
+                panic!("ожидался отказ NotFound");
+            };
+            assert!(!text.contains(token), "{text}");
+            assert!(text.contains("a/…1234"), "{text}");
+
+            let (reply, mut answer) = oneshot::channel();
+            let request = SpeedtestRequest {
+                node: Some(format!("a/{token}")),
+                size: 1_000_000,
+                streams: Some(1),
+                url: None,
+            };
+            daemon.command(Command::Speedtest { request, reply }).await;
+            let refusal = answer.try_recv().unwrap().unwrap_err();
+            let Refusal::NotFound(text) = refusal else {
+                panic!("ожидался отказ NotFound");
+            };
+            assert!(!text.contains(token), "{text}");
+            assert!(text.contains("a/…1234"), "{text}");
+        });
+    }
+
+    #[test]
+    fn status_scrubs_provider_text_even_if_stored_raw() {
+        let temp = TempDir::new("control-status-scrub");
+        let mut daemon = daemon(&["a"], &temp);
+        let url = "https://a.example.com/sub/token1234";
+        daemon.subs[0].title = Some(format!("VPN {url} token1234\u{1b}[31m"));
+        daemon.subs[0].announce = Some(format!("акция token1234 {url}\u{7}"));
+        daemon.subs[0].last_error = Some(format!("сбой {url} token1234"));
+        let status = daemon.status();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("token1234"), "{json}");
+        assert!(!json.contains("https://a.example.com/sub/"), "{json}");
+        assert!(!json.chars().any(char::is_control), "{json:?}");
+        let shown = &status.subscriptions[0];
+        assert!(
+            shown
+                .title
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<ссылка скрыта>")
+        );
+        assert!(
+            shown
+                .announce
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<ссылка скрыта>")
+        );
+        assert!(
+            shown
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<ссылка скрыта>")
+        );
     }
 
     #[test]

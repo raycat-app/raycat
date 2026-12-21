@@ -10,14 +10,14 @@ use jiff::tz::TimeZone;
 use raycat_config::{Config, Platform as ConfigPlatform, Subscription};
 use raycat_emulation::{Arch, Device, Emulation, Platform, machine_id_from_seed};
 use raycat_http::{Client, Request, Response, Scheme, Url, redact};
-use raycat_subscription::{Analysis, Problem, ProviderInfo, Routing, analyze, redact_in};
+use raycat_subscription::{Analysis, Problem, ProviderInfo, Routing, analyze};
 use raycat_xray::Node;
 
 use crate::log::{self, Latch, Level, hide, info, warn};
 use crate::plan;
 use crate::schedule::{after_retry_header, interval, is_outage, rejected_delay, retry_delay};
 use crate::store::{Store, SubState};
-use crate::util::{fnv1a, format_bytes, format_date, now_unix};
+use crate::util::{fnv1a, format_bytes, format_date, now_unix, scrub};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -116,6 +116,9 @@ fn fingerprint(subscription: &Subscription) -> String {
 /// Одна подписка из настроек вместе с её эмулируемым устройством и клиентом.
 pub(crate) struct Source {
     config: Subscription,
+    /// Ссылки всех настроенных подписок: их секретные части вычищаются из текстов
+    /// провайдера и ошибок до записи в журнал и API.
+    urls: Vec<String>,
     emulation: Emulation,
     client: Client,
     fingerprint: String,
@@ -145,8 +148,14 @@ impl Source {
         })?;
         hide(subscription.url.expose(), &subscription.masked_url());
         let fingerprint = fingerprint(subscription);
+        let urls = config
+            .subscriptions
+            .iter()
+            .map(|subscription| subscription.url.expose().to_owned())
+            .collect();
         Ok(Self {
             config: subscription.clone(),
+            urls,
             emulation,
             client: Client {
                 max_body: MAX_BODY,
@@ -174,6 +183,11 @@ impl Source {
 
     pub(crate) fn origin(&self) -> Origin {
         self.origin
+    }
+
+    /// Ссылки настроенных подписок как строки для [`scrub`].
+    pub(crate) fn urls(&self) -> Vec<&str> {
+        self.urls.iter().map(String::as_str).collect()
     }
 
     pub(crate) fn headers(&self, url: &Url) -> Vec<(String, String)> {
@@ -246,10 +260,11 @@ impl Source {
     /// Узлы последнего рабочего ответа из кэша.
     pub(crate) fn cached(&self, store: &Store) -> Option<Cached> {
         let (state, body) = self.load(store);
-        let analysis = analyze(state.status, &state.headers, &body?);
+        let mut analysis = analyze(state.status, &state.headers, &body?);
         if analysis.problem.is_some() {
             return None;
         }
+        scrub_nodes(&mut analysis.nodes, &self.urls());
         Some(Cached {
             fetched_at: state.fetched_at,
             nodes: analysis.nodes,
@@ -473,19 +488,38 @@ fn checked_addresses(
     Ok(addrs)
 }
 
-/// Профиль маршрутизации из кэша подписки без создания каталогов, machine-id и
-/// запросов. Годится только последний рабочий ответ для той же ссылки/приложения.
-pub(crate) fn cached_routing(store: &Store, subscription: &Subscription) -> Option<Routing> {
+/// Прячет в именах узлов ссылки и секретные части настроенных подписок. Имена
+/// вычищаются один раз при загрузке ответа, чтобы селектор, API, TUI и операции
+/// с узлами использовали одни и те же безопасные идентификаторы.
+fn scrub_nodes(nodes: &mut [Node], urls: &[&str]) {
+    for node in nodes {
+        let shown = scrub(&node.name, urls);
+        if shown != node.name {
+            node.name = shown;
+        }
+    }
+}
+
+/// Разбор последнего рабочего ответа подписки из кэша без побочных эффектов.
+fn cached_analysis(store: &Store, subscription: &Subscription) -> Option<Analysis> {
     let (state, body) = store.peek(&subscription.name);
     let bytes = body.as_deref()?;
     if state.source != fingerprint(subscription) {
         return None;
     }
     let analysis = analyze(state.status, &state.headers, bytes);
-    if analysis.problem.is_some() {
-        return None;
-    }
-    analysis.info.routing
+    analysis.problem.is_none().then_some(analysis)
+}
+
+/// Профиль маршрутизации из кэша подписки без создания каталогов, machine-id и
+/// запросов. Годится только последний рабочий ответ для той же ссылки/приложения.
+pub(crate) fn cached_routing(store: &Store, subscription: &Subscription) -> Option<Routing> {
+    cached_analysis(store, subscription)?.info.routing
+}
+
+/// Узлы последнего рабочего ответа подписки из кэша: для диагностики выходов.
+pub(crate) fn cached_nodes(store: &Store, subscription: &Subscription) -> Option<Vec<Node>> {
+    cached_analysis(store, subscription).map(|analysis| analysis.nodes)
 }
 
 pub(crate) struct Cached {
@@ -568,14 +602,22 @@ pub(crate) fn fetch_candidates(
             }
             return attempt;
         }
+        let urls: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.url.to_string())
+            .collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         let reason = match &attempt {
             Ok(fetched) => format!("HTTP {}", fetched.response.status),
-            Err(error) => format!("{error:#}"),
+            Err(error) => scrub(&format!("{error:#}"), &urls),
         };
         if index + 1 < candidates.len() {
-            let text = format!(
-                "адрес {} не подошёл ({reason}), пробую следующий",
-                redact(&requested.url)
+            let text = scrub(
+                &format!(
+                    "адрес {} не подошёл ({reason}), пробую следующий",
+                    redact(&requested.url)
+                ),
+                &urls,
             );
             let level = if index == 0 {
                 first_failed.level(&text)
@@ -688,6 +730,7 @@ fn refresh_until(
 ) -> Refresh {
     let (mut state, cached) = source.load(store);
     let candidates = source.candidates(&state, now);
+    let urls = source.urls();
     let mut send = |url: &Url, provider: bool| source.send_hop(url, provider, deadline);
     let fetched = {
         let mut latch = source
@@ -698,10 +741,11 @@ fn refresh_until(
     };
     let (outcome, next_in, stub) = match fetched {
         Err(error) => {
+            let message = scrub(&format!("{error:#}"), &urls);
             let (outcome, next_in) = reject(
                 &mut state,
                 Outcome::Failed,
-                format!("{error:#}"),
+                message,
                 retry_delay(failures.saturating_add(1), cached.is_some()),
             );
             (outcome, next_in, None)
@@ -762,9 +806,10 @@ fn process(
     failures: u32,
 ) -> (Outcome, Duration, Option<Stub>) {
     let response = &fetched.response;
-    let analysis = analyze(response.status, &response.headers, &response.body);
+    let urls = source.urls();
+    let mut analysis = analyze(response.status, &response.headers, &response.body);
     if let Some(problem) = &analysis.problem {
-        let message = redact_in(problem.message(), &[source.config.url.expose()]);
+        let message = scrub(problem.message(), &urls);
         let retry_after = response.header("retry-after");
         if matches!(problem, Problem::Http(_)) && is_outage(response.status) {
             let backoff = retry_delay(failures.saturating_add(1), cached.is_some());
@@ -809,6 +854,7 @@ fn process(
     state.last_error = None;
     remember_addresses(source, state, &analysis.info, fetched, now);
     let next_in = interval(source.config.update_interval, analysis.info.update_interval);
+    scrub_nodes(&mut analysis.nodes, &urls);
     (Outcome::Applied(Box::new(analysis)), next_in, None)
 }
 
@@ -851,10 +897,10 @@ fn remember_addresses(
 }
 
 /// Строка для лога: название, число узлов, трафик и срок.
-pub(crate) fn summary(info: &ProviderInfo, nodes: usize, zone: &TimeZone) -> String {
+pub(crate) fn summary(info: &ProviderInfo, nodes: usize, zone: &TimeZone, urls: &[&str]) -> String {
     let mut parts = Vec::new();
     if let Some(title) = &info.title {
-        parts.push(title.clone());
+        parts.push(scrub(title, urls));
     }
     parts.push(format!("узлов: {nodes}"));
     if let Some(usage) = &info.usage {
@@ -1640,7 +1686,7 @@ mod tests {
     #[test]
     fn summary_lists_title_nodes_traffic_and_expiry() {
         let mut info = ProviderInfo::default();
-        assert_eq!(summary(&info, 3, &TimeZone::UTC), "узлов: 3");
+        assert_eq!(summary(&info, 3, &TimeZone::UTC, &[]), "узлов: 3");
         info.title = Some("Тест".to_owned());
         info.usage = Some(raycat_subscription::Usage {
             upload: 1,
@@ -1649,7 +1695,7 @@ mod tests {
             expire: 0,
         });
         assert_eq!(
-            summary(&info, 2, &TimeZone::UTC),
+            summary(&info, 2, &TimeZone::UTC, &[]),
             "Тест, узлов: 2, трафик: 3 Б из 100 Б, срок не ограничен"
         );
         if let Some(usage) = &mut info.usage {
@@ -1657,9 +1703,18 @@ mod tests {
             usage.expire = 1_790_596_800;
         }
         assert_eq!(
-            summary(&info, 2, &TimeZone::UTC),
+            summary(&info, 2, &TimeZone::UTC, &[]),
             "Тест, узлов: 2, трафик: 3 Б (без лимита), срок до 28.09.2026"
         );
+        info.title = Some("Панель https://a.example.com/sub/token1234 и token1234".to_owned());
+        let line = summary(
+            &info,
+            2,
+            &TimeZone::UTC,
+            &["https://a.example.com/sub/token1234"],
+        );
+        assert!(!line.contains("token1234"), "{line}");
+        assert!(!line.contains("https://"), "{line}");
     }
 
     #[test]
@@ -1728,6 +1783,52 @@ mod tests {
         assert!(requests[0].starts_with("GET /sub/token1234 HTTP/1.1\r\n"));
         assert!(requests[0].contains("\r\nUser-Agent: Happ/"));
         assert!(requests[0].contains("\r\nX-Hwid: "));
+    }
+
+    #[test]
+    fn provider_node_names_are_scrubbed_on_ingestion_and_from_cache() {
+        let links = "ss://aes-128-gcm:secret@203.0.113.5:8388#Node%20token1234\nss://aes-128-gcm:secret@203.0.113.6:8388#Node%20https%3A%2F%2Fa.example.com%2Fsub%2Ftoken1234\n";
+        let panel = FakePanel::start(move |_| http_response("200 OK", &[], links));
+        let link = panel.url("/sub/token1234");
+        let (_, source) = source_for(&link);
+        let temp = TempDir::new("node-name-ingest");
+        let store = store(&temp);
+
+        let done = refresh(&source, &store, 0, 1_000);
+        let Outcome::Applied(analysis) = done.outcome else {
+            panic!("ответ не применён");
+        };
+        assert_eq!(analysis.nodes[0].name, "Node …1234");
+        assert_eq!(analysis.nodes[1].name, "Node <ссылка скрыта>");
+        assert!(
+            analysis
+                .nodes
+                .iter()
+                .all(|node| !node.name.contains("token1234")),
+            "{:?}",
+            analysis.nodes
+        );
+
+        let cached = source.cached(&store).unwrap();
+        assert_eq!(cached.nodes[0].name, "Node …1234");
+        assert_eq!(cached.nodes[1].name, "Node <ссылка скрыта>");
+    }
+
+    #[test]
+    fn node_name_scrubbing_is_not_applied_twice_to_a_short_token() {
+        let links = "ss://aes-128-gcm:secret@203.0.113.5:8388#Node-abc\n";
+        let panel = FakePanel::start(move |_| http_response("200 OK", &[], links));
+        let link = panel.url("/sub/x?token=abc");
+        let (_, source) = source_for(&link);
+        let temp = TempDir::new("node-name-short-token");
+        let store = store(&temp);
+        let done = refresh(&source, &store, 0, 1_000);
+        let Outcome::Applied(analysis) = done.outcome else {
+            panic!("ответ не применён");
+        };
+        assert_eq!(analysis.nodes[0].name, "Node-…");
+        assert_eq!(source.cached(&store).unwrap().nodes[0].name, "Node-…");
+        assert!(!analysis.nodes[0].name.contains("abc"));
     }
 
     #[test]

@@ -18,6 +18,12 @@ fn validate_schema(schema: &Value) {
     for name in ["RawSubscription", "RawRule", "RawExit", "RawDns", "RawXray"] {
         assert!(schema["$defs"][name].is_object(), "нет $defs/{name}");
     }
+    assert!(
+        schema["$defs"]["RawSubscription"]["allOf"]
+            .as_array()
+            .is_some_and(|rules| !rules.is_empty()),
+        "нет условий совместимости app и platform"
+    );
 }
 
 fn instance(text: &str) -> Value {
@@ -31,6 +37,11 @@ fn accepts(schema: &Value, root: &Value, value: &Value) -> bool {
         return accepts(&root["$defs"][name], root, value);
     }
     if !type_matches(schema.get("type"), value) {
+        return false;
+    }
+    if let Some(expected) = schema.get("const")
+        && value != expected
+    {
         return false;
     }
     if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
@@ -99,6 +110,21 @@ fn accepts(schema: &Value, root: &Value, value: &Value) -> bool {
         && !any_of.iter().any(|variant| accepts(variant, root, value))
     {
         return false;
+    }
+    if let Some(all_of) = schema.get("allOf").and_then(Value::as_array)
+        && !all_of.iter().all(|variant| accepts(variant, root, value))
+    {
+        return false;
+    }
+    if let Some(condition) = schema.get("if") {
+        let branch = if accepts(condition, root, value) {
+            schema.get("then")
+        } else {
+            schema.get("else")
+        };
+        if branch.is_some_and(|branch| !accepts(branch, root, value)) {
+            return false;
+        }
     }
     true
 }
@@ -176,6 +202,117 @@ fn schema_accepts_either_matcher_and_either_link_source() {
     }
     let file = "[[subscription]]\nurl_file = \"/run/secrets/raycat\"\napp = \"incy\"\nplatform = \"android\"\n";
     assert!(accepts(&schema, &schema, &instance(file)));
+    let desktop = "[[subscription]]\nurl = \"https://example.com/sub/abcd\"\napp = \"incy\"\nplatform = \"desktop\"\n";
+    assert!(accepts(&schema, &schema, &instance(desktop)));
+}
+
+#[test]
+fn schema_rejects_incompatible_app_and_platform() {
+    let schema = schema();
+    for (name, app, platform) in [
+        ("happ desktop", "happ", "desktop"),
+        ("incy windows", "incy", "windows"),
+    ] {
+        let text = format!(
+            "[[subscription]]\nurl = \"https://example.com/sub/abcd\"\napp = \"{app}\"\nplatform = \"{platform}\"\n"
+        );
+        assert!(
+            !accepts(&schema, &schema, &instance(&text)),
+            "{name}: схема приняла несовместимую пару:\n{text}"
+        );
+    }
+    for (app, platform) in [
+        ("happ", "windows"),
+        ("happ", "android"),
+        ("incy", "android"),
+    ] {
+        let text = format!(
+            "[[subscription]]\nurl = \"https://example.com/sub/abcd\"\napp = \"{app}\"\nplatform = \"{platform}\"\n"
+        );
+        assert!(
+            accepts(&schema, &schema, &instance(&text)),
+            "{app}/{platform}: схема отвергла корректную пару:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn schema_limits_exits_and_sources() {
+    let schema = schema();
+    let exit = |index: usize| {
+        format!(
+            "[[exit]]\nname = \"e{index}\"\nlisten = \"127.0.0.1:{}\"\nsubscription = \"main\"\n",
+            8000 + index
+        )
+    };
+    for count in [32usize, 33] {
+        let mut text = format!("{OK_SUB}\n");
+        for index in 0..count {
+            text.push_str(&exit(index));
+        }
+        assert_eq!(
+            accepts(&schema, &schema, &instance(&text)),
+            count <= 32,
+            "выходов: {count}"
+        );
+    }
+    for count in [32usize, 33] {
+        let sources = (0..count)
+            .map(|index| format!("\"192.168.1.{}/32\"", index + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "{OK_SUB}[[exit]]\nname = \"a\"\nlisten = \"127.0.0.1:7891\"\nsources = [{sources}]\nsubscription = \"main\"\n"
+        );
+        assert_eq!(
+            accepts(&schema, &schema, &instance(&text)),
+            count <= 32,
+            "источников: {count}"
+        );
+    }
+}
+
+#[test]
+fn schema_limits_subscription_masks() {
+    let schema = schema();
+    for key in ["allow", "deny", "priority"] {
+        for count in [0usize, 1, 32, 33, 256, 257] {
+            let masks = (0..count)
+                .map(|index| format!("\"*mask{index}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let text = format!("{OK_SUB}{key} = [{masks}]\n");
+            assert_eq!(
+                accepts(&schema, &schema, &instance(&text)),
+                count <= 256,
+                "{key}: масок {count}"
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_limits_lan_subnets() {
+    let schema = schema();
+    for count in [0usize, 1, 32, 33] {
+        let subnets = (0..count)
+            .map(|index| format!("\"10.0.{index}.0/24\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\nlan_subnets = [{subnets}]\n"
+        );
+        assert_eq!(
+            accepts(&schema, &schema, &instance(&text)),
+            (1..=32).contains(&count),
+            "подсетей: {count}"
+        );
+    }
+    let absent = format!("{OK_SUB}\n[mode]\ntype = \"gateway\"\nlan = true\n");
+    assert!(
+        accepts(&schema, &schema, &instance(&absent)),
+        "lan_subnets по умолчанию допустим"
+    );
 }
 
 #[test]

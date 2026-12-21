@@ -106,6 +106,12 @@ value = \"{host}\"
     }
 
     #[test]
+    fn plus_is_allowed_for_desktop_builds() {
+        let text = set_value(PROFILE, Some("builds.x64"), "build", "21.0.12.1+1-LTS").unwrap();
+        assert!(text.contains("build = \"21.0.12.1+1-LTS\"\n"));
+    }
+
+    #[test]
     fn unsafe_values_are_refused() {
         assert!(set_value(PROFILE, None, "version", "").is_err());
         assert!(set_value(PROFILE, None, "version", "4\"\nx = 1").is_err());
