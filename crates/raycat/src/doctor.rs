@@ -783,64 +783,80 @@ fn read_bounded(file: File, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn machine_id_check(state: &Path) -> Check {
-    let path = state.join("machine-id");
-    let title = "Файл machine-id";
-    let file = match open_regular_nofollow(&path) {
+fn machine_id_too_long(title: &'static str) -> Check {
+    Check::new(
+        "state",
+        "state.machine_id",
+        title,
+        CheckStatus::Fail,
+        "файл machine-id повреждён: он слишком длинный",
+    )
+    .with_hint("удалите файл machine-id: демон создаст новый идентификатор")
+}
+
+fn open_machine_id(path: &Path, title: &'static str) -> Result<(File, fs::Metadata), Check> {
+    let file = match open_regular_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Check::new(
+            return Err(Check::new(
                 "state",
                 "state.machine_id",
                 title,
                 CheckStatus::Ok,
                 "файла machine-id ещё нет: он создастся при первом запуске демона",
-            );
+            ));
         }
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            return Check::new(
+            return Err(Check::new(
                 "state",
                 "state.machine_id",
                 title,
                 CheckStatus::Warn,
                 format!("нет доступа к файлу {}: {error}", path.display()),
             )
-            .with_hint("запустите через sudo: sudo raycat doctor");
+            .with_hint("запустите через sudo: sudo raycat doctor"));
         }
         Err(error)
             if error.kind() == io::ErrorKind::InvalidInput
                 || error.raw_os_error() == Some(libc::ELOOP) =>
         {
-            return Check::new(
+            return Err(Check::new(
                 "state",
                 "state.machine_id",
                 title,
                 CheckStatus::Fail,
                 format!("{} не является обычным файлом", path.display()),
             )
-            .with_hint("удалите подозрительный файл machine-id: демон создаст новый");
+            .with_hint("удалите подозрительный файл machine-id: демон создаст новый"));
         }
         Err(error) => {
-            return Check::new(
+            return Err(Check::new(
                 "state",
                 "state.machine_id",
                 title,
                 CheckStatus::Warn,
                 format!("не удалось проверить {}: {error}", path.display()),
-            );
+            ));
         }
     };
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(error) => {
-            return Check::new(
-                "state",
-                "state.machine_id",
-                title,
-                CheckStatus::Warn,
-                format!("не удалось проверить {}: {error}", path.display()),
-            );
-        }
+    let meta = file.metadata().map_err(|error| {
+        Check::new(
+            "state",
+            "state.machine_id",
+            title,
+            CheckStatus::Warn,
+            format!("не удалось проверить {}: {error}", path.display()),
+        )
+    })?;
+    Ok((file, meta))
+}
+
+fn machine_id_check(state: &Path) -> Check {
+    let path = state.join("machine-id");
+    let title = "Файл machine-id";
+    let (file, meta) = match open_machine_id(&path, title) {
+        Ok(opened) => opened,
+        Err(check) => return check,
     };
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -857,14 +873,7 @@ fn machine_id_check(state: &Path) -> Check {
         .with_hint(format!("chmod 600 {}", path.display()));
     }
     if meta.len() > MAX_MACHINE_ID_FILE {
-        return Check::new(
-            "state",
-            "state.machine_id",
-            title,
-            CheckStatus::Fail,
-            "файл machine-id повреждён: он слишком длинный",
-        )
-        .with_hint("удалите файл machine-id: демон создаст новый идентификатор");
+        return machine_id_too_long(title);
     }
     let bytes = match read_bounded(file, MAX_MACHINE_ID_FILE) {
         Ok(bytes) => bytes,
@@ -879,14 +888,7 @@ fn machine_id_check(state: &Path) -> Check {
         }
     };
     if u64::try_from(bytes.len()).is_ok_and(|len| len > MAX_MACHINE_ID_FILE) {
-        return Check::new(
-            "state",
-            "state.machine_id",
-            title,
-            CheckStatus::Fail,
-            "файл machine-id повреждён: он слишком длинный",
-        )
-        .with_hint("удалите файл machine-id: демон создаст новый идентификатор");
+        return machine_id_too_long(title);
     }
     let text = String::from_utf8_lossy(&bytes);
     let value = text.trim();
