@@ -439,6 +439,7 @@ check "проверка dev-выпуска: source-ref" yes "$(contains "$(cat "
 check "проверка dev-выпуска: source-digest" yes "$(contains "$(cat "$work/attest.log")" "--source-digest $sha_a")"
 check "проверка dev-выпуска: signer-digest" yes "$(contains "$(cat "$work/attest.log")" "--signer-digest $sha_b")"
 check "проверка dev-выпуска: только github-hosted" yes "$(contains "$(cat "$work/attest.log")" "--deny-self-hosted-runners")"
+check "проверка dev-выпуска: workflow ci" yes "$(contains "$(cat "$work/attest.log")" "--signer-workflow raycat-app/raycat/.github/workflows/ci.yml")"
 if PATH="$work/gh-att-bin:$PATH" GH_ATTEST_LOG="$work/attest.log" REPO=raycat-app/raycat \
   bash "$dir/verify-dev.sh" "$work/dev-att" 0.2.0-dev.7 >/dev/null 2>&1; then
   check "проверка dev-выпуска: без source-digest ошибка" error ok
@@ -524,7 +525,7 @@ fi
 dev_install_log=$(cat "$work/install-attest.log")
 check "установщик: dev source-digest из тега релиза" yes "$(contains "$dev_install_log" "--source-digest $sha_a")"
 check "установщик: dev signer-digest" yes "$(contains "$dev_install_log" "--signer-digest $sha_a")"
-check "установщик: dev signer-workflow" yes "$(contains "$dev_install_log" "--signer-workflow raycat-app/raycat/.github/workflows/release-dev.yml")"
+check "установщик: dev signer-workflow" yes "$(contains "$dev_install_log" "--signer-workflow raycat-app/raycat/.github/workflows/ci.yml")"
 : >"$work/install-attest.log"
 if PATH="$work/gh-install-bin:$PATH" GH_INSTALL_LOG="$work/install-attest.log" GH_INSTALL_SHA="$sha_a" \
   install_verify "$work/install-root" "" >/dev/null; then

@@ -11,7 +11,7 @@
 #
 # По умолчанию происхождение архива проверяется через gh attestation verify, если gh
 # установлен и авторизован: с закреплённым workflow выпуска (release-stable.yml, для
-# --channel dev — release-dev.yml), веткой main и только github-hosted раннерами. Для
+# dev — ci.yml), веткой main и только github-hosted раннерами. Для
 # dev-выпуска дополнительно закрепляется коммит тега релиза; stable workflow собирает
 # на main из чужой dev-сборки, поэтому его тег указывает на коммит dev, а не на коммит
 # workflow. Если gh нет или он не авторизован, установщик предупреждает, что проверка
@@ -115,7 +115,7 @@ SHA256SUMS проверяется всегда. Вход в gh не обязат
                          без gh или входа в него установка остановится до изменений
   --signer-workflow ПУТЬ workflow, которым подписан архив, вида
                          владелец/репозиторий/.github/workflows/файл.yml;
-                         по умолчанию release-stable.yml, для dev — release-dev.yml
+                         по умолчанию release-stable.yml, для dev — ci.yml
   --dry-run              показать, что будет сделано, ничего не меняя
   --uninstall            удалить raycat и снять правила перехвата; настройки и состояние сохраняются
   --purge                вместе с --uninstall удалить и настройки с состоянием
@@ -388,7 +388,7 @@ verify_attestation() {
   esac
   if [ -z "$signer" ]; then
     if [ "$is_dev" = 1 ]; then
-      signer=$REPO/.github/workflows/release-dev.yml
+      signer=$REPO/.github/workflows/ci.yml
     else
       signer=$REPO/.github/workflows/release-stable.yml
     fi
