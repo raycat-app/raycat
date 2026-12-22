@@ -503,7 +503,9 @@ impl Write for Stream<'_> {
 
 /// Общая конфигурация TLS: корни webpki-roots, провайдер ring (без aws-lc и OpenSSL).
 /// ALPN не задаётся: клиент говорит только по HTTP/1.1, и расширение с `h2` ему ни к
-/// чему.
+/// чему. rustls 0.23.48+ помечает ring-провайдер deprecated из-за отсутствия
+/// постквантовых алгоритмов, но проект сознательно собирается без aws-lc.
+#[allow(deprecated)]
 fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     if let Some(config) = CONFIG.get() {
