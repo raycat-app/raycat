@@ -22,7 +22,15 @@ out=${OUT:?не задан OUT}
 push_image() {
   gunzip -c "$images/$1" | docker load
   docker tag raycat:ci "$repo:$2"
-  docker push "$repo:$2"
+  attempt=1
+  while ! docker push "$repo:$2"; do
+    if [ "$attempt" -ge 4 ]; then
+      fail "не удалось опубликовать $repo:$2 после $attempt попыток"
+    fi
+    echo "повтор публикации $repo:$2 ($attempt/4)" >&2
+    sleep $((attempt * 5))
+    attempt=$((attempt + 1))
+  done
   docker rmi "$repo:$2" raycat:ci
 }
 
