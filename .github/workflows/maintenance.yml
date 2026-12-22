@@ -38,3 +38,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: bash .github/release/cleanup.sh
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOTS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOTS_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Отставшие PR ботов
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr list --repo "$REPO" --state open --limit 100 \
+            --json number,headRefName,mergeStateStatus \
+            --jq '.[] | select(.mergeStateStatus == "BEHIND") | select((.headRefName | startswith("bot/")) or (.headRefName | startswith("dependabot/"))) | .number' |
+            while read -r pr; do
+              [ -n "$pr" ] || continue
+              gh pr update-branch "$pr" --repo "$REPO" --rebase || echo "::warning::не удалось обновить ветку PR #$pr"
+            done
