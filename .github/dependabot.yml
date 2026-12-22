@@ -10,6 +10,7 @@ updates:
       timezone: Europe/Moscow
     cooldown:
       default-days: 7
+    rebase-strategy: auto
     groups:
       crates:
         patterns: ["*"]
@@ -28,6 +29,7 @@ updates:
       timezone: Europe/Moscow
     cooldown:
       default-days: 7
+    rebase-strategy: auto
     labels: [зависимости]
     commit-message:
       prefix: chore
@@ -45,6 +47,7 @@ updates:
       timezone: Europe/Moscow
     cooldown:
       default-days: 7
+    rebase-strategy: auto
     labels: [зависимости]
     commit-message:
       prefix: chore
@@ -59,6 +62,7 @@ updates:
       timezone: Europe/Moscow
     cooldown:
       default-days: 7
+    rebase-strategy: auto
     groups:
       actions:
         patterns: ["*"]

@@ -363,9 +363,14 @@ fn read_machine_id_text(path: &Path) -> io::Result<String> {
 /// пустым (старая версия писала прямо в целевой путь) или ещё не быть видимым.
 fn read_machine_id_retry(path: &Path) -> Result<String> {
     let mut last_error = None;
+    let mut invalid = None;
     for attempt in 0..MACHINE_ID_READ_ATTEMPTS {
         match read_machine_id_text(path) {
-            Ok(text) if !text.trim().is_empty() => return checked_machine_id(&text, path),
+            Ok(text) if !text.trim().is_empty() => match checked_machine_id(&text, path) {
+                Ok(id) => return Ok(id),
+                // Пока файл дописывает другой создатель, можно увидеть его середину.
+                Err(error) => invalid = Some(error),
+            },
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => last_error = Some(error),
             Err(error) => {
@@ -379,6 +384,9 @@ fn read_machine_id_retry(path: &Path) -> Result<String> {
     }
     if let Some(error) = last_error {
         return Err(error).with_context(|| format!("не удалось прочитать {}", path.display()));
+    }
+    if let Some(error) = invalid {
+        return Err(error);
     }
     bail!(
         "файл {} повреждён: ожидается 32 шестнадцатеричных символа; исправьте или удалите его",

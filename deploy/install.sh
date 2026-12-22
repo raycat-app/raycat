@@ -9,12 +9,15 @@
 # маршруты, правила) он не трогает: режим шлюза настраивает сам демон по файлу
 # настроек.
 #
-# По умолчанию проверяется происхождение архива: gh attestation verify с закреплённым
-# workflow выпуска (release-stable.yml, для --channel dev — release-dev.yml), веткой main
-# и только github-hosted раннерами. Для dev-выпуска дополнительно закрепляется коммит тега
-# релиза; stable workflow собирает на main из чужой dev-сборки, поэтому его тег указывает на
-# коммит dev, а не на коммит workflow. Если gh нет или он не авторизован, установка
-# останавливается до изменений; отключить проверку явно: --no-attestation.
+# По умолчанию происхождение архива проверяется через gh attestation verify, если gh
+# установлен и авторизован: с закреплённым workflow выпуска (release-stable.yml, для
+# --channel dev — release-dev.yml), веткой main и только github-hosted раннерами. Для
+# dev-выпуска дополнительно закрепляется коммит тега релиза; stable workflow собирает
+# на main из чужой dev-сборки, поэтому его тег указывает на коммит dev, а не на коммит
+# workflow. Если gh нет или он не авторизован, установщик предупреждает, что проверка
+# происхождения пропущена (контрольная сумма по SHA256SUMS уже проверена), и продолжает
+# установку. Строгая проверка: --require-attestation, отключить проверку явно:
+# --no-attestation.
 # В тестах с RAYCAT_INSTALL_FROM проверка не нужна.
 #
 # Переменные для тестов (в обычной работе не нужны):
@@ -43,7 +46,7 @@ channel=stable
 version=
 noaes=auto
 start=1
-attest=1
+attest=auto
 signer=
 uninstall=
 purge=
@@ -96,6 +99,10 @@ usage() {
 запускается снова, а установщик завершается с ошибкой. На первой установке прежней
 версии нет: он только сообщает об ошибке.
 
+Происхождение архива по умолчанию проверяется через gh, если gh установлен и
+авторизован; иначе проверка пропускается с предупреждением, а контрольная сумма по
+SHA256SUMS проверяется всегда. Вход в gh не обязателен.
+
 Параметры:
   --channel stable|dev   канал выпусков (по умолчанию stable)
   --version X.Y.Z        конкретная версия (X.Y.Z или X.Y.Z-dev.N); сильнее --channel
@@ -103,8 +110,9 @@ usage() {
                          процессоров без AES (aarch64 и armv7); по умолчанию
                          определяется по /proc/cpuinfo
   --no-start             не запускать и не перезапускать службу
-  --no-attestation       не проверять происхождение архива через gh (по умолчанию
-                         проверка обязательна и останавливает установку без gh)
+  --no-attestation       не проверять происхождение архива через gh
+  --require-attestation  обязательно проверить происхождение архива через gh:
+                         без gh или входа в него установка остановится до изменений
   --signer-workflow ПУТЬ workflow, которым подписан архив, вида
                          владелец/репозиторий/.github/workflows/файл.yml;
                          по умолчанию release-stable.yml, для dev — release-dev.yml
@@ -113,8 +121,9 @@ usage() {
   --purge                вместе с --uninstall удалить и настройки с состоянием
   -h, --help             эта справка
 
-Нужны права root, curl или wget, tar, sha256sum (или shasum) и gh для проверки
-происхождения архива; без gh проверку нужно отключить явно: --no-attestation.
+Нужны права root, curl или wget, tar, sha256sum (или shasum). Для проверки
+происхождения архива нужен gh: без него или без входа в gh установка продолжится
+с предупреждением, а --require-attestation сделает проверку обязательной.
 
 Раскладка:
   /usr/local/bin/raycat                       программа
@@ -144,7 +153,8 @@ parse_args() {
       --noaes) noaes=yes ;;
       --no-noaes) noaes=no ;;
       --no-start) start= ;;
-      --no-attestation) attest= ;;
+      --no-attestation) attest=no ;;
+      --require-attestation) attest=require ;;
       --dry-run) dry=1 ;;
       --uninstall) uninstall=1 ;;
       --purge) purge=1 ;;
@@ -345,18 +355,32 @@ verify_checksum() {
 }
 
 verify_attestation() {
-  if [ -z "$attest" ]; then
-    say "Проверка происхождения отключена (--no-attestation): подпись архива не проверяется."
-    return 0
-  fi
+  case $attest in
+    '' | no)
+      say "Проверка происхождения отключена (--no-attestation): подпись архива не проверяется."
+      return 0
+      ;;
+  esac
   if [ -n "$from" ]; then
     return 0
   fi
+  strict_attest=0
+  if [ "$attest" = require ]; then
+    strict_attest=1
+  fi
   if ! have gh; then
-    die "нужен gh для проверки происхождения $archive: установите GitHub CLI (https://cli.github.com) или повторите с --no-attestation. Система не изменена."
+    if [ "$strict_attest" = 1 ]; then
+      die "нужен gh для обязательной проверки происхождения $archive (--require-attestation): установите GitHub CLI (https://cli.github.com), выполните gh auth login или отключите проверку явно: --no-attestation. Система не изменена."
+    fi
+    warn "gh не найден: проверка происхождения $archive пропущена, установка продолжается (контрольная сумма из SHA256SUMS совпала). Установите GitHub CLI (https://cli.github.com) и выполните gh auth login, чтобы проверять происхождение; требовать проверку строго: --require-attestation."
+    return 0
   fi
   if ! gh auth status >/dev/null 2>&1; then
-    die "gh не авторизован для этого пользователя: выполните gh auth login или повторите с --no-attestation. Система не изменена."
+    if [ "$strict_attest" = 1 ]; then
+      die "gh не авторизован для этого пользователя, а проверка происхождения обязательна (--require-attestation): выполните gh auth login или отключите проверку явно: --no-attestation. Система не изменена."
+    fi
+    warn "gh не авторизован: проверка происхождения $archive пропущена, установка продолжается (контрольная сумма из SHA256SUMS совпала). Включить проверку: gh auth login; требовать проверку строго: --require-attestation."
+    return 0
   fi
   is_dev=0
   case $asset_version in
@@ -614,13 +638,18 @@ print_plan() {
 }
 
 plan_attestation() {
-  if [ -z "$attest" ] || [ -n "$from" ]; then
+  case $attest in
+    '' | no) return 0 ;;
+  esac
+  if [ -n "$from" ]; then
     return 0
   fi
   if have gh && gh auth status >/dev/null 2>&1; then
     printf ' и gh attestation verify'
+  elif [ "$attest" = require ]; then
+    printf ' (обязательно: нужен gh и вход в него, иначе установка остановится)'
   else
-    printf ' (gh не найден или не авторизован: без --no-attestation установка остановится)'
+    printf ' (gh не найден или не авторизован: проверка происхождения будет пропущена)'
   fi
 }
 

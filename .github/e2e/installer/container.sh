@@ -49,6 +49,8 @@ echo "== параметры"
 out=$(inst --help) || fail "--help завершилась ошибкой"
 expect '--uninstall' "$out"
 expect '--signer-workflow' "$out"
+expect '--no-attestation' "$out"
+expect '--require-attestation' "$out"
 refuses 'неизвестный параметр' inst --nope
 refuses 'должен быть вида' inst --signer-workflow bad
 refuses 'только вместе с --uninstall' inst --purge
@@ -265,6 +267,78 @@ find_tag() (
 if find_tag /tmp/releases-stable.json >/dev/null 2>&1; then
   fail "без dev-выпусков поиск должен упасть"
 fi
+
+echo "== проверка происхождения: автоматический и строгий режимы"
+attest_dir=$(mktemp -d)
+for dir in none unauth ok bad; do
+  mkdir "$attest_dir/$dir"
+done
+cat >"$attest_dir/unauth/gh" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat >"$attest_dir/ok/gh" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "attestation verify") exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+cat >"$attest_dir/bad/gh" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "attestation verify") exit 1 ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$attest_dir/unauth/gh" "$attest_dir/ok/gh" "$attest_dir/bad/gh"
+
+# attest_case ожидаемый_статус фрагмент_вывода режим каталог_gh [каталог_источника]
+attest_case() {
+  want=$1
+  text=$2
+  mode=$3
+  fake_path=$4
+  from_dir=${5-}
+  have_gh=1
+  if [ "$fake_path" = "$attest_dir/none" ]; then
+    have_gh=0
+  fi
+  if out=$(PATH="$fake_path:/usr/bin:/bin" sh -c '. /tmp/install-lib.sh
+    tmp=$1
+    from=$2
+    attest=$3
+    if [ "$4" = 1 ]; then
+      have() { [ "$1" = gh ]; }
+    else
+      have() { return 1; }
+    fi
+    archive=raycat-0.2.0-x86_64-linux-musl.tar.gz
+    asset_version=0.2.0
+    signer=
+    verify_attestation' sh "$attest_dir" "$from_dir" "$mode" "$have_gh" 2>&1); then
+    got=0
+  else
+    got=1
+  fi
+  [ "$got" = "$want" ] || fail "проверка происхождения ($mode): статус $got, ожидался $want: $out"
+  if [ -n "$text" ]; then
+    printf '%s\n' "$out" | grep -q -- "$text" ||
+      fail "проверка происхождения ($mode): в выводе нет «$text»: $out"
+  elif [ -n "$out" ]; then
+    fail "проверка происхождения ($mode): ожидалась тишина, получено: $out"
+  fi
+}
+attest_case 0 'gh не найден: проверка происхождения' auto "$attest_dir/none"
+attest_case 1 'нужен gh для обязательной проверки происхождения' require "$attest_dir/none"
+attest_case 0 'gh не авторизован: проверка происхождения' auto "$attest_dir/unauth"
+attest_case 1 'gh не авторизован для этого пользователя' require "$attest_dir/unauth"
+attest_case 0 'Происхождение архива подтверждено' auto "$attest_dir/ok"
+attest_case 1 'не подтвердил происхождение' auto "$attest_dir/bad"
+attest_case 0 'отключена' no "$attest_dir/none"
+attest_case 0 '' auto "$attest_dir/none" /release
 
 echo "== загрузка с GitHub: понятная ошибка для несуществующего выпуска"
 ID=unknown
