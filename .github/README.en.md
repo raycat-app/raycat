@@ -84,7 +84,7 @@ volumes:
   raycat-tui:
 ```
 
-Containers without `network_mode: service:raycat` in a bridge network do not go through the VPN. With the killswitch enabled, such traffic is blocked.
+Containers without `network_mode: service:raycat` in a bridge network do not go through the VPN. With the killswitch enabled, the host service blocks their forwarded traffic instead of routing it through the VPN.
 
 ```sh
 chmod 600 raycat/config.toml   # the file contains the subscription link
@@ -101,7 +101,7 @@ sudo systemctl start raycat
 sudo raycat tui
 ```
 
-For non-interactive setup, use `--subscription-file` with `--app`, `--platform` and `--mode`. The installer verifies the archive checksum and, when an authenticated `gh` is available, its provenance with `gh attestation verify`. Use `--no-attestation` to disable provenance verification or `--require-attestation` to require it.
+For non-interactive setup, use `init --force` with `--subscription-file` (a path or `-` for stdin) and the `--app`, `--platform` and `--mode` flags. The installer always verifies the archive checksum; when `gh` is installed and authenticated, it also verifies provenance with `gh attestation verify`, and without `gh` or a login it skips that check with a warning. Use `--no-attestation` to disable provenance verification or `--require-attestation` to require it.
 
 <p align="right"><a href="#raycat">back to top</a></p>
 
@@ -200,7 +200,7 @@ Nodes are chosen by subscription order and `priority` masks, then by fresh speed
 
 <br>
 
-An `[[exit]]` block creates a separate loopback proxy port or routes traffic from selected gateway addresses through one subscription or one node.
+An `[[exit]]` block creates a separate loopback proxy port and, in `gateway` mode, also routes traffic from selected addresses through one subscription or one node.
 
 ```toml
 [[exit]]
@@ -292,7 +292,7 @@ sudo raycat netfilter cleanup
 
 <br>
 
-Releases are published on two channels. `dev` is built from every change, and `stable` is released automatically after a build has spent its holding period on dev. Xray-core updates and vulnerability fixes are released without a holding period. To update a server installation, run the install command again; settings are kept. Before restarting, the installer verifies the new settings and rolls back the files on error. To uninstall: `curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh -s -- --uninstall`.
+Releases are published on two channels. `dev` is built from every change, and `stable` is released automatically after a build has spent its holding period on dev. Xray-core updates and vulnerability fixes are released without a holding period. To update a server installation, run the install command again; settings are kept. Before restarting, the installer checks that the new raycat reads the settings and rolls back the files on error. To uninstall: `curl -fsSL https://raw.githubusercontent.com/raycat-app/raycat/main/deploy/install.sh | sudo sh -s -- --uninstall`.
 
 Archives and images are signed with GitHub attestations. Verify an archive:
 

@@ -38,6 +38,7 @@ while IFS=$'\t' read -r branch protected; do
 done <<<"$branches"
 
 cutoff=$(( $(date -u +%s) - artifact_days * 86400 ))
+# shellcheck disable=SC2016 # $cutoff раскрывает jq, а не оболочка
 artifacts=$(gh api --paginate "repos/$repo/actions/artifacts?per_page=100" \
   --jq --argjson cutoff "$cutoff" '.artifacts[] | select((.created_at | fromdateiso8601) < $cutoff) | .id')
 while IFS= read -r id; do
@@ -47,6 +48,7 @@ while IFS= read -r id; do
 done <<<"$artifacts"
 
 cutoff=$(( $(date -u +%s) - cache_days * 86400 ))
+# shellcheck disable=SC2016 # $cutoff раскрывает jq, а не оболочка
 caches=$(gh api --paginate "repos/$repo/actions/caches?per_page=100" \
   --jq --argjson cutoff "$cutoff" '.actions_caches[] | select((.last_accessed_at | fromdateiso8601) < $cutoff) | .id')
 while IFS= read -r id; do
