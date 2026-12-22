@@ -1,0 +1,40 @@
+name: Обслуживание репозитория
+
+# Раз в сутки убирает ветки закрытых PR ботов, старые артефакты и кэши, а также
+# старые dev-выпуски. Ручной запуск — workflow_dispatch.
+
+on:
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: maintenance
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Уборка
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Ветки, артефакты и кэши
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash .github/maintenance.sh
+      - name: Старые dev-выпуски
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash .github/release/cleanup.sh
