@@ -391,14 +391,20 @@ fn the_body_limit_is_enforced() {
 
 #[test]
 fn a_closed_port_is_a_connect_error() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let text = err_text(get(&Client::default(), &url(port)));
-    assert!(
-        text.contains(&format!("подключение к 127.0.0.1:{port}")),
-        "{text}"
-    );
+    // Порт после drop может успеть занять соседний тест: под qemu тогда приходит
+    // ECONNRESET вместо ECONNREFUSED. Повторяем с новым свободным портом.
+    let mut text = String::new();
+    for _ in 0..10 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        text = err_text(get(&Client::default(), &url(port)));
+        if text.contains(&format!("подключение к 127.0.0.1:{port}")) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("{text}");
 }
 
 #[test]
