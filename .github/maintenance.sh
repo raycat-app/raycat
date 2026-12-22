@@ -37,18 +37,18 @@ while IFS=$'\t' read -r branch protected; do
   fi
 done <<<"$branches"
 
-cutoff=$(( $(date -u +%s) - artifact_days * 86400 ))
+cutoff=$(date -u -d "@$(( $(date -u +%s) - artifact_days * 86400 ))" +%Y-%m-%dT%H:%M:%SZ)
 artifacts=$(gh api --paginate "repos/$repo/actions/artifacts?per_page=100" \
-  --jq ".artifacts[] | select((.created_at | fromdateiso8601) < $cutoff) | .id")
+  --jq ".artifacts[] | select(.created_at < \"$cutoff\") | .id")
 while IFS= read -r id; do
   [ -n "$id" ] || continue
   echo "Удаляю старый артефакт: $id"
   run gh api -X DELETE "repos/$repo/actions/artifacts/$id"
 done <<<"$artifacts"
 
-cutoff=$(( $(date -u +%s) - cache_days * 86400 ))
+cutoff=$(date -u -d "@$(( $(date -u +%s) - cache_days * 86400 ))" +%Y-%m-%dT%H:%M:%SZ)
 caches=$(gh api --paginate "repos/$repo/actions/caches?per_page=100" \
-  --jq ".actions_caches[] | select((.last_accessed_at | fromdateiso8601) < $cutoff) | .id")
+  --jq ".actions_caches[] | select(.last_accessed_at < \"$cutoff\") | .id")
 while IFS= read -r id; do
   [ -n "$id" ] || continue
   echo "Удаляю старый кэш: $id"
