@@ -12,6 +12,10 @@ on:
         description: Только собрать и проверить, ничего не публиковать
         type: boolean
         required: true
+      next_version:
+        description: Следующая stable-версия X.Y.Z, зафиксированная в начале запуска CI
+        type: string
+        required: true
     outputs:
       version:
         description: Версия dev-выпуска
@@ -19,6 +23,9 @@ on:
       tag:
         description: Тег dev-выпуска
         value: ${{ jobs.version.outputs.tag }}
+      skip:
+        description: Следующая stable изменилась во время CI, выпуск не публикуется
+        value: ${{ jobs.version.outputs.skip }}
 
 permissions: {}
 
@@ -34,6 +41,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       previous: ${{ steps.version.outputs.previous }}
       last_tag: ${{ steps.version.outputs.last_tag }}
+      skip: ${{ steps.version.outputs.skip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,11 +51,13 @@ jobs:
         id: version
         env:
           RUN_NUMBER: ${{ github.run_number }}
+          PINNED_VERSION: ${{ inputs.next_version }}
         run: bash .github/release/dev-version.sh
 
   files:
     name: Архивы
     needs: version
+    if: ${{ needs.version.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -120,6 +130,7 @@ jobs:
   images:
     name: Образы
     needs: version
+    if: ${{ needs.version.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

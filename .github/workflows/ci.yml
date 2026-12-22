@@ -74,6 +74,32 @@ jobs:
           esac
           printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
 
+  # Номер следующей stable фиксируется один раз на запуск CI: сборки, проверка версии в
+  # архивах и dev-выпуск должны использовать одно и то же значение, даже если stable-тег
+  # появится, пока идут проверки. Для документации номер не нужен.
+  version:
+    name: Версия выпуска
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      next: ${{ steps.version.outputs.next }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # История с тегами, чтобы посчитать номер выпуска.
+          fetch-depth: 0
+      - name: Номер выпуска
+        id: version
+        run: |
+          next=$(bash .github/release/next-version.sh)
+          echo "Следующая stable-версия: $next"
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+
   lint:
     name: Форматирование и линтеры
     runs-on: ubuntu-24.04
@@ -392,7 +418,7 @@ jobs:
   # Сборки по целям разнесены на отдельные задачи: образ, установщик и e2e ждут только свою цель.
   build-x86_64:
     name: Сборка x86_64-unknown-linux-musl
-    needs: changes
+    needs: [changes, version]
     if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -401,24 +427,17 @@ jobs:
     env:
       TARGET: x86_64-unknown-linux-musl
       RAYCAT_COMMIT: ${{ github.sha }}
+      RAYCAT_RELEASE_VERSION: ${{ needs.version.outputs.next }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # История с тегами: по ней считается номер выпуска.
-          fetch-depth: 0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: build-x86_64-${{ env.BUILD_PROFILE }}
           save-if: ${{ env.CACHE_SAVE }}
           cache-on-failure: true
           add-rust-environment-hash-key: false
-      # Номер, под которым выйдет эта сборка: он же попадёт в `raycat --version`.
-      - name: Номер выпуска
-        run: |
-          version=$(bash .github/release/next-version.sh)
-          echo "Номер выпуска: $version"
-          echo "RAYCAT_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Сборка
         run: cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -439,7 +458,7 @@ jobs:
 
   build-aarch64:
     name: Сборка aarch64-unknown-linux-musl
-    needs: changes
+    needs: [changes, version]
     if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -448,24 +467,17 @@ jobs:
     env:
       TARGET: aarch64-unknown-linux-musl
       RAYCAT_COMMIT: ${{ github.sha }}
+      RAYCAT_RELEASE_VERSION: ${{ needs.version.outputs.next }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # История с тегами: по ней считается номер выпуска.
-          fetch-depth: 0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: build-aarch64-${{ env.BUILD_PROFILE }}
           save-if: ${{ env.CACHE_SAVE }}
           cache-on-failure: true
           add-rust-environment-hash-key: false
-      # Номер, под которым выйдет эта сборка: он же попадёт в `raycat --version`.
-      - name: Номер выпуска
-        run: |
-          version=$(bash .github/release/next-version.sh)
-          echo "Номер выпуска: $version"
-          echo "RAYCAT_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Сборка
         run: cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -486,7 +498,7 @@ jobs:
 
   build-armv7:
     name: Сборка armv7-unknown-linux-musleabihf
-    needs: changes
+    needs: [changes, version]
     if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -495,24 +507,17 @@ jobs:
     env:
       TARGET: armv7-unknown-linux-musleabihf
       RAYCAT_COMMIT: ${{ github.sha }}
+      RAYCAT_RELEASE_VERSION: ${{ needs.version.outputs.next }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # История с тегами: по ней считается номер выпуска.
-          fetch-depth: 0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: build-armv7-${{ env.BUILD_PROFILE }}
           save-if: ${{ env.CACHE_SAVE }}
           cache-on-failure: true
           add-rust-environment-hash-key: false
-      # Номер, под которым выйдет эта сборка: он же попадёт в `raycat --version`.
-      - name: Номер выпуска
-        run: |
-          version=$(bash .github/release/next-version.sh)
-          echo "Номер выпуска: $version"
-          echo "RAYCAT_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
       - name: Сборка
         run: cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1053,10 +1058,10 @@ jobs:
   # идёт сухой прогон без публикации. Ручной запуск на main публикует по-настоящему: так можно
   # повторить выпуск вручную, а push от GITHUB_TOKEN CI не запускает.
   # dev использует environment secret release-dev (автоматически, без ревьюера):
-  # защищённое окружение release с одобрением используется только stable-выпуском.
+  # окружение release с секретом приложения используется только stable-выпуском.
   release:
     name: Выпуск dev
-    needs: [changes, result]
+    needs: [changes, version, result]
     # always() обязателен: в result входит dependency-review, который на push пропускается;
     # без явной проверки needs GitHub неявно применяет success() ко всей цепочке needs и
     # молча пропускает release. Результаты changes/result проверяются явно.
@@ -1069,6 +1074,7 @@ jobs:
     uses: ./.github/workflows/release-dev.yml # zizmor: ignore[self-repository] actionlint не знает синтаксиса $/
     with:
       dry_run: ${{ github.ref != 'refs/heads/main' }}
+      next_version: ${{ needs.version.outputs.next }}
 
   # Публикация dev-выпуска вынесена в отдельную задачу верхнего уровня: ей нужен
   # environment secret release-dev, а environment secrets не передаются через
@@ -1076,7 +1082,7 @@ jobs:
   release-publish:
     name: Публикация dev-выпуска
     needs: [changes, release]
-    if: ${{ always() && needs.release.result == 'success' }}
+    if: ${{ always() && needs.release.result == 'success' && needs.release.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release-dev
@@ -1088,15 +1094,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+          # Нужны теги, чтобы перед публикацией перепроверить номер следующей stable.
+          fetch-depth: 0
+      - name: Проверка версии перед публикацией
+        id: guard
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          base=${TAG#v}
+          base=${base%-dev.*}
+          current=$(bash .github/release/next-version.sh)
+          if [ "$current" != "$base" ]; then
+            echo "::notice::Следующая stable изменилась ($base -> $current); dev-выпуск $TAG не публикуется."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: ${{ steps.guard.outputs.publish == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dev
           path: release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: ${{ steps.guard.outputs.publish == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sbom-dev
           path: sbom
       - name: SBOM для выпуска
+        if: ${{ steps.guard.outputs.publish == 'true' }}
         env:
           VERSION: ${{ needs.release.outputs.version }}
         run: |
@@ -1107,7 +1132,7 @@ jobs:
           done
           bash .github/release/sums.sh release
       - name: Аттестация происхождения архивов и SBOM
-        if: ${{ github.ref == 'refs/heads/main' }}
+        if: ${{ github.ref == 'refs/heads/main' && steps.guard.outputs.publish == 'true' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -1117,7 +1142,7 @@ jobs:
       # получает, и GitHub отказывает ему (HTTP 403), если файлы workflow в main уже не
       # такие, как в коммите выпуска. Пока приложение не настроено — GITHUB_TOKEN.
       - id: app
-        if: ${{ github.ref == 'refs/heads/main' && vars.RELEASE_APP_CLIENT_ID != '' }}
+        if: ${{ github.ref == 'refs/heads/main' && vars.RELEASE_APP_CLIENT_ID != '' && steps.guard.outputs.publish == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
@@ -1125,7 +1150,7 @@ jobs:
           permission-contents: write
           permission-workflows: write
       - name: GitHub prerelease
-        if: ${{ github.ref == 'refs/heads/main' }}
+        if: ${{ github.ref == 'refs/heads/main' && steps.guard.outputs.publish == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -1135,7 +1160,7 @@ jobs:
           gh release create "$TAG" release/*.tar.gz release/SHA256SUMS release/*.spdx.json \
             --repo "$REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes-file release/notes.md
       - name: Сухой прогон
-        if: ${{ github.ref != 'refs/heads/main' }}
+        if: ${{ github.ref != 'refs/heads/main' && steps.guard.outputs.publish == 'true' }}
         env:
           TAG: ${{ needs.release.outputs.tag }}
         run: echo "Сухой прогон. Выпуск $TAG не создан, файлы лежат в артефакте release-dev."
