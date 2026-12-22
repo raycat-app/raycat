@@ -2,8 +2,8 @@ name: Новые версии клиентов
 
 # Раз в сутки узнаёт последние стабильные версии Happ (Windows, Android) и INCY (Android, Desktop)
 # и сравнивает их с версиями, по которым сняты образцы запросов. Для каждой новой версии
-# client-update.yml снимает настоящий запрос, обновляет профиль и открывает PR; решение о
-# слиянии за человеком. Новых версий нет — ничего не запускается.
+# client-update.yml снимает настоящий запрос, обновляет профиль, открывает PR и сливает его
+# после зелёных проверок. Новых версий нет — ничего не запускается.
 
 on:
   schedule:
@@ -58,9 +58,9 @@ jobs:
     permissions:
       checks: read
       actions: read
-      contents: write
+      contents: read
       issues: write
-      pull-requests: write
+      pull-requests: read
     with:
       app: ${{ matrix.app }}
       platform: ${{ matrix.platform }}

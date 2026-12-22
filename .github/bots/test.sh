@@ -68,7 +68,7 @@ check "решение: свежий PR с упавшим статусом не �
 check "решение: свежий PR с упавшим запуском не ждёт" "go: #5 проверки упали" "$(decide "[$c]" "$window")"
 check "решение: отменённая проверка считается упавшей" "go: #5 проверки упали" "$(decide "[$d]" "$window")"
 check "решение: PR старше порога обновляется, даже с идущими проверками" "go: #5 не менялся дольше порога" "$(decide "[$e]" "$window")"
-check "решение: свежий PR с пройденными проверками ждёт человека" "wait: #5 свежий" "$(decide "[$f]" "$window")"
+check "решение: свежий PR с пройденными проверками ждёт слияния" "wait: #5 свежий" "$(decide "[$f]" "$window")"
 check "решение: свежий PR без проверок ждёт" "wait: #5 свежий" "$(decide "[$g]" "$window")"
 check "решение: упавший PR не блокирует, свежий ждущий блокирует" "wait: #6 свежий" "$(decide "[$b,$h]" "$window")"
 check "решение: упавший и старый PR не блокируют" "go: #5 проверки упали, #6 не менялся дольше порога" "$(decide "[$b,$i]" "$window")"
@@ -121,12 +121,10 @@ check "устаревшие: открытых PR нет — пусто" "" "$(ec
 check "устаревшие: версия без номера — ошибка" error "$(failed bash "$dir/superseded.sh" ver bot/xray- <"$work/prs.json")"
 check "устаревшие: нет префикса — ошибка" error "$(failed bash "$dir/superseded.sh" 1.0.0 <"$work/no-prs.json")"
 
-for workflow in routing-data client-update; do
-  if grep -q 'gh pr merge' "$dir/../workflows/$workflow.yml"; then
-    check "боты: $workflow.yml не сливает PR сам" error ok
-  else
-    check "боты: $workflow.yml не сливает PR сам" ok ok
-  fi
+for workflow in routing-data client-update xray-update deps-fix; do
+  file="$dir/../workflows/$workflow.yml"
+  check "боты: $workflow.yml ждёт обязательные проверки" yes "$(grep -q 'name: Ожидание проверок PR' "$file" && echo yes || echo no)"
+  check "боты: $workflow.yml сливает PR после проверок" yes "$(grep -q 'gh pr merge .*--squash --delete-branch --match-head-commit' "$file" && echo yes || echo no)"
 done
 check "боты: deps-fix.yml использует постоянную ветку" yes "$(grep -q 'branch="bot/deps-fix"' "$dir/../workflows/deps-fix.yml" && echo yes || echo no)"
 

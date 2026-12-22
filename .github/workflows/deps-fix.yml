@@ -4,19 +4,19 @@ name: Исправление зависимостей
 # падает, бот точечно обновляет пакеты из отчёта (cargo update -p <пакет> --precise <версия>) и
 # открывает PR «fix: обновление уязвимых зависимостей (…)» с меткой «безопасность». Полное
 # обновление Cargo.lock бот не делает: если точечное не помогло, он заводит issue и оставляет
-# решение человеку. Обычные исправления берут версию не моложе 7 дней; security-fix (vulnerability
-# и unsound из advisory) — сразу, с явной пометкой в PR. PR бот не сливает: обязательные проверки
-# идут на PR сами, решение о слиянии за человеком.
+# исправление человеку. Обычные исправления берут версию не моложе 7 дней; security-fix (vulnerability
+# и unsound из advisory) — сразу, с явной пометкой в PR. Обязательные проверки идут на PR сами;
+# бот ждёт «Итог» и «Заголовок PR» и сливает PR после зелёных.
 # Свежий PR бота (моложе 12 часов, проверки не упали) не даёт открыть новый; упавший или старый PR
 # обновляется поверх: та же ветка bot/deps-fix и тот же PR. Старые PR с датированными ветками
 # закрываются.
-# Если исправить не удалось, заводится issue с отчётом cargo-deny (одно).
+# Если исправить не удалось или PR не прошёл проверки, заводится issue с отчётом cargo-deny (одно).
 # Когда cargo deny на main снова проходит, открытые issue бота закрываются.
 # Разбор отчёта, выдержка версий и тесты — в .github/deps.
 #
-# Ветку и PR бот делает токеном приложения (vars.BOTS_APP_CLIENT_ID,
+# Ветку, PR и слияние бот делает токеном приложения (vars.BOTS_APP_CLIENT_ID,
 # secrets.BOTS_APP_KEY): его события, в отличие от GITHUB_TOKEN, запускают обычные проверки PR.
-# Токен создаётся после обновления и живёт до конца задачи; слияния нет.
+# Токен для ветки и PR создаётся после обновления, а для слияния — после зелёных проверок.
 
 on:
   schedule:
@@ -81,6 +81,8 @@ jobs:
       statuses: read
     outputs:
       pr: ${{ steps.pr.outputs.number }}
+      sha: ${{ steps.pr.outputs.sha }}
+      branch: ${{ steps.pr.outputs.branch }}
     env:
       REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -173,7 +175,7 @@ jobs:
           }
       # Ветку и PR бот делает токеном приложения: в отличие от событий GITHUB_TOKEN, его события
       # запускают обычные проверки PR. Токен создаётся после обновления и передаётся только шагам
-      # записи; слияния нет.
+      # записи.
       - id: app
         if: ${{ steps.open.outputs.open == '0' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -210,8 +212,8 @@ jobs:
               echo "Не обновлены автоматически, нужен человек: $(paste -sd ' ' "$RUNNER_TEMP/blocked.txt")"
             fi
             echo
-            echo "Полное обновление Cargo.lock бот не делает. PR не сливается автоматически: нужны"
-            echo "зелёные обязательные проверки и решение человека."
+            echo "Полное обновление Cargo.lock бот не делает. PR сливается автоматически после"
+            echo "зелёных обязательных проверок."
             echo
             echo "Отчёт cargo-deny до обновления:"
             echo
@@ -242,6 +244,8 @@ jobs:
           [[ "$number" =~ ^[0-9]+$ ]] || { echo "::error::номер PR не определён"; exit 1; }
           {
             echo "number=$number"
+            echo "sha=$(git rev-parse HEAD)"
+            echo "branch=$branch"
           } >> "$GITHUB_OUTPUT"
       - name: Старые PR бота
         if: ${{ steps.open.outputs.open == '0' }}
@@ -261,6 +265,66 @@ jobs:
           path: ${{ runner.temp }}/deny-after.jsonl
           if-no-files-found: ignore
           retention-days: 7
+
+  verify:
+    name: Проверки и слияние
+    needs: fix
+    if: ${{ needs.fix.outputs.pr != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ needs.fix.outputs.pr }}
+      SHA: ${{ needs.fix.outputs.sha }}
+      BRANCH: ${{ needs.fix.outputs.branch }}
+    steps:
+      - name: Ожидание проверок PR
+        run: |
+          # PR открыт токеном приложения, на нём идут обычные проверки. Бот ждёт
+          # обязательные из ruleset — «Заголовок PR» и «Итог» — на своём коммите.
+          state() {
+            gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" |
+              jq -r --arg name "$1" '[.check_runs[] | select(.name == $name)] | sort_by(.started_at) | last | if . == null then "нет" else "\(.status) \(.conclusion)" end'
+          }
+          title=нет
+          total=нет
+          for _ in $(seq 1 160); do
+            title=$(state "Заголовок PR")
+            total=$(state "Итог")
+            echo "Заголовок PR: $title; Итог: $total"
+            if [[ $title == completed* && $total == completed* ]]; then
+              if [ "$title" = "completed success" ] && [ "$total" = "completed success" ]; then
+                echo "Обязательные проверки PR пройдены"
+                exit 0
+              fi
+              echo "::error::проверки PR не прошли: Заголовок PR: $title; Итог: $total"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "::error::проверки PR не закончились за 80 минут: Заголовок PR: $title; Итог: $total"
+          exit 1
+      # Токен приложения живёт час, а проверки могут идти дольше: создаём его прямо перед
+      # слиянием, а не на старте ожидания.
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOTS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOTS_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Слияние
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          title=$(gh pr view "$PR" -R "$REPO" --json title --jq .title)
+          body=$(gh pr view "$PR" -R "$REPO" --json body --jq .body)
+          gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" --subject "$title (#$PR)" --body "$body"
 
   close:
     name: Закрытие issue
@@ -288,8 +352,8 @@ jobs:
 
   report:
     name: Отчёт об ошибке
-    needs: [scan, fix]
-    if: ${{ always() && needs.fix.result == 'failure' }}
+    needs: [scan, fix, verify]
+    if: ${{ always() && (needs.fix.result == 'failure' || needs.verify.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -300,6 +364,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       FIX: ${{ needs.fix.result }}
+      VERIFY: ${{ needs.verify.result }}
       PR: ${{ needs.fix.outputs.pr }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -318,16 +383,27 @@ jobs:
           path: ${{ runner.temp }}/after
       - name: Issue
         run: |
-          title="Зависимости: не удалось исправить автоматически"
+          if [ "$VERIFY" = failure ]; then
+            title="Зависимости: PR бота не прошёл проверки"
+          else
+            title="Зависимости: не удалось исправить автоматически"
+          fi
           report="$RUNNER_TEMP/after/deny-after.jsonl"
           [ -s "$report" ] || report="$RUNNER_TEMP/main/deny.jsonl"
           {
-            echo "Автоматическое точечное исправление зависимостей не удалось. Полное обновление"
-            echo "Cargo.lock бот не выполняет: посмотрите отчёт и обновите пакеты вручную."
+            if [ "$VERIFY" = failure ]; then
+              echo "Автоматическое исправление зависимостей не дошло до слияния."
+            else
+              echo "Автоматическое точечное исправление зависимостей не удалось. Полное обновление"
+              echo "Cargo.lock бот не выполняет: посмотрите отчёт и обновите пакеты вручную."
+            fi
             echo
             echo "- исправление: $FIX"
             if [ -n "$PR" ]; then
               echo "- PR: #$PR"
+            fi
+            if [ "$VERIFY" = failure ]; then
+              echo "- проверки и слияние: $VERIFY"
             fi
             echo "- прогон: $RUN_URL"
             echo
