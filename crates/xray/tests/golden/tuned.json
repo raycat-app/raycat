@@ -1,19 +1,35 @@
 {
-  "log": {"loglevel": "warning", "access": "none"},
+  "log": {
+    "loglevel": "warning",
+    "access": "none"
+  },
   "api": {
     "tag": "api",
     "listen": "/run/raycat/xray-api.sock",
-    "services": ["RoutingService", "ObservatoryService", "StatsService"]
+    "services": [
+      "RoutingService",
+      "ObservatoryService",
+      "StatsService"
+    ]
   },
   "stats": {},
-  "policy": {"system": {"statsOutboundUplink": true, "statsOutboundDownlink": true}},
+  "policy": {
+    "system": {
+      "statsOutboundUplink": true,
+      "statsOutboundDownlink": true
+    }
+  },
   "dns": {
     "tag": "dns-internal",
     "queryStrategy": "UseIPv4",
     "servers": [
       {
         "address": "1.1.1.1",
-        "domains": ["full:reality.example.com", "full:xhttp.example.com", "full:hy2.example.com"],
+        "domains": [
+          "full:reality.example.com",
+          "full:xhttp.example.com",
+          "full:hy2.example.com"
+        ],
         "skipFallback": true
       },
       "fakedns",
@@ -21,9 +37,19 @@
       "8.8.8.8"
     ]
   },
-  "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 65535}],
+  "fakedns": [
+    {
+      "ipPool": "198.18.0.0/15",
+      "poolSize": 65535
+    }
+  ],
   "observatory": {
-    "subjectSelector": ["node-001-main", "node-002-main", "node-003-main", "node-004-main"],
+    "subjectSelector": [
+      "node-001-main",
+      "node-002-main",
+      "node-003-main",
+      "node-004-main"
+    ],
     "probeUrl": "https://www.gstatic.com/generate_204",
     "probeInterval": "30s",
     "enableConcurrency": true
@@ -32,21 +58,56 @@
     "balancers": [
       {
         "tag": "auto",
-        "selector": ["node-001-main", "node-002-main", "node-003-main", "node-004-main"],
-        "strategy": {"type": "leastPing"},
+        "selector": [
+          "node-001-main",
+          "node-002-main",
+          "node-003-main",
+          "node-004-main"
+        ],
+        "strategy": {
+          "type": "leastPing"
+        },
         "fallbackTag": "node-001-main"
       }
     ],
     "rules": [
-      {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
-      {"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "direct"},
-      {"type": "field", "port": "53", "outboundTag": "dns-out"},
       {
         "type": "field",
-        "ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10", "127.0.0.0/8"],
+        "inboundTag": [
+          "api"
+        ],
+        "outboundTag": "api"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "dns-internal"
+        ],
         "outboundTag": "direct"
       },
-      {"type": "field", "network": "tcp,udp", "balancerTag": "auto"}
+      {
+        "type": "field",
+        "port": "53",
+        "outboundTag": "dns-out"
+      },
+      {
+        "type": "field",
+        "ip": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "169.254.0.0/16",
+          "fc00::/7",
+          "fe80::/10",
+          "127.0.0.0/8"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "type": "field",
+        "network": "tcp,udp",
+        "balancerTag": "auto"
+      }
     ]
   },
   "inbounds": [
@@ -54,9 +115,24 @@
       "tag": "tproxy-in",
       "protocol": "dokodemo-door",
       "port": 12345,
-      "settings": {"network": "tcp,udp", "followRedirect": true},
-      "streamSettings": {"sockopt": {"tproxy": "tproxy"}},
-      "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic", "fakedns"]}
+      "settings": {
+        "network": "tcp,udp",
+        "followRedirect": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic",
+          "fakedns"
+        ]
+      }
     }
   ],
   "outbounds": [
@@ -64,13 +140,11 @@
       "tag": "node-001-main",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "reality.example.com",
-            "port": 443,
-            "users": [{"id": "00000000-0000-0000-0000-000000000000", "encryption": "none", "flow": "xtls-rprx-vision"}]
-          }
-        ]
+        "address": "reality.example.com",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       },
       "streamSettings": {
         "network": "tcp",
@@ -82,51 +156,78 @@
           "shortId": "0000000000000000",
           "spiderX": "/"
         },
-        "sockopt": {"dialerProxy": "node-001-x-fragment", "domainStrategy": "UseIPv4", "mark": 255, "tcpCongestion": "bbr"}
+        "sockopt": {
+          "dialerProxy": "node-001-x-fragment",
+          "domainStrategy": "UseIPv4",
+          "mark": 255,
+          "tcpCongestion": "bbr"
+        }
       }
     },
     {
       "tag": "node-001-x-fragment",
       "protocol": "freedom",
-      "settings": {"fragment": {"packets": "tlshello", "length": "100-200", "interval": "10-20"}},
-      "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4", "mark": 255, "tcpCongestion": "bbr"}}
+      "settings": {
+        "fragment": {
+          "packets": "tlshello",
+          "length": "100-200",
+          "interval": "10-20"
+        }
+      },
+      "streamSettings": {
+        "sockopt": {
+          "domainStrategy": "UseIPv4",
+          "mark": 255,
+          "tcpCongestion": "bbr"
+        }
+      }
     },
     {
       "tag": "node-002-main",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "xhttp.example.com",
-            "port": 443,
-            "users": [{"id": "00000000-0000-0000-0000-000000000000", "encryption": "none"}]
-          }
-        ]
+        "address": "xhttp.example.com",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "xhttp",
         "security": "tls",
-        "tlsSettings": {"serverName": "xhttp.example.com", "fingerprint": "chrome", "alpn": ["h2"]},
+        "tlsSettings": {
+          "serverName": "xhttp.example.com",
+          "fingerprint": "chrome",
+          "alpn": [
+            "h2"
+          ]
+        },
         "xhttpSettings": {
           "path": "/",
           "host": "xhttp.example.com",
           "mode": "auto",
-          "xmux": {"maxConnections": 4, "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}
+          "xmux": {
+            "maxConnections": 4,
+            "hMaxRequestTimes": "600-900",
+            "hMaxReusableSecs": "1800-3000"
+          }
         },
-        "sockopt": {"dialerProxy": "node-002-x-hop", "domainStrategy": "UseIPv4", "mark": 255, "tcpCongestion": "bbr"}
+        "sockopt": {
+          "dialerProxy": "node-002-x-hop",
+          "domainStrategy": "UseIPv4",
+          "mark": 255,
+          "tcpCongestion": "bbr"
+        }
       }
     },
     {
       "tag": "node-002-x-hop",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "203.0.113.10",
-            "port": 443,
-            "users": [{"id": "00000000-0000-0000-0000-000000000000", "encryption": "none", "flow": "xtls-rprx-vision"}]
-          }
-        ]
+        "address": "203.0.113.10",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       },
       "streamSettings": {
         "network": "tcp",
@@ -138,45 +239,72 @@
           "shortId": "0000000000000000",
           "spiderX": "/"
         },
-        "sockopt": {"domainStrategy": "UseIPv4", "mark": 255, "tcpCongestion": "bbr"}
+        "sockopt": {
+          "domainStrategy": "UseIPv4",
+          "mark": 255,
+          "tcpCongestion": "bbr"
+        }
       }
     },
     {
       "tag": "node-003-main",
       "protocol": "hysteria",
-      "settings": {"version": 2, "address": "hy2.example.com", "port": 443},
+      "settings": {
+        "version": 2,
+        "address": "hy2.example.com",
+        "port": 443
+      },
       "streamSettings": {
         "network": "hysteria",
         "security": "tls",
-        "tlsSettings": {"serverName": "hy2.example.com", "alpn": ["h3"]},
-        "hysteriaSettings": {"version": 2, "auth": "00000000-0000-0000-0000-000000000000"},
-        "sockopt": {"domainStrategy": "UseIPv4", "mark": 255}
+        "tlsSettings": {
+          "serverName": "hy2.example.com",
+          "alpn": [
+            "h3"
+          ]
+        },
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "00000000-0000-0000-0000-000000000000"
+        },
+        "sockopt": {
+          "domainStrategy": "UseIPv4",
+          "mark": 255
+        }
       }
     },
     {
       "tag": "node-004-main",
       "protocol": "trojan",
       "settings": {
-        "servers": [{"address": "203.0.113.20", "port": 443, "password": "00000000-0000-0000-0000-000000000000"}]
+        "address": "203.0.113.20",
+        "port": 443,
+        "password": "00000000-0000-0000-0000-000000000000"
       },
       "streamSettings": {
         "network": "tcp",
         "security": "tls",
-        "tlsSettings": {"serverName": "example.com", "fingerprint": "chrome"},
-        "sockopt": {"dialerProxy": "node-004-x-relay", "domainStrategy": "UseIPv4", "mark": 255, "tcpCongestion": "bbr"}
+        "tlsSettings": {
+          "serverName": "example.com",
+          "fingerprint": "chrome"
+        },
+        "sockopt": {
+          "dialerProxy": "node-004-x-relay",
+          "domainStrategy": "UseIPv4",
+          "mark": 255,
+          "tcpCongestion": "bbr"
+        }
       }
     },
     {
       "tag": "node-004-x-relay",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "203.0.113.21",
-            "port": 443,
-            "users": [{"id": "00000000-0000-0000-0000-000000000000", "encryption": "none", "flow": "xtls-rprx-vision"}]
-          }
-        ]
+        "address": "203.0.113.21",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       },
       "streamSettings": {
         "network": "tcp",
@@ -188,11 +316,32 @@
           "shortId": "0000000000000000",
           "spiderX": "/"
         },
-        "sockopt": {"domainStrategy": "UseIPv4", "mark": 255, "tcpCongestion": "bbr"}
+        "sockopt": {
+          "domainStrategy": "UseIPv4",
+          "mark": 255,
+          "tcpCongestion": "bbr"
+        }
       }
     },
-    {"tag": "direct", "protocol": "freedom", "settings": {}, "streamSettings": {"sockopt": {"mark": 255}}},
-    {"tag": "block", "protocol": "blackhole", "settings": {}},
-    {"tag": "dns-out", "protocol": "dns", "settings": {}}
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {
+        "sockopt": {
+          "mark": 255
+        }
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole",
+      "settings": {}
+    },
+    {
+      "tag": "dns-out",
+      "protocol": "dns",
+      "settings": {}
+    }
   ]
 }

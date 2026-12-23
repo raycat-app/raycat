@@ -984,11 +984,12 @@ mod tests {
             outbounds: vec![serde_json::json!({
                 "tag": "proxy",
                 "protocol": "vless",
-                "settings": {"vnext": [{
+                "settings": {
                     "address": "203.0.113.9",
                     "port": 443,
-                    "users": [{"id": "00000000-0000-0000-0000-000000000000", "encryption": "none"}]
-                }]},
+                    "id": "00000000-0000-0000-0000-000000000000",
+                    "encryption": "none"
+                },
                 "streamSettings": {"network": "xhttp", "security": "tls"}
             })],
         }

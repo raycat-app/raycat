@@ -44,11 +44,11 @@ fn config(api_socket: &Path) -> Value {
         json!({
             "tag": tag,
             "protocol": "trojan",
-            "settings": {"servers": [{
+            "settings": {
                 "address": "127.0.0.1",
                 "port": free_port(),
                 "password": "00000000-0000-0000-0000-000000000000",
-            }]},
+            },
         })
     };
     json!({

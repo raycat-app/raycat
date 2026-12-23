@@ -116,19 +116,11 @@
     {
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "reality.example.com",
-            "port": 443,
-            "users": [
-              {
-                "encryption": "none",
-                "flow": "xtls-rprx-vision",
-                "id": "00000000-0000-0000-0000-000000000000"
-              }
-            ]
-          }
-        ]
+        "address": "reality.example.com",
+        "port": 443,
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "id": "00000000-0000-0000-0000-000000000000"
       },
       "streamSettings": {
         "network": "tcp",
@@ -166,18 +158,10 @@
     {
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "xhttp.example.com",
-            "port": 443,
-            "users": [
-              {
-                "encryption": "none",
-                "id": "00000000-0000-0000-0000-000000000000"
-              }
-            ]
-          }
-        ]
+        "address": "xhttp.example.com",
+        "port": 443,
+        "encryption": "none",
+        "id": "00000000-0000-0000-0000-000000000000"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -204,19 +188,11 @@
     {
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "203.0.113.10",
-            "port": 443,
-            "users": [
-              {
-                "encryption": "none",
-                "flow": "xtls-rprx-vision",
-                "id": "00000000-0000-0000-0000-000000000000"
-              }
-            ]
-          }
-        ]
+        "address": "203.0.113.10",
+        "port": 443,
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "id": "00000000-0000-0000-0000-000000000000"
       },
       "streamSettings": {
         "network": "tcp",
@@ -263,13 +239,9 @@
     {
       "protocol": "trojan",
       "settings": {
-        "servers": [
-          {
-            "address": "203.0.113.20",
-            "password": "00000000-0000-0000-0000-000000000000",
-            "port": 443
-          }
-        ]
+        "address": "203.0.113.20",
+        "password": "00000000-0000-0000-0000-000000000000",
+        "port": 443
       },
       "streamSettings": {
         "network": "tcp",
@@ -288,19 +260,11 @@
     {
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "203.0.113.21",
-            "port": 443,
-            "users": [
-              {
-                "encryption": "none",
-                "flow": "xtls-rprx-vision",
-                "id": "00000000-0000-0000-0000-000000000000"
-              }
-            ]
-          }
-        ]
+        "address": "203.0.113.21",
+        "port": 443,
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "id": "00000000-0000-0000-0000-000000000000"
       },
       "streamSettings": {
         "network": "tcp",

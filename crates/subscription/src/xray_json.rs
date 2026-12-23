@@ -50,7 +50,7 @@ pub(crate) fn parse(value: &Value) -> Content {
                     push_warning(
                         &mut content.warnings,
                         format!(
-                            "конфиг «{}»: удалены привилегированные поля outbound: {}",
+                            "конфиг «{}»: удалены запрещённые поля outbound: {}",
                             node.name,
                             removed.join(", ")
                         ),
@@ -180,6 +180,16 @@ mod tests {
         json!({
             "tag": tag,
             "protocol": "vless",
+            "settings": {"address": address, "port": 443,
+                "id": "00000000-0000-0000-0000-000000000000", "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "none"},
+        })
+    }
+
+    fn legacy_vless(tag: &str, address: &str) -> Value {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
             "settings": {"vnext": [{"address": address, "port": 443,
                 "users": [{"id": "00000000-0000-0000-0000-000000000000", "encryption": "none"}]}]},
             "streamSettings": {"network": "raw", "security": "none"},
@@ -247,9 +257,23 @@ mod tests {
         assert_eq!(tags(&content.nodes[0]), ["proxy"]);
         assert_eq!(tags(&content.nodes[1]), ["x"]);
         assert_eq!(
-            content.nodes[0].outbounds[0]["settings"]["vnext"][0]["address"],
+            content.nodes[0].outbounds[0]["settings"]["address"],
             "b.example.com"
         );
+    }
+
+    #[test]
+    fn legacy_vnext_from_panel_is_flattened() {
+        let doc =
+            json!({"remarks": "Старый", "outbounds": [legacy_vless("proxy", "old.example.com")]});
+        let content = parse(&doc);
+        assert_eq!(content.nodes.len(), 1);
+        let settings = &content.nodes[0].outbounds[0]["settings"];
+        assert_eq!(settings["address"], "old.example.com");
+        assert_eq!(settings["port"], 443);
+        assert_eq!(settings["id"], "00000000-0000-0000-0000-000000000000");
+        assert_eq!(settings["encryption"], "none");
+        assert!(settings.get("vnext").is_none());
     }
 
     #[test]
