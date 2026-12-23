@@ -75,9 +75,110 @@ fn sanitize_map(source: &Map<String, Value>) -> (Map<String, Value>, Vec<String>
         }
     }
     strip_sockopt(&mut clean, &mut removed);
+    normalize_legacy_settings(&mut clean);
     removed.sort();
     removed.dedup();
     (clean, removed)
+}
+
+/// Xray 26.12.22 убрал вложенные формы настроек прокси-outbound'ов: вместо
+/// `settings.vnext` (VLESS, `VMess`) и `settings.servers` (Trojan, Shadowsocks)
+/// адрес, порт и учётные данные лежат прямо в `settings`. Подписки xray-json
+/// могут присылать старый вид; разворачиваем его, чтобы конфиг запускался.
+fn normalize_legacy_settings(outbound: &mut Map<String, Value>) {
+    let protocol = outbound
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let Some(protocol) = protocol else {
+        return;
+    };
+    let Some(Value::Object(settings)) = outbound.get_mut("settings") else {
+        return;
+    };
+    match protocol.as_str() {
+        "vless" | "vmess" => flatten_vnext(settings),
+        "trojan" | "shadowsocks" | "http" | "socks" => flatten_servers(settings),
+        _ => {}
+    }
+}
+
+fn single_object(value: &Value) -> Option<&Map<String, Value>> {
+    let items = value.as_array()?;
+    if items.len() != 1 {
+        return None;
+    }
+    items[0].as_object()
+}
+
+fn has_flat_address(settings: &Map<String, Value>) -> bool {
+    settings
+        .get("address")
+        .is_some_and(|value| !value.is_null())
+}
+
+fn flatten_vnext(settings: &mut Map<String, Value>) {
+    let Some(value) = settings.remove("vnext") else {
+        return;
+    };
+    if value.is_null() {
+        return;
+    }
+    // Старый xray при заданном плоском address игнорировал vnext; новая форма и
+    // есть плоская, поэтому вложенную часть просто убираем.
+    if has_flat_address(settings) {
+        return;
+    }
+    let Some(entry) = single_object(&value) else {
+        settings.insert("vnext".to_owned(), value);
+        return;
+    };
+    let Some(user) = entry.get("users").and_then(single_object) else {
+        settings.insert("vnext".to_owned(), value);
+        return;
+    };
+    for (key, value) in entry {
+        if key != "users" {
+            settings.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, value) in user {
+        settings.insert(key.clone(), value.clone());
+    }
+}
+
+fn flatten_servers(settings: &mut Map<String, Value>) {
+    let Some(value) = settings.remove("servers") else {
+        return;
+    };
+    if value.is_null() {
+        return;
+    }
+    if has_flat_address(settings) {
+        return;
+    }
+    let Some(entry) = single_object(&value) else {
+        settings.insert("servers".to_owned(), value);
+        return;
+    };
+    let mut user = None;
+    if let Some(users) = entry.get("users") {
+        let Some(found) = single_object(users) else {
+            settings.insert("servers".to_owned(), value);
+            return;
+        };
+        user = Some(found);
+    }
+    for (key, value) in entry {
+        if key != "users" {
+            settings.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(user) = user {
+        for (key, value) in user {
+            settings.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 /// Go-декодер JSON в xray сравнивает имена полей без учёта ASCII-регистра, поэтому
@@ -99,14 +200,20 @@ fn canonical_field(key: &str, allowed: &[&'static str]) -> Option<&'static str> 
 /// Рекурсивно чистит `sockopt` в любом месте outbound'а: XHTTP `extra` умеет нести
 /// `downloadSettings` со своими настройками сокета.
 fn strip_sockopt(map: &mut Map<String, Value>, removed: &mut Vec<String>) {
-    let accept: Vec<String> = map
-        .keys()
-        .filter(|key| key.eq_ignore_ascii_case("acceptProxyProtocol"))
-        .cloned()
-        .collect();
-    for key in accept {
-        map.remove(&key);
-        removed.push(key);
+    for forbidden in ["acceptProxyProtocol", "allowInsecure"] {
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case(forbidden))
+            .cloned()
+            .collect();
+        for key in keys {
+            map.remove(&key);
+            removed.push(if forbidden == "allowInsecure" {
+                "allowInsecure".to_owned()
+            } else {
+                key
+            });
+        }
     }
 
     let variants: Vec<String> = map
@@ -737,6 +844,109 @@ mod tests {
         let compiled = compile_node(1, &node, None).unwrap();
 
         assert_eq!(tags(&compiled), ["node-001-main"]);
+    }
+
+    #[test]
+    fn legacy_nested_outbounds_become_flat() {
+        let cases = [
+            (
+                json!({"tag": "vless", "protocol": "vless", "settings": {"vnext": [{
+                    "address": "a.example.com",
+                    "port": 443,
+                    "users": [{"id": "u", "encryption": "none", "flow": "xtls-rprx-vision", "level": 1, "email": "e"}]
+                }]}}),
+                json!({"address": "a.example.com", "port": 443, "id": "u",
+                       "encryption": "none", "flow": "xtls-rprx-vision", "level": 1, "email": "e"}),
+            ),
+            (
+                json!({"tag": "vmess", "protocol": "vmess", "settings": {"vnext": [{
+                    "address": "v.example.com",
+                    "port": 8443,
+                    "users": [{"id": "u", "security": "auto", "level": 2}]
+                }]}}),
+                json!({"address": "v.example.com", "port": 8443, "id": "u", "security": "auto", "level": 2}),
+            ),
+            (
+                json!({"tag": "trojan", "protocol": "trojan", "settings": {"servers": [{
+                    "address": "t.example.com", "port": 443, "password": "pw", "level": 1
+                }]}}),
+                json!({"address": "t.example.com", "port": 443, "password": "pw", "level": 1}),
+            ),
+            (
+                json!({"tag": "ss", "protocol": "shadowsocks", "settings": {"servers": [{
+                    "address": "s.example.com", "port": 8388, "method": "aes-128-gcm", "password": "pw"
+                }]}}),
+                json!({"address": "s.example.com", "port": 8388, "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                json!({"tag": "http", "protocol": "http", "settings": {"servers": [{
+                    "address": "p.example.com", "port": 3128,
+                    "users": [{"user": "u", "pass": "p", "level": 1}]
+                }]}}),
+                json!({"address": "p.example.com", "port": 3128, "user": "u", "pass": "p", "level": 1}),
+            ),
+            (
+                json!({"tag": "socks", "protocol": "socks", "settings": {"servers": [{
+                    "address": "socks.example.com", "port": 1080,
+                    "users": [{"user": "u", "pass": "p"}]
+                }]}}),
+                json!({"address": "socks.example.com", "port": 1080, "user": "u", "pass": "p"}),
+            ),
+        ];
+        for (mut input, expected) in cases {
+            sanitize_outbound(&mut input);
+            assert_eq!(input["settings"], expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn malformed_legacy_lists_are_left_for_xray_to_reject() {
+        let mut many = json!({"protocol": "vless", "settings": {"vnext": [
+            {"address": "a.example.com", "port": 443, "users": [{"id": "u"}]},
+            {"address": "b.example.com", "port": 443, "users": [{"id": "u"}]}
+        ]}});
+        sanitize_outbound(&mut many);
+        assert_eq!(many["settings"]["vnext"].as_array().unwrap().len(), 2);
+        let mut flat = json!({"protocol": "vless",
+            "settings": {"address": "flat.example.com", "port": 443, "id": "u", "encryption": "none",
+                         "vnext": [{"address": "old.example.com"}]}});
+        sanitize_outbound(&mut flat);
+        assert_eq!(flat["settings"]["address"], "flat.example.com");
+        assert!(flat["settings"].get("vnext").is_none());
+    }
+
+    #[test]
+    fn allow_insecure_is_removed_from_nested_security() {
+        let mut outbound = json!({
+            "protocol": "vless",
+            "settings": {"address": "a.example.com", "port": 443, "id": "u", "encryption": "none"},
+            "streamSettings": {
+                "security": "tls",
+                "tlsSettings": {"AllowInsecure": true, "serverName": "a.example.com"},
+                "xhttpSettings": {"extra": {"downloadSettings": {"tlsSettings": {"allowInsecure": true}}}}
+            }
+        });
+        let removed = sanitize_outbound(&mut outbound);
+        assert!(
+            removed.iter().any(|field| field == "allowInsecure"),
+            "{removed:?}"
+        );
+        assert!(
+            outbound
+                .pointer("/streamSettings/tlsSettings/AllowInsecure")
+                .is_none()
+        );
+        assert!(
+            outbound
+                .pointer(
+                    "/streamSettings/xhttpSettings/extra/downloadSettings/tlsSettings/allowInsecure"
+                )
+                .is_none()
+        );
+        assert_eq!(
+            outbound["streamSettings"]["tlsSettings"]["serverName"],
+            "a.example.com"
+        );
     }
 
     #[test]

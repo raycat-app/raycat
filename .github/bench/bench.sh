@@ -200,8 +200,8 @@ write_configs() {
           "dest":"127.0.0.1:'"$dest_port"'","serverNames":["www.example.com"],
           "privateKey":"'"$private_key"'","shortIds":["'"$short_id"'"]}}}'
       outbound='{"protocol":"vless",
-        "settings":{"vnext":[{"address":"'"$node_ip"'","port":'"$server_port"',
-          "users":[{"id":"'"$uuid"'","encryption":"none","flow":"xtls-rprx-vision"}]}]},
+        "settings":{"address":"'"$node_ip"'","port":'"$server_port"',
+          "id":"'"$uuid"'","encryption":"none","flow":"xtls-rprx-vision"},
         "streamSettings":{"network":"tcp","security":"reality","realitySettings":{
           "serverName":"www.example.com","fingerprint":"chrome","publicKey":"'"$public_key"'",
           "shortId":"'"$short_id"'","spiderX":"/"}}}'
@@ -210,8 +210,8 @@ write_configs() {
       inbound='{"listen":"'"$node_ip"'","port":'"$server_port"',"protocol":"shadowsocks",
         "settings":{"method":"2022-blake3-aes-128-gcm","password":"'"$ss_key"'","network":"tcp"}}'
       outbound='{"protocol":"shadowsocks",
-        "settings":{"servers":[{"address":"'"$node_ip"'","port":'"$server_port"',
-          "method":"2022-blake3-aes-128-gcm","password":"'"$ss_key"'"}]}}'
+        "settings":{"address":"'"$node_ip"'","port":'"$server_port"',
+          "method":"2022-blake3-aes-128-gcm","password":"'"$ss_key"'"}}'
       ;;
   esac
   cat >"$dir/server-$i.json" <<EOF

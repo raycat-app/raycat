@@ -2052,12 +2052,12 @@ mod tests {
             outbounds: vec![serde_json::json!({
                 "tag": "proxy",
                 "protocol": "shadowsocks",
-                "settings": {"servers": [{
+                "settings": {
                     "address": "203.0.113.5",
                     "port": 8388,
                     "password": "node-secret",
                     "method": "aes-128-gcm"
-                }]}
+                }
             })],
         };
         daemon.subs[0].nodes = vec![skipped, kept];

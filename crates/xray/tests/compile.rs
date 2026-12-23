@@ -23,11 +23,13 @@ fn vless_reality(tag: &str, address: &str) -> Value {
     json!({
         "tag": tag,
         "protocol": "vless",
-        "settings": {"vnext": [{
+        "settings": {
             "address": address,
             "port": 443,
-            "users": [{"id": ZERO_UUID, "encryption": "none", "flow": "xtls-rprx-vision"}]
-        }]},
+            "id": ZERO_UUID,
+            "encryption": "none",
+            "flow": "xtls-rprx-vision"
+        },
         "streamSettings": {
             "network": "tcp",
             "security": "reality",
@@ -47,11 +49,12 @@ fn vless_xhttp_through_hop() -> Vec<Value> {
         json!({
             "tag": "proxy",
             "protocol": "vless",
-            "settings": {"vnext": [{
+            "settings": {
                 "address": "xhttp.example.com",
                 "port": 443,
-                "users": [{"id": ZERO_UUID, "encryption": "none"}]
-            }]},
+                "id": ZERO_UUID,
+                "encryption": "none"
+            },
             "streamSettings": {
                 "network": "xhttp",
                 "security": "tls",
@@ -89,11 +92,11 @@ fn trojan_via_legacy_proxy_settings() -> Vec<Value> {
         json!({
             "tag": "proxy",
             "protocol": "trojan",
-            "settings": {"servers": [{
+            "settings": {
                 "address": "203.0.113.20",
                 "port": 443,
                 "password": ZERO_UUID
-            }]},
+            },
             "streamSettings": {
                 "network": "tcp",
                 "security": "tls",

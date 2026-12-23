@@ -293,11 +293,11 @@ mod tests {
     fn details_name_the_protocol_and_keep_the_address_and_keys_inside() {
         let outbound = json!({
             "protocol": "vless",
-            "settings": {"vnext": [{
+            "settings": {
                 "address": "203.0.113.5",
                 "port": 443,
-                "users": [{"id": "00000000-0000-4000-8000-000000000001"}]
-            }]},
+                "id": "00000000-0000-4000-8000-000000000001"
+            },
             "streamSettings": {
                 "network": "xhttp",
                 "security": "reality",
