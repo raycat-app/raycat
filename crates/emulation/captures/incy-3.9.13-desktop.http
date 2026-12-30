@@ -1,0 +1,15 @@
+GET /sub/capture-desktop HTTP/1.1
+User-Agent: INCY/3.9.13/linux Dalvik/21.0.12.1+1-LTS
+Accept: */*
+Accept-Language: en
+x-app-version: 3.9.13
+x-device-locale: en
+x-client: INCY
+x-hwid: 9B3CD416-580B-1D7A-D18C-39D8D72CDEAC
+x-device-os: Linux
+x-ver-os: 7.0.0-1018-aws
+x-device-model: Linux amd64
+Host: 127.0.0.1:18080
+Connection: Keep-Alive
+Accept-Encoding: gzip
+
