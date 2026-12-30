@@ -1,6 +1,6 @@
 app = "incy"
 platform = "desktop"
-version = "3.9.12"
+version = "3.9.13"
 user_agent = "INCY/{app_version}/linux Dalvik/{build}"
 
 [device]

@@ -15,6 +15,9 @@ pub(crate) enum LocaleRule {
     Android,
     /// Android и Java Desktop: `en_US` в `X-Device-Locale` и `en-US` в `Accept-Language`.
     AndroidRegion,
+    /// Java Desktop в Linux: локаль системы как есть; без региона остаётся только язык,
+    /// а C/POSIX/пустая локаль становится `en`.
+    Desktop,
 }
 
 impl LocaleRule {
@@ -24,13 +27,14 @@ impl LocaleRule {
         match name {
             "qt-windows" => Some(Self::QtWindows),
             "android" => Some(Self::Android),
-            "android-region" | "desktop" => Some(Self::AndroidRegion),
+            "android-region" => Some(Self::AndroidRegion),
+            "desktop" => Some(Self::Desktop),
             _ => None,
         }
     }
 
     pub(crate) fn provides_accept_language(self) -> bool {
-        matches!(self, Self::QtWindows | Self::AndroidRegion)
+        matches!(self, Self::QtWindows | Self::AndroidRegion | Self::Desktop)
     }
 
     /// `locale` — локаль в стиле POSIX (`ru_RU.UTF-8`, `ru`, `en`, `C`).
@@ -54,7 +58,35 @@ impl LocaleRule {
                     accept_language: Some(accept_language),
                 }
             }
+            Self::Desktop => {
+                let (device_locale, accept_language) = desktop(locale);
+                Locale {
+                    device_locale,
+                    accept_language: Some(accept_language),
+                }
+            }
         }
+    }
+}
+
+/// Java Desktop на Linux: локаль системы как есть; без региона остаётся только язык,
+/// а C/POSIX/пустая локаль становится `en`.
+fn desktop(locale: &str) -> (String, String) {
+    let locale = locale.split(['.', '@']).next().unwrap_or_default();
+    let (language, region) = match locale.split_once(['_', '-']) {
+        Some((language, region)) => (
+            language.to_ascii_lowercase(),
+            Some(region.to_ascii_uppercase()),
+        ),
+        None => (locale.to_ascii_lowercase(), None),
+    };
+    match (language.as_str(), region) {
+        ("" | "c" | "posix", None) => ("en".to_owned(), "en".to_owned()),
+        (language, Some(region)) => (
+            format!("{language}_{region}"),
+            format!("{language}-{region}"),
+        ),
+        (language, None) => (language.to_owned(), language.to_owned()),
     }
 }
 
@@ -220,10 +252,24 @@ mod tests {
             Some(LocaleRule::QtWindows)
         );
         assert_eq!(LocaleRule::from_name("android"), Some(LocaleRule::Android));
-        assert_eq!(
-            LocaleRule::from_name("desktop"),
-            Some(LocaleRule::AndroidRegion)
-        );
+        assert_eq!(LocaleRule::from_name("desktop"), Some(LocaleRule::Desktop));
         assert_eq!(LocaleRule::from_name("linux"), None);
+    }
+
+    #[test]
+    fn desktop_keeps_the_language_without_inventing_a_region() {
+        let desktop = |locale: &str| {
+            let l = LocaleRule::Desktop.apply(locale);
+            (l.device_locale, l.accept_language.unwrap())
+        };
+        assert_eq!(desktop("en"), pair("en", "en"));
+        assert_eq!(desktop("C.UTF-8"), pair("en", "en"));
+        assert_eq!(desktop("C"), pair("en", "en"));
+        assert_eq!(desktop("POSIX"), pair("en", "en"));
+        assert_eq!(desktop(""), pair("en", "en"));
+        assert_eq!(desktop("en_US.UTF-8"), pair("en_US", "en-US"));
+        assert_eq!(desktop("ru_RU.UTF-8"), pair("ru_RU", "ru-RU"));
+        assert_eq!(desktop("ru"), pair("ru", "ru"));
+        assert_eq!(desktop("pt-br"), pair("pt_BR", "pt-BR"));
     }
 }
