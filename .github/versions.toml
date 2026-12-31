@@ -1,10 +1,10 @@
 [xray]
-version = "26.12.22"
+version = "26.12.31"
 
 [xray.sha256]
-x86_64 = "70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
-aarch64 = "8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6"
-armv7 = "e3cc6a228c80c19083cb5a4499d84c060bfa27f8273af22ef88a74ca0aa3cfe6"
+x86_64 = "0bbcb82064445b3bac014f36769a5edb0450572648663980b37348c4ecd2b6dd"
+aarch64 = "4ec39fc76592cc756f213157852600e2b973721367f84cae63015ddffa8b3b03"
+armv7 = "b912e3b77a1bced1ed2f5657cd6061eb6982d92ad2ec45cb35abc05b04d42fc5"
 
 # Сборка xray для процессоров без аппаратного AES (Raspberry Pi 3/4, многие armv7). Тулчейн Go
 # собирается из исходников тега go_version (коммит go_commit) с патчем .github/build/go-noaes.patch:
@@ -12,8 +12,8 @@ armv7 = "e3cc6a228c80c19083cb5a4499d84c060bfa27f8273af22ef88a74ca0aa3cfe6"
 # на 40–50% медленнее. Версия и коммит совпадают с [xray]: бот обновляет их вместе. go_image —
 # образ-бутстрап тулчейна, закреплён по digest индекса (многоархитектурного манифеста).
 [xray.noaes]
-version = "26.12.22"
-commit = "cb0b20ee851d7fd68a903756b0c6ae3cd6486349"
+version = "26.12.31"
+commit = "b1ed35bdafa1625a8764fe8df95009fc66df0841"
 go_version = "1.27.3"
 go_commit = "2aae1000ea1d4b28923b96db28acf4e3b99d6aff"
 go_image = "golang:1.27.3-alpine@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd"
