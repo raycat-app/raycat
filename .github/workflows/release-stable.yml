@@ -612,3 +612,24 @@ jobs:
             notes.md
           retention-days: 7
           if-no-files-found: error
+
+  cleanup:
+    name: Уборка старых выпусков
+    needs: [promote, publish]
+    if: ${{ always() && github.ref == 'refs/heads/main' && inputs.dry_run != true && (needs.promote.result == 'success' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Обновить теги
+        run: git fetch --tags --force origin
+      - name: Удаление старых выпусков
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash .github/release/cleanup.sh
